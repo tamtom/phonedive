@@ -275,11 +275,31 @@ enum Teleport {
         return nil
     }
 
+    /// Taps "Open" on the iOS prompt "PhoneDive wants to open …". Set by PhoneController.
+    @MainActor static var confirmOpenPrompt: (@MainActor @Sendable () async -> Bool)?
+
     @MainActor
     static func openURL(_ raw: String) async -> Bool {
         guard let url = URL(string: raw) else { return false }
-        return await UIApplication.shared.open(url, options: [:])
+        guard let confirm = confirmOpenPrompt else {
+            return await UIApplication.shared.open(url, options: [:])
+        }
+        // iOS can ask "PhoneDive wants to open …", and the open then waits for an answer.
+        // PhoneDive taps "Open" itself, because the user already asked for this action.
+        // The open never blocks the agent: after 5 s, it counts as failed.
+        let box = OpenResult()
+        let opened = Task { @MainActor in box.value = await UIApplication.shared.open(url, options: [:]) }
+        let watcher = Task { @MainActor in _ = await confirm() }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while box.value == nil && ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+        watcher.cancel()
+        _ = opened
+        return box.value ?? false
     }
+
+    @MainActor private final class OpenResult { var value: Bool? }
 
     @MainActor
     static func executeTeleport(_ cmd: Cmd, launcher: PairedLauncher) async -> (ok: Bool, note: String)? {

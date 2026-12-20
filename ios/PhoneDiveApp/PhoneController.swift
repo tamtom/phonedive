@@ -8,6 +8,7 @@ import DeviceHubMedia
 import DeviceHubPersistence
 import DeviceHubTransport
 import Foundation
+import NetworkExtension
 import Observation
 import PhoneProbeCore
 import UIKit
@@ -40,6 +41,12 @@ final class PhoneController {
     private(set) var receivedFrames = 0
     private(set) var activeAppHint = "iPhone"
     private(set) var lastError: String?
+    /// Stored copy of the tunnel status, so SwiftUI updates when it changes.
+    private(set) var tunnelStatus: NEVPNStatus = .invalid
+    private(set) var tunnelBusy = false
+    /// A pairing error for the user, in plain words.
+    private(set) var pairingError: String?
+    private(set) var justPaired: DeviceSummary?
 
     @ObservationIgnored var onNewFrame: ((RemoteDisplayFrame) -> Void)?
     @ObservationIgnored private var client: DeviceHubClient?
@@ -51,6 +58,53 @@ final class PhoneController {
     @ObservationIgnored private var routeDiagnostics: RouteDiagnostics?
     @ObservationIgnored private var bgTaskID: UIBackgroundTaskIdentifier = .invalid
     @ObservationIgnored private var lastDeviceIDKey = "phonedive.lastDeviceID"
+    @ObservationIgnored private var vpnObserver: NSObjectProtocol?
+
+    var tunnelConnected: Bool { tunnelStatus == .connected }
+    var tunnelText: String {
+        switch tunnelStatus {
+        case .connected: "Connected"
+        case .connecting, .reasserting: "Connecting…"
+        case .disconnecting: "Stopping…"
+        case .disconnected: "Off"
+        case .invalid: "Not set up"
+        @unknown default: "Unknown"
+        }
+    }
+
+    /// Finds the iOS prompt "PhoneDive wants to open …" and taps its "Open" button.
+    func confirmOpenPromptIfShown() async -> Bool {
+        guard hasSession else { return false }
+        let deadline = ContinuousClock.now.advanced(by: .milliseconds(2500))
+        while ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(250))
+            guard let obs = await observe(includeImage: false, annotateSoM: false) else { continue }
+            // iOS prompts that only confirm what the user asked for: open another app, paste.
+            let prompt = obs.elements.contains {
+                let t = $0.label.lowercased()
+                return t.contains("wants to open") || t.contains("would like to paste") || t.contains("يريد فتح")
+            }
+            guard prompt, let open = obs.elements.first(where: {
+                let t = $0.label.trimmingCharacters(in: .whitespaces).lowercased()
+                return ["open", "allow paste", "فتح", "السماح باللصق"].contains(t)
+            }) else { continue }
+            NSLog("PhoneDive: tapping \(open.label) on an iOS prompt")
+            _ = await tapGrid(x: open.gridX, y: open.gridY)
+            return true
+        }
+        return false
+    }
+
+    func refreshTunnelStatus() {
+        tunnelStatus = tunnel.status
+        if vpnObserver == nil {
+            vpnObserver = NotificationCenter.default.addObserver(
+                forName: .NEVPNStatusDidChange, object: nil, queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated { self?.tunnelStatus = self?.tunnel.status ?? .invalid }
+            }
+        }
+    }
 
     var hasSession: Bool { session != nil }
     var isReady: Bool { hasSession && inputReady && latestFrame != nil }
@@ -107,15 +161,29 @@ final class PhoneController {
         }
     }
 
+    func installOpenPromptHandler() {
+        Teleport.confirmOpenPrompt = { @MainActor [weak self] in await self?.confirmOpenPromptIfShown() ?? false }
+    }
+
     func ensureTunnelUp() async {
-        if tunnel.status != .connected && tunnel.status != .connecting {
-            statusMessage = "Starting embedded loopback tunnel…"
-            do {
+        refreshTunnelStatus()
+        guard tunnel.status != .connected else { return }
+        tunnelBusy = true
+        defer { tunnelBusy = false; refreshTunnelStatus() }
+        statusMessage = "Starting the local tunnel…"
+        do {
+            if tunnel.status != .connecting {
                 try await tunnel.connect(displayName: "PhoneDive Tunnel")
-            } catch {
-                lastError = error.localizedDescription
-                statusMessage = "Tunnel: \(error.localizedDescription)"
             }
+            // Wait until iOS reports the tunnel as connected (maximum 8 seconds).
+            for _ in 0..<40 where tunnel.status != .connected {
+                refreshTunnelStatus()
+                try? await Task.sleep(for: .milliseconds(200))
+            }
+            if tunnel.status == .connected { statusMessage = "Tunnel connected." }
+        } catch {
+            lastError = error.localizedDescription
+            statusMessage = "Tunnel: \(error.localizedDescription)"
         }
     }
 
@@ -151,13 +219,17 @@ final class PhoneController {
     }
 
     func startPairing() {
-        guard initialized, let client, !pairing, !hasSession else { return }
+        guard !pairing, !hasSession else { return }
         pairing = true
         advertising = false
         pairingCode = nil
+        pairingError = nil
+        justPaired = nil
         lastError = nil
-        statusMessage = "Starting pairing… wait for 6-digit code."
+        statusMessage = "Preparing your code…"
         beginBackgroundLease()
+        // iOS suspends a background app after about 30 s. The user needs more time in Settings.
+        BackgroundKeepAlive.shared.acquire("pairing")
 
         pairingTask = Task { [weak self] in
             guard let self else { return }
@@ -165,6 +237,12 @@ final class PhoneController {
                 self.pairing = false
                 self.pairingCode = nil
                 self.endBackgroundLease()
+                BackgroundKeepAlive.shared.release("pairing")
+            }
+            await self.prepare()
+            guard self.initialized, let client = self.client, !Task.isCancelled else {
+                self.pairingError = "PhoneDive could not start the local connection. Try again."
+                return
             }
             do {
                 let authCenter = UNUserNotificationCenter.current()
@@ -195,16 +273,45 @@ final class PhoneController {
                             self.devices.append(device)
                         }
                         UserDefaults.standard.set(device.id.rawValue, forKey: self.lastDeviceIDKey)
-                        self.statusMessage = "Paired with \(device.name)! Tap Connect."
+                        self.justPaired = device
+                        self.statusMessage = "Paired. Connecting…"
                     }
+                }
+                // Connect at once, so the user does not need another tap.
+                if let device = self.justPaired, !Task.isCancelled {
+                    self.pairing = false
+                    _ = await self.connect(to: device)
                 }
             } catch {
                 if !Task.isCancelled {
                     self.lastError = error.localizedDescription
-                    self.statusMessage = "Pairing error: \(error.localizedDescription)"
+                    self.pairingError = Self.friendlyPairingError(error)
+                    self.statusMessage = self.pairingError ?? "Pairing failed."
                 }
             }
         }
+    }
+
+    static func friendlyConnectError(_ error: Error) -> String {
+        guard let e = error as? DeviceHubError else { return "Connection failed: \(error.localizedDescription)" }
+        switch e {
+        case .deviceOffline, .connectionLost: return "PhoneDive lost this iPhone. Keep Wi-Fi on, then try again."
+        case .deviceLocked: return "Unlock your iPhone, then try again."
+        case .deviceBusy: return "Another tool uses this iPhone now (Xcode or screen mirroring). Close it, then try again."
+        case .developerModeDisabled: return "Turn on Developer Mode in Settings → Privacy & Security."
+        case .needsPairing, .corruptPairingRecord, .peerAuthenticationFailed: return "Pair this iPhone again."
+        case .localNetworkDenied: return "Allow Local Network for PhoneDive in Settings."
+        case .developerImageUnavailable, .developerImageIncompatible: return "Connect the iPhone to the Mac once with Xcode open, then try again."
+        default: return "Connection failed (\(e)). Try again."
+        }
+    }
+
+    private static func friendlyPairingError(_ error: Error) -> String {
+        let text = "\(error) \(error.localizedDescription)".lowercased()
+        if text.contains("incorrect") { return "The code was wrong. Get a new code and try again." }
+        if text.contains("timedout") || text.contains("timed out") { return "The pairing took too long. Get a new code and try again." }
+        if text.contains("rejected") || text.contains("cancel") { return "The pairing was cancelled in Settings. Get a new code and try again." }
+        return "The pairing failed (\(error.localizedDescription)). Get a new code and try again."
     }
 
     func cancelPairing() {
@@ -212,6 +319,7 @@ final class PhoneController {
         pairingTask = nil
         pairing = false
         pairingCode = nil
+        BackgroundKeepAlive.shared.release("pairing")
     }
 
     func forgetAllPairings() async {
@@ -231,22 +339,38 @@ final class PhoneController {
             lastError = "Controller not initialized"
             return false
         }
+        guard !connecting else { return false }
+        connecting = true
+        lastError = nil
+        BackgroundKeepAlive.shared.acquire("connect")
+        defer { BackgroundKeepAlive.shared.release("connect") }
         await ensureTunnelUp()
-        // Wait briefly for discovery to mark device reachable after tunnel starts
-        if reachableDevice == nil {
-            for _ in 0..<15 {
-                try? await Task.sleep(for: .milliseconds(250))
-                if reachableDevice != nil { break }
-            }
+        // Discovery ends when the tunnel or the network changes. Start it again if it stopped.
+        startDiscovery()
+
+        // Connect only to a device that discovery reports as reachable. A connection to an
+        // unreachable device fails at once with DeviceHubError.deviceOffline.
+        statusMessage = "Looking for this iPhone…"
+        let wanted = device?.id ?? reachableDevice?.id
+        func reachable() -> DeviceSummary? {
+            devices.first { $0.reachability == .reachable && (wanted == nil || $0.id == wanted) }
+                ?? devices.first { $0.reachability == .reachable }
         }
-        guard let target = device ?? reachableDevice else {
-            lastError = "No paired iPhone found. Pair once in Phone Control Setup."
+        let findDeadline = ContinuousClock.now.advanced(by: .seconds(25))
+        while reachable() == nil || UIApplication.shared.applicationState != .active {
+            if ContinuousClock.now > findDeadline { break }
+            try? await Task.sleep(for: .milliseconds(200))
+            if Int.random(in: 0..<25) == 0 { startDiscovery() }
+        }
+        guard let target = reachable() else {
+            connecting = false
+            lastError = devices.isEmpty
+                ? "This iPhone is not paired yet."
+                : "PhoneDive cannot find this iPhone. Keep Wi-Fi on and the iPhone unlocked, then try again."
             statusMessage = lastError!
             return false
         }
 
-        connecting = true
-        lastError = nil
         statusMessage = "Connecting to \(target.name)…"
         beginBackgroundLease()
 
@@ -288,8 +412,8 @@ final class PhoneController {
             return true
         } catch {
             connecting = false
-            lastError = error.localizedDescription
-            statusMessage = "Connection failed: \(error.localizedDescription)"
+            lastError = Self.friendlyConnectError(error)
+            statusMessage = lastError!
             endBackgroundLease()
             return false
         }

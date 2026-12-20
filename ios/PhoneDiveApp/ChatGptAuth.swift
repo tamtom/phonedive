@@ -5,10 +5,18 @@ import Network
 import Security
 import UIKit
 
-struct ChatGptModelInfo: Identifiable, Sendable {
+struct ChatGptModelInfo: Identifiable, Sendable, Codable, Hashable {
     let id: String
     let name: String
-    let effort: String?
+    /// The reasoning levels that the model accepts, in the order of the catalog.
+    let efforts: [String]
+    let defaultEffort: String?
+    let description: String
+
+    /// The reasoning levels of the Responses API, for a model that does not list its own.
+    static let standardEfforts = ["low", "medium", "high"]
+    /// Efficient model for visual understanding and computer use (OpenAI catalog, Dec 2026).
+    static let defaultModel = "gpt-6.1-terra"
 }
 
 /// Official policy-compliant OpenAI Sign in with ChatGPT (SIWC) PKCE OAuth for iOS.
@@ -117,13 +125,24 @@ final class ChatGptAuth: NSObject, ASWebAuthenticationPresentationContextProvidi
         prefs.chatGptClientId = client
 
         let models = (try? await fetchModels()) ?? []
-        if !models.isEmpty {
-            prefs.chatGptModelsCache = models.map(\.id)
-            if !models.contains(where: { $0.id == prefs.chatGptModel }) {
-                prefs.chatGptModel = models[0].id
-            }
-        }
+        storeModels(models)
         return models
+    }
+
+    /// Fetches the model list again and stores it. Returns the new list.
+    func refreshModels() async throws -> [ChatGptModelInfo] {
+        let models = try await fetchModels()
+        storeModels(models)
+        return models
+    }
+
+    private func storeModels(_ models: [ChatGptModelInfo]) {
+        guard !models.isEmpty else { return }
+        prefs.chatGptModels = models
+        prefs.chatGptModelsCache = models.map(\.id)
+        if !models.contains(where: { $0.id == prefs.chatGptModel }) {
+            prefs.chatGptModel = (models.first { $0.id == ChatGptModelInfo.defaultModel } ?? models[0]).id
+        }
     }
 
     func bearerToken() async throws -> String {
@@ -166,16 +185,31 @@ final class ChatGptAuth: NSObject, ASWebAuthenticationPresentationContextProvidi
         }
         guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [] }
         let arr = (obj["models"] as? [[String: Any]]) ?? (obj["data"] as? [[String: Any]]) ?? []
-        var out: [ChatGptModelInfo] = []
+        var out: [(Int, ChatGptModelInfo)] = []
         var seen = Set<String>()
-        for m in arr {
+        for (index, m) in arr.enumerated() {
             if let vis = m["visibility"] as? String, vis != "list" { continue }
-            let id = (m["slug"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? (m["id"] as? String ?? "")
-            guard !id.isEmpty, seen.insert(id).inserted else { continue }
+            let slug = (m["slug"] as? String) ?? ""
+            let id = slug.isEmpty ? (m["id"] as? String ?? "") : slug
+            guard !id.isEmpty else { continue }
+            // A plain API catalog also lists image, audio and embedding models: keep only chat models.
+            if slug.isEmpty, !(id.hasPrefix("gpt-") || id.range(of: #"^o\d"#, options: .regularExpression) != nil) { continue }
+            guard seen.insert(id).inserted else { continue }
             let name = (m["display_name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? id
-            out.append(ChatGptModelInfo(id: id, name: name, effort: "low"))
+            let levels = (m["supported_reasoning_levels"] as? [Any]) ?? (m["supported_reasoning_efforts"] as? [Any]) ?? []
+            let efforts: [String] = levels.compactMap { item in
+                if let s = item as? String { return s.isEmpty ? nil : s }
+                if let d = item as? [String: Any], let e = d["effort"] as? String, !e.isEmpty { return e }
+                return nil
+            }
+            let def = (m["default_reasoning_level"] as? String) ?? (m["default_reasoning_effort"] as? String)
+            let priority = (m["priority"] as? Int) ?? (1000 + index)
+            out.append((priority, ChatGptModelInfo(
+                id: id, name: name, efforts: efforts,
+                defaultEffort: (def?.isEmpty ?? true) ? nil : def,
+                description: (m["description"] as? String) ?? "")))
         }
-        return out
+        return out.sorted { $0.0 < $1.0 }.map(\.1)
     }
 
     func signOut() async {

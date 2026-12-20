@@ -114,6 +114,29 @@ final class PhoneDivePrefs {
     var chatGptModelsCache: [String] {
         didSet { defaults.set(chatGptModelsCache.joined(separator: ","), forKey: "chatgpt_models_cache") }
     }
+    /// The model list from the last sign-in or refresh.
+    var chatGptModels: [ChatGptModelInfo] {
+        didSet { defaults.set(try? JSONEncoder().encode(chatGptModels), forKey: "chatgpt_models_json") }
+    }
+    /// The reasoning level that the user chose for each model id.
+    var chatGptEfforts: [String: String] {
+        didSet { defaults.set(chatGptEfforts, forKey: "chatgpt_efforts") }
+    }
+
+    /// The reasoning levels that a model accepts.
+    func chatGptAllowedEfforts(_ model: String) -> [String] {
+        let info = chatGptModels.first { $0.id == model }
+        if let efforts = info?.efforts, !efforts.isEmpty { return efforts }
+        return ChatGptModelInfo.standardEfforts
+    }
+
+    /// The reasoning level to send: the user's choice if the model supports it, else the model default.
+    func chatGptEffectiveEffort(_ model: String) -> String {
+        let allowed = chatGptAllowedEfforts(model)
+        if let chosen = chatGptEfforts[model], allowed.contains(chosen) { return chosen }
+        if let def = chatGptModels.first(where: { $0.id == model })?.defaultEffort, allowed.contains(def) { return def }
+        return allowed[0]
+    }
     var deepseekModel: String {
         didSet { defaults.set(deepseekModel, forKey: "deepseek_model") }
     }
@@ -221,7 +244,12 @@ final class PhoneDivePrefs {
         self.geminiFlashModel = d.string(forKey: "gemini_flash_model") ?? "gemini-3.8-flash"
         self.geminiTtsModel = d.string(forKey: "gemini_tts_model") ?? "gemini-3.8-flash-tts"
         self.geminiVoice = d.string(forKey: "gemini_voice") ?? "Kore"
-        self.chatGptModel = d.string(forKey: "chatgpt_model") ?? "gpt-5.4"
+        // "gpt-5.4" was the old default, and it is not in the ChatGPT model list.
+        let savedModel = d.string(forKey: "chatgpt_model")
+        self.chatGptModel = (savedModel == nil || savedModel == "gpt-5.4") ? ChatGptModelInfo.defaultModel : savedModel!
+        self.chatGptModels = d.data(forKey: "chatgpt_models_json")
+            .flatMap { try? JSONDecoder().decode([ChatGptModelInfo].self, from: $0) } ?? []
+        self.chatGptEfforts = (d.dictionary(forKey: "chatgpt_efforts") as? [String: String]) ?? [:]
         let cached = d.string(forKey: "chatgpt_models_cache") ?? ""
         self.chatGptModelsCache = cached.split(separator: ",").map(String.init).filter { !$0.isEmpty }
         self.deepseekModel = d.string(forKey: "deepseek_model") ?? "deepseek-flash"

@@ -31,7 +31,17 @@ extension Planner {
 struct ChatGptPlanner: Planner {
     let auth: ChatGptAuth
     let model: String
-    var name: String { "chatgpt:\(model)" }
+    let effort: String
+    var name: String { "chatgpt:\(model):\(effort)" }
+
+    static func outputCap(_ effort: String) -> Int {
+        switch effort {
+        case "none", "minimal", "low": return 2000
+        case "medium": return 6000
+        case "high": return 12000
+        default: return 24000
+        }
+    }
 
     func stream(turn: PlannerTurn, onText: @escaping @MainActor @Sendable (String) async -> Void) async throws {
         let token = try await auth.bearerToken()
@@ -45,10 +55,11 @@ struct ChatGptPlanner: Planner {
             "stream": true,
             "instructions": turn.system,
             "input": [["role": "user", "content": content]],
-            "max_output_tokens": 700
+            // Reasoning tokens count against max_output_tokens, so a deeper level needs a larger cap.
+            "max_output_tokens": Self.outputCap(effort)
         ]
         if model.hasPrefix("gpt-5") || model.hasPrefix("gpt-6") || model.hasPrefix("o") {
-            body["reasoning"] = ["effort": "low"]
+            body["reasoning"] = ["effort": effort]
         }
 
         var req = URLRequest(url: URL(string: "https://api.openai.com/v1/responses")!)

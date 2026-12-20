@@ -38,7 +38,24 @@ class Prefs(context: Context) {
     var geminiVoice: String get() = str("gemini_voice", "Kore"); set(v) = put("gemini_voice", v)
     /** Microphone for Gemini Live: "comm" (echo cancellation) | "mic" (full level; muted while the model speaks). */
     var liveMicSource: String get() = str("live_mic_source", "comm"); set(v) = put("live_mic_source", v)
-    var chatGptModel: String get() = str("chatgpt_model", "gpt-5.4"); set(v) = put("chatgpt_model", v)
+    var chatGptModel: String get() = str("chatgpt_model", ChatGptAuth.DEFAULT_MODEL); set(v) = put("chatgpt_model", v)
+    /** The model list from the last sign-in or refresh, as JSON (see ChatGptModelInfo). */
+    var chatGptModelsJson: String get() = str("chatgpt_models_json", ""); set(v) = put("chatgpt_models_json", v)
+    /** The reasoning level that the user chose for one model, or null for the model default. */
+    fun chatGptEffort(model: String): String? = sp.getString("chatgpt_effort_$model", null)
+    fun setChatGptEffort(model: String, effort: String) = put("chatgpt_effort_$model", effort)
+    val chatGptModels: List<ChatGptModelInfo> get() = ChatGptModelInfo.listFromJson(chatGptModelsJson)
+    /** The reasoning level to send: the user's choice if the model supports it, else the model default. */
+    fun chatGptEffectiveEffort(model: String): String {
+        val info = chatGptModels.firstOrNull { it.id == model }
+        val allowed = info?.efforts?.ifEmpty { null } ?: ChatGptModelInfo.STANDARD_EFFORTS
+        val chosen = chatGptEffort(model)
+        return when {
+            chosen != null && chosen in allowed -> chosen
+            info?.defaultEffort != null && info.defaultEffort in allowed -> info.defaultEffort
+            else -> allowed.first()
+        }
+    }
     var chatGptModelsCache: String get() = str("chatgpt_models_cache", ""); set(v) = put("chatgpt_models_cache", v)
     var deepseekModel: String get() = str("deepseek_model", "deepseek-flash"); set(v) = put("deepseek_model", v)
     var claudeModel: String get() = str("claude_model", "sonnet"); set(v) = put("claude_model", v)

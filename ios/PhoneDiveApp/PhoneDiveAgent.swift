@@ -1,6 +1,7 @@
 @preconcurrency import ActivityKit
 import Foundation
 import Observation
+import OSLog
 import UIKit
 
 /// Master PhoneDive iOS coordinator uniting all 5 AI providers, voice I/O, on-device vision/HID,
@@ -8,6 +9,7 @@ import UIKit
 @MainActor
 @Observable
 final class PhoneDiveAgent {
+    nonisolated static let osLog = Logger(subsystem: "com.omartamimi.phonedive", category: "agent")
     var prefs: PhoneDivePrefs
     let controller = PhoneController()
     let memory = MemoryStore()
@@ -25,13 +27,22 @@ final class PhoneDiveAgent {
     private(set) var pendingConfirmQuestion: String?
     private(set) var logs: [String] = []
     private(set) var lastTaskText = ""
+    /// Increments when the island "Type" button asks the app to focus the command field.
+    private(set) var focusCommandToken = 0
+    @ObservationIgnored private var islandUserText: String?
+    @ObservationIgnored private var islandStep: String?
+    @ObservationIgnored private var islandStepCount = 0
+    @ObservationIgnored private var phaseSince = Date()
+    @ObservationIgnored private var islandUpdatePending = false
 
     @ObservationIgnored private var liveClient: GeminiLiveClient?
     @ObservationIgnored private var runTask: Task<Void, Never>?
     @ObservationIgnored private var confirmCont: CheckedContinuation<Bool, Never>?
+    @ObservationIgnored private var confirmToken = 0
     @ObservationIgnored private let liveActivityBox = LiveActivityBox()
     @ObservationIgnored private var earlyOpenedBundle: String?
     @ObservationIgnored private var followUpTask: Task<Void, Never>?
+    @ObservationIgnored private var debugBridge: AnyObject?
 
     init() {
         let p = PhoneDivePrefs()
@@ -43,10 +54,15 @@ final class PhoneDiveAgent {
     }
 
     private func wireCallbacks() {
+        PhoneDiveActivityActions.handler = { [weak self] action in
+            self?.appendLog("island: \(action)")
+            self?.handleDeepLink(URL(string: "phonedive://\(action)")!)
+        }
         transcriber.onPartial = { [weak self] text in
             guard let self else { return }
             self.liveTranscript = text
-            self.updateLiveActivity(detail: text)
+            self.islandUserText = text
+            self.updateLiveActivity()
             // Early-open: "Open YouTube and ..." opens YouTube while the user is still speaking!
             if self.earlyOpenedBundle == nil, let bundle = Teleport.matchEarlyOpen(text), self.controller.launcher.isAvailable {
                 self.earlyOpenedBundle = bundle
@@ -69,6 +85,11 @@ final class PhoneDiveAgent {
     }
 
     func boot() async {
+        DiagnosticsLog.shared.start()
+        #if DEBUG
+        if debugBridge == nil { debugBridge = DebugBridge(agent: self) }
+        #endif
+        controller.installOpenPromptHandler()
         // Clear any orphaned Live Activities left over from an earlier termination.
         let box = liveActivityBox
         await box.clearAll()
@@ -77,7 +98,13 @@ final class PhoneDiveAgent {
 
     // MARK: - Session Lifecycle
 
+    /// True while "Start Diving" connects. The button shows a spinner and ignores more taps.
+    private(set) var starting = false
+
     func startSession(listenNow: Bool = true) async {
+        guard !starting, !sessionActive else { return }
+        starting = true
+        defer { starting = false }
         errorBanner = nil
         if !controller.hasSession {
             setPhase(.thinking, status: "Connecting to iPhone…")
@@ -87,6 +114,10 @@ final class PhoneDiveAgent {
             }
         }
         sessionActive = true
+        // PhoneDive opens other apps, so it is often in the background during a task.
+        // Without this, iOS suspends it after about 30 s and the task stops on "Acting…".
+        BackgroundKeepAlive.shared.acquire("session")
+        setPhase(.idle, status: controller.hasSession ? "Ready" : "Ready (no phone control)")
         startLiveActivity()
 
         if prefs.provider == .geminiLive {
@@ -107,6 +138,7 @@ final class PhoneDiveAgent {
 
     func stopSession() async {
         sessionActive = false
+        BackgroundKeepAlive.shared.release("session")
         runTask?.cancel(); runTask = nil
         followUpTask?.cancel(); followUpTask = nil
         transcriber.stop()
@@ -123,6 +155,9 @@ final class PhoneDiveAgent {
             Task { await startSession(listenNow: true) }
             return
         }
+        // A new utterance starts: the island must not show the old words while it listens.
+        let turningOn = prefs.provider == .geminiLive ? !(liveClient?.micStreaming ?? false) : !transcriber.listening
+        if turningOn { islandUserText = nil }
         if prefs.provider == .geminiLive {
             if let lc = liveClient {
                 lc.setMicActive(!lc.micStreaming)
@@ -154,8 +189,11 @@ final class PhoneDiveAgent {
         lc.onPhase = { [weak self] p, s in self?.setPhase(p, status: s) }
         lc.onUserTranscript = { [weak self] t in
             self?.liveTranscript = t
-            self?.updateLiveActivity(detail: t)
+            self?.islandUserText = t
+            self?.updateLiveActivity()
         }
+        lc.onNewUserTurn = { [weak self] in self?.beginIslandTask(userText: nil) }
+        lc.onStep = { [weak self] raw in self?.noteStep(raw) }
         lc.onAgentTranscript = { [weak self] t in
             self?.answerText = t
             self?.setPhase(.answering, status: "Reply", detail: t)
@@ -164,6 +202,7 @@ final class PhoneDiveAgent {
         lc.onMicSleep = { [weak self] in self?.setPhase(.idle, status: "Sleeping") }
         lc.onError = { [weak self] e in
             self?.errorBanner = e
+            self?.appendLog("live error: \(e)")
             self?.setPhase(.error, status: "Error", detail: e)
         }
         lc.onLog = { [weak self] l in self?.appendLog(l) }
@@ -186,6 +225,7 @@ final class PhoneDiveAgent {
         liveTranscript = text
         lastTaskText = text
         errorBanner = nil
+        beginIslandTask(userText: text)
 
         if Words.isStop(text) {
             runTask?.cancel(); runTask = nil
@@ -402,7 +442,8 @@ final class PhoneDiveAgent {
                 task.approved = true
             }
 
-            setPhase(.acting, status: "Acting…", detail: cmd.raw)
+            noteStep(cmd.raw)
+            setPhase(.acting, status: "Acting…")
             let out = await controller.execute(cmd, observation: obs)
             task.log.append("\(cmd.raw) -> \(out.note)")
             if out.ok {
@@ -464,7 +505,8 @@ final class PhoneDiveAgent {
         switch prefs.provider {
         case .chatgpt:
             guard prefs.chatGptSignedIn else { return nil }
-            return ChatGptPlanner(auth: chatGptAuth, model: prefs.chatGptModel)
+            return ChatGptPlanner(auth: chatGptAuth, model: prefs.chatGptModel,
+                                  effort: prefs.chatGptEffectiveEffort(prefs.chatGptModel))
         case .deepseek:
             guard !prefs.deepseekKey.isEmpty else { return nil }
             return DeepSeekPlanner(apiKey: prefs.deepseekKey, model: prefs.deepseekModel)
@@ -490,11 +532,15 @@ final class PhoneDiveAgent {
         let arabic = Words.hasArabic(question)
         pendingConfirmQuestion = question
         setPhase(.waitingConfirm, status: "Confirm", detail: nil, confirm: (question, Prompt.yes(arabic: arabic), Prompt.no(arabic: arabic)))
+        confirmToken += 1
+        let token = confirmToken
         let result = await withCheckedContinuation { cont in
             self.confirmCont = cont
             Task { @MainActor [weak self] in
                 try? await Task.sleep(for: .seconds(30))
-                self?.resolveConfirm(false)
+                // Only this question times out, not a later one.
+                guard let self, self.confirmToken == token else { return }
+                self.resolveConfirm(false)
             }
         }
         pendingConfirmQuestion = nil
@@ -530,6 +576,7 @@ final class PhoneDiveAgent {
         case "confirm-no": resolveConfirm(false)
         case "listen": toggleMic()
         case "stop": Task { await stopSession() }
+        case "reply": focusCommandToken += 1
         default: break
         }
     }
@@ -542,6 +589,7 @@ final class PhoneDiveAgent {
         detail: String? = nil,
         confirm: (String, String, String)? = nil
     ) {
+        if newPhase != phase { phaseSince = Date() }
         phase = newPhase
         statusText = status
         updateLiveActivity(detail: detail, confirm: confirm)
@@ -553,10 +601,50 @@ final class PhoneDiveAgent {
         Task { await box.startOrUpdate(state: state) }
     }
 
+    /// Sends the newest state to the island. Several calls in 0.25 s become one update,
+    /// because iOS throttles an activity that updates too often.
     private func updateLiveActivity(detail: String? = nil, confirm: (String, String, String)? = nil) {
-        let state = makeContentState(detail: detail, confirm: confirm)
-        let box = liveActivityBox
-        Task { await box.update(state: state) }
+        if let confirm { pendingIslandConfirm = confirm }
+        if confirm == nil && phase != .waitingConfirm { pendingIslandConfirm = nil }
+        if let detail, phase == .answering || phase == .error { answerTextForIsland = detail }
+        guard !islandUpdatePending else { return }
+        islandUpdatePending = true
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(250))
+            guard let self else { return }
+            self.islandUpdatePending = false
+            let state = self.makeContentState(detail: nil, confirm: self.pendingIslandConfirm)
+            let box = self.liveActivityBox
+            await box.update(state: state)
+        }
+    }
+
+    @ObservationIgnored private var pendingIslandConfirm: (String, String, String)?
+    @ObservationIgnored private var answerTextForIsland: String?
+
+    /// A new request starts: clear the old reply and steps on the island.
+    private func beginIslandTask(userText: String?) {
+        islandUserText = userText
+        islandStep = nil
+        islandStepCount = 0
+        answerTextForIsland = nil
+        answerText = nil
+        updateLiveActivity()
+    }
+
+    /// Shows one phone step on the island, for example `Tap "Search"`.
+    func noteStep(_ raw: String) {
+        islandStepCount += 1
+        islandStep = Self.stepLabel(raw)
+        updateLiveActivity()
+    }
+
+    static func stepLabel(_ raw: String) -> String {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "_", with: " ")
+        guard let first = text.first else { return "" }
+        let label = first.uppercased() + text.dropFirst()
+        return label.count > 48 ? String(label.prefix(47)) + "…" : label
     }
 
     private func endLiveActivity() {
@@ -571,15 +659,22 @@ final class PhoneDiveAgent {
             phase: phase,
             providerLabel: prefs.provider.displayName,
             statusText: statusText,
-            detailText: detail ?? answerText,
+            detailText: detail ?? answerTextForIsland ?? answerText,
             confirmQuestion: confirm?.0,
             confirmYesLabel: confirm?.1,
             confirmNoLabel: confirm?.2,
-            micActive: micOn
+            micActive: micOn,
+            userText: islandUserText,
+            stepText: islandStep,
+            stepCount: islandStepCount,
+            phaseSince: phaseSince
         )
     }
 
     func appendLog(_ line: String) {
+        // Also to the system log, so tools/iphone.sh log can read it from the Mac.
+        Self.osLog.notice("PD: \(line, privacy: .public)")
+        DiagnosticsLog.shared.write(line)
         let f = DateFormatter()
         f.dateFormat = "HH:mm:ss"
         logs.append("[\(f.string(from: Date()))] \(line)")
@@ -604,8 +699,12 @@ private actor LiveActivityBox {
     }
 
     func update(state: PhoneDiveAttributes.ContentState) async {
-        guard let existing = activity else { return }
+        guard let existing = activity else {
+            DiagnosticsLog.shared.write("island: no activity for update (\(state.phase.rawValue))")
+            return
+        }
         await existing.update(ActivityContent(state: state, staleDate: nil))
+        DiagnosticsLog.shared.write("island: \(state.phase.rawValue) \"\(state.statusText)\" step=\(state.stepCount) activity=\(existing.activityState)")
     }
 
     func end(state: PhoneDiveAttributes.ContentState) async {

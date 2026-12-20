@@ -362,7 +362,7 @@ class Agent(private val svc: AgentService) {
     }
 
     private fun makePlanner(): Planner? = when (prefs.provider) {
-        "chatgpt" -> if (prefs.chatGptSignedIn) ChatGptPlanner(chatGptAuth, prefs.chatGptModel) else null
+        "chatgpt" -> if (prefs.chatGptSignedIn) ChatGptPlanner(chatGptAuth, prefs.chatGptModel, prefs.chatGptEffectiveEffort(prefs.chatGptModel)) else null
         "deepseek" -> prefs.deepseekKey?.let { DeepSeekPlanner(it, prefs.deepseekModel) }
         "gemini_flash", "gemini_live" -> prefs.geminiKey?.let { GeminiFlashPlanner(it, prefs.geminiFlashModel) }
         else -> BridgePlanner(prefs.bridgeUrl, prefs.claudeModel, prefs.claudeEffort)

@@ -38,10 +38,14 @@ private suspend fun executeCancellable(call: Call, handle: suspend (okhttp3.Resp
 
 /**
  * 1. Official ChatGPT Subscription Planner (OpenAI SIWC -> Responses API `POST /v1/responses`).
- * `store: false`, `stream: true`, lowest latency reasoning effort.
+ * `store: false`, `stream: true`, with the reasoning level that the user chose for the model.
  */
-class ChatGptPlanner(private val auth: ChatGptAuth, private val model: String) : Planner {
-    override val name = "chatgpt:$model"
+class ChatGptPlanner(
+    private val auth: ChatGptAuth,
+    private val model: String,
+    private val effort: String,
+) : Planner {
+    override val name = "chatgpt:$model:$effort"
 
     override suspend fun stream(turn: Turn, onText: (String) -> Unit) {
         val token = auth.bearerToken()
@@ -55,10 +59,16 @@ class ChatGptPlanner(private val auth: ChatGptAuth, private val model: String) :
             .put("stream", true)
             .put("instructions", turn.system)
             .put("input", JSONArray().put(JSONObject().put("role", "user").put("content", content)))
-            .put("max_output_tokens", 700)
+            // Reasoning tokens count against max_output_tokens, so a deeper level needs a larger cap.
+            .put("max_output_tokens", when (effort) {
+                "none", "minimal", "low" -> 2000
+                "medium" -> 6000
+                "high" -> 12000
+                else -> 24000
+            })
             .apply {
                 if (model.startsWith("gpt-5") || model.startsWith("gpt-6") || model.startsWith("o")) {
-                    put("reasoning", JSONObject().put("effort", "low"))
+                    put("reasoning", JSONObject().put("effort", effort))
                 }
             }
             .toString()

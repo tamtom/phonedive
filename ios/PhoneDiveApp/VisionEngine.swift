@@ -65,7 +65,9 @@ enum VisionEngine {
         annotateSoM: Bool = true
     ) async -> ScreenObservation {
         await Task.detached(priority: .userInitiated) {
-            let elements = recognizeElements(in: cgImage)
+            // Drop the status bar row (clock, PhoneDive island). The model read the island words
+            // ("Listening", "Step 4") as screen content.
+            let elements = recognizeElements(in: cgImage).filter { $0.gridY >= 62 }
             var hasher = Hasher()
             hasher.combine(cgImage.width)
             hasher.combine(cgImage.height)

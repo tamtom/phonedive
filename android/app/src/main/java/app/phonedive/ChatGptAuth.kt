@@ -7,6 +7,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.FormBody
 import okhttp3.Request
+import org.json.JSONArray
 import org.json.JSONObject
 import java.math.BigInteger
 import java.net.InetAddress
@@ -21,7 +22,40 @@ import java.security.spec.RSAPublicKeySpec
 import java.util.Base64
 import java.util.concurrent.TimeUnit
 
-data class ChatGptModelInfo(val id: String, val name: String, val effort: String?)
+data class ChatGptModelInfo(
+    val id: String,
+    val name: String,
+    val efforts: List<String>,
+    val defaultEffort: String?,
+    val description: String = "",
+) {
+    fun toJson(): JSONObject = JSONObject()
+        .put("id", id).put("name", name).put("efforts", JSONArray(efforts))
+        .put("default", defaultEffort ?: "").put("description", description)
+
+    companion object {
+        /** The reasoning levels of the Responses API, for a model that does not list its own. */
+        val STANDARD_EFFORTS = listOf("low", "medium", "high")
+
+        fun listFromJson(raw: String): List<ChatGptModelInfo> = runCatching {
+            val arr = JSONArray(raw)
+            (0 until arr.length()).map { i ->
+                val o = arr.getJSONObject(i)
+                val e = o.optJSONArray("efforts")
+                ChatGptModelInfo(
+                    o.getString("id"),
+                    o.optString("name").ifEmpty { o.getString("id") },
+                    if (e == null) emptyList() else (0 until e.length()).map { e.getString(it) },
+                    o.optString("default").ifEmpty { null },
+                    o.optString("description"),
+                )
+            }
+        }.getOrDefault(emptyList())
+
+        fun listToJson(models: List<ChatGptModelInfo>): String =
+            JSONArray().apply { models.forEach { put(it.toJson()) } }.toString()
+    }
+}
 
 /**
  * Official policy-compliant OpenAI Sign in with ChatGPT (SIWC) PKCE OAuth.
@@ -36,6 +70,8 @@ class ChatGptAuth(private val prefs: Prefs) {
         private const val REVOKE = "$ISSUER/api/accounts/oauth/revoke"
         private const val JWKS = "$ISSUER/.well-known/jwks.json"
         private const val RESOURCE = "https://api.openai.com/v1"
+        /** Efficient model for visual understanding and computer use (OpenAI catalog, Dec 2026). */
+        const val DEFAULT_MODEL = "gpt-6.1-terra"
         private const val PLAN_SCOPE = "chatgpt.tokens.use.direct"
         private const val DYNAMIC_CLIENT = "dynamic_agent_client"
         private const val CALLBACK_PATH = "/auth/callback"
@@ -112,12 +148,7 @@ class ChatGptAuth(private val prefs: Prefs) {
             prefs.chatGptPendingClient = null
             prefs.chatGptClientId = client
 
-            val models = fetchModels()
-            if (models.isNotEmpty()) {
-                prefs.chatGptModelsCache = models.joinToString(",") { it.id }
-                if (models.none { it.id == prefs.chatGptModel }) prefs.chatGptModel = models.first().id
-            }
-            models
+            storeModels(fetchModels())
         }
     }
 
@@ -148,6 +179,19 @@ class ChatGptAuth(private val prefs: Prefs) {
     }
 
     /** Dynamic catalog required by OpenAI SIWC guidelines (`visibility == "list"`). */
+    /** Fetches the model list again and stores it. Returns the new list. */
+    suspend fun refreshModels(): List<ChatGptModelInfo> = withContext(Dispatchers.IO) { storeModels(fetchModels()) }
+
+    private fun storeModels(models: List<ChatGptModelInfo>): List<ChatGptModelInfo> {
+        if (models.isEmpty()) return models
+        prefs.chatGptModelsJson = ChatGptModelInfo.listToJson(models)
+        prefs.chatGptModelsCache = models.joinToString(",") { it.id }
+        if (models.none { it.id == prefs.chatGptModel }) {
+            prefs.chatGptModel = (models.firstOrNull { it.id == DEFAULT_MODEL } ?: models.first()).id
+        }
+        return models
+    }
+
     fun fetchModels(): List<ChatGptModelInfo> {
         val token = bearerToken()
         val req = Request.Builder()
@@ -160,21 +204,26 @@ class ChatGptAuth(private val prefs: Prefs) {
             val raw = res.body?.string() ?: throw PlannerError("Empty model catalog")
             val obj = JSONObject(raw)
             val arr = obj.optJSONArray("models") ?: obj.optJSONArray("data") ?: return emptyList()
-            val out = ArrayList<ChatGptModelInfo>()
+            val out = ArrayList<Pair<Int, ChatGptModelInfo>>()
             for (i in 0 until arr.length()) {
                 val m = arr.getJSONObject(i)
                 if (m.has("visibility") && m.optString("visibility") != "list") continue
-                val id = m.optString("slug").ifEmpty { m.optString("id") }
+                val slug = m.optString("slug")
+                val id = slug.ifEmpty { m.optString("id") }
                 if (id.isBlank()) continue
+                // A plain API catalog also lists image, audio and embedding models: keep only chat models.
+                if (slug.isEmpty() && !(id.startsWith("gpt-") || id.matches(Regex("^o\\d.*")))) continue
                 val name = m.optString("display_name").ifEmpty { id }
-                val levels = m.optJSONArray("supported_reasoning_efforts")
-                val efforts = if (levels == null) emptyList() else (0 until levels.length()).map {
-                    levels.optJSONObject(it)?.optString("effort") ?: levels.optString(it)
+                val levels = m.optJSONArray("supported_reasoning_levels") ?: m.optJSONArray("supported_reasoning_efforts")
+                val efforts = if (levels == null) emptyList() else (0 until levels.length()).mapNotNull {
+                    (levels.optJSONObject(it)?.optString("effort") ?: levels.optString(it)).ifBlank { null }
                 }
-                val bestEffort = listOf("none", "minimal", "low").firstOrNull { it in efforts }
-                out += ChatGptModelInfo(id, name, bestEffort)
+                val def = m.optString("default_reasoning_level").ifEmpty { m.optString("default_reasoning_effort") }
+                    .ifEmpty { null }
+                val prio = if (m.has("priority")) m.optInt("priority") else 1000 + i
+                out += prio to ChatGptModelInfo(id, name, efforts, def, m.optString("description"))
             }
-            return out.distinctBy { it.id }
+            return out.sortedBy { it.first }.map { it.second }.distinctBy { it.id }
         }
     }
 

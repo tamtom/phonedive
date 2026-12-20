@@ -300,7 +300,7 @@ final class SpeechTranscriber {
         audioEngine = engine
         do {
             let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.playAndRecord, mode: .voiceChat, options: [.defaultToSpeaker, .allowBluetoothHFP])
+            if session.category != .playAndRecord || session.mode != .voiceChat { try session.setCategory(.playAndRecord, mode: .voiceChat, options: BackgroundKeepAlive.voiceOptions) }
             try session.setActive(true)
             let input = engine.inputNode
             let fmt = input.outputFormat(forBus: 0)
@@ -332,7 +332,7 @@ final class SpeechTranscriber {
         audioEngine = engine
         do {
             let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.playAndRecord, mode: .voiceChat, options: [.defaultToSpeaker, .allowBluetoothHFP])
+            if session.category != .playAndRecord || session.mode != .voiceChat { try session.setCategory(.playAndRecord, mode: .voiceChat, options: BackgroundKeepAlive.voiceOptions) }
             try session.setPreferredSampleRate(16000)
             try session.setActive(true)
             let input = engine.inputNode
@@ -461,7 +461,7 @@ final class SpeechSpeaker: NSObject, AVSpeechSynthesizerDelegate {
               let pcm = Data(base64Encoded: b64) else { return false }
         let wav = wrapPCM24kAsWAV(pcm)
         do {
-            try AVAudioSession.sharedInstance().setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .allowBluetoothHFP])
+            try AVAudioSession.sharedInstance().setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .allowBluetoothHFP, .mixWithOthers])
             try AVAudioSession.sharedInstance().setActive(true)
             let p = try AVAudioPlayer(data: wav)
             player = p

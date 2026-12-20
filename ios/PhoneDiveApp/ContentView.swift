@@ -5,11 +5,14 @@ import UIKit
 struct ContentView: View {
     @Bindable var agent: PhoneDiveAgent
     @State private var quickCommand = ""
+    @FocusState private var commandFocused: Bool
     @State private var showPairingSheet = false
     @State private var showAdvanced = false
     @State private var showLogs = false
     @State private var authBusy = false
     @State private var authStatus = ""
+    @State private var refreshingModels = false
+    @State private var customModel = ""
     @State private var newNoteApp = ""
     @State private var newNoteText = ""
     @State private var newMacroName = ""
@@ -81,10 +84,14 @@ struct ContentView: View {
                 showPairingSheet = true
             } label: {
                 HStack(spacing: 7) {
-                    Circle()
-                        .fill(agent.controller.isReady ? accentGreen : (agent.controller.devices.isEmpty ? accentRed : .orange))
-                        .frame(width: 8, height: 8)
-                    Text(agent.controller.isReady ? "Live" : (agent.controller.devices.isEmpty ? "Pair" : "Connect"))
+                    if agent.controller.connecting || agent.controller.pairing || agent.controller.tunnelBusy {
+                        ProgressView().controlSize(.mini).tint(textPrimary)
+                    } else {
+                        Circle()
+                            .fill(agent.controller.isReady ? accentGreen : (agent.controller.devices.isEmpty ? accentRed : .orange))
+                            .frame(width: 8, height: 8)
+                    }
+                    Text(agent.controller.connecting ? "Connecting" : agent.controller.isReady ? "Live" : (agent.controller.devices.isEmpty ? "Set up" : "Connect"))
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(textPrimary)
                 }
@@ -139,18 +146,30 @@ struct ContentView: View {
                     Task {
                         if agent.sessionActive {
                             await agent.stopSession()
+                        } else if agent.controller.initialized && agent.controller.devices.isEmpty {
+                            // Without pairing, PhoneDive cannot tap. Show the setup instead of a silent failure.
+                            showPairingSheet = true
                         } else {
                             await agent.startSession(listenNow: agent.prefs.micMode != .type)
                         }
                     }
                 } label: {
-                    Text(agent.sessionActive ? "Stop Session" : "Start Diving")
+                    HStack(spacing: 8) {
+                        if agent.starting {
+                            ProgressView().tint(.white).controlSize(.small)
+                        }
+                        Text(agent.starting ? (agent.controller.connecting ? "Connecting to iPhone…" : "Starting…")
+                             : (agent.sessionActive ? "Stop Session" : "Start Diving"))
+                            .contentTransition(.opacity)
+                    }
                         .font(.subheadline.weight(.bold))
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 13)
-                        .background(agent.sessionActive ? accentRed : accentBlue, in: RoundedRectangle(cornerRadius: 14))
+                        .background(agent.sessionActive ? accentRed : accentBlue.opacity(agent.starting ? 0.7 : 1), in: RoundedRectangle(cornerRadius: 14))
                         .foregroundStyle(.white)
                 }
+                .disabled(agent.starting)
+                .animation(.snappy, value: agent.starting)
 
                 if agent.sessionActive {
                     Button {
@@ -210,6 +229,8 @@ struct ContentView: View {
     private var quickCommandBar: some View {
         HStack(spacing: 8) {
             TextField("Ask or run a command… (AR / EN)", text: $quickCommand)
+                .focused($commandFocused)
+                .onChange(of: agent.focusCommandToken) { _, _ in commandFocused = true }
                 .font(.subheadline)
                 .foregroundStyle(textPrimary)
                 .submitLabel(.go)
@@ -342,12 +363,12 @@ struct ContentView: View {
                     Text(agent.controller.isReady ? "Connected & Controlling" : agent.controller.statusMessage)
                         .font(.subheadline.weight(.medium))
                         .foregroundStyle(textPrimary)
-                    Text("Tunnel: \(String(describing: agent.controller.tunnel.status)) · AppService: \(agent.controller.launcher.isAvailable ? "Ready" : "Standby")")
+                    Text("Tunnel: \(agent.controller.tunnelText) · Paired: \(agent.controller.devices.isEmpty ? "No" : "Yes") · App launch: \(agent.controller.launcher.isAvailable ? "Ready" : "Off")")
                         .font(.caption2)
                         .foregroundStyle(textMuted)
                 }
                 Spacer()
-                Button(agent.controller.devices.isEmpty ? "Pair" : "Setup") {
+                Button(agent.controller.devices.isEmpty ? "Set up" : "Manage") {
                     showPairingSheet = true
                 }
                 .font(.caption.weight(.bold))
@@ -456,7 +477,7 @@ struct ContentView: View {
             if !authStatus.isEmpty {
                 Text(authStatus).font(.caption2).foregroundStyle(textMuted)
             }
-            plainField("Model (e.g. gpt-5.4)", text: $agent.prefs.chatGptModel)
+            chatGptPickers
 
         case .deepseek:
             secureField("DeepSeek API Key", text: $agent.prefs.deepseekKey)
@@ -680,5 +701,110 @@ struct ContentView: View {
             .padding(10)
             .background(bgField, in: RoundedRectangle(cornerRadius: 10))
             .overlay(RoundedRectangle(cornerRadius: 10).stroke(strokeSubtle, lineWidth: 1))
+    }
+}
+
+// MARK: - ChatGPT model and reasoning pickers
+
+extension ContentView {
+    @ViewBuilder
+    var chatGptPickers: some View {
+        let prefs = agent.prefs
+        let models = prefs.chatGptModels
+        let model = prefs.chatGptModel
+        let info = models.first { $0.id == model }
+        let efforts = prefs.chatGptAllowedEfforts(model)
+        let effort = prefs.chatGptEffectiveEffort(model)
+
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Model").font(.caption.weight(.bold)).foregroundStyle(.secondary)
+            Menu {
+                ForEach(models) { m in
+                    Button {
+                        agent.prefs.chatGptModel = m.id
+                    } label: {
+                        if m.id == model { Label(m.name, systemImage: "checkmark") } else { Text(m.name) }
+                    }
+                }
+                if models.isEmpty {
+                    Text(prefs.chatGptSignedIn ? "No model list yet. Tap Refresh list." : "Sign in to load your model list.")
+                }
+            } label: {
+                pickerLabel(info?.name ?? model)
+            }
+            if let info, !info.description.isEmpty {
+                Text(info.description).font(.caption2).foregroundStyle(.secondary)
+            } else if info == nil, !models.isEmpty {
+                Text("This model is not in your list.").font(.caption2).foregroundStyle(.orange)
+            }
+            HStack(spacing: 8) {
+                TextField("Other model id", text: $customModel)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .font(.caption)
+                    .padding(8)
+                    .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
+                Button("Use") {
+                    let id = customModel.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !id.isEmpty { agent.prefs.chatGptModel = id; customModel = "" }
+                }
+                .font(.caption.weight(.semibold))
+                .disabled(customModel.trimmingCharacters(in: .whitespaces).isEmpty)
+            }
+
+            Text("Reasoning").font(.caption.weight(.bold)).foregroundStyle(.secondary).padding(.top, 4)
+            Menu {
+                ForEach(efforts, id: \.self) { e in
+                    Button {
+                        agent.prefs.chatGptEfforts[model] = e
+                    } label: {
+                        if e == effort { Label(Self.effortLabel(e), systemImage: "checkmark") } else { Text(Self.effortLabel(e)) }
+                    }
+                }
+            } label: {
+                pickerLabel(Self.effortLabel(effort))
+            }
+            Text("Higher levels think longer, so each phone step takes more time.")
+                .font(.caption2).foregroundStyle(.secondary)
+
+            if prefs.chatGptSignedIn {
+                Button {
+                    Task {
+                        refreshingModels = true
+                        do {
+                            let list = try await agent.chatGptAuth.refreshModels()
+                            authStatus = "\(list.count) models loaded"
+                        } catch {
+                            authStatus = error.localizedDescription
+                        }
+                        refreshingModels = false
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        if refreshingModels { ProgressView().controlSize(.mini) }
+                        Text(refreshingModels ? "Refreshing…" : "Refresh list")
+                    }
+                    .font(.caption.weight(.semibold))
+                }
+                .disabled(refreshingModels)
+                .padding(.top, 2)
+            }
+        }
+    }
+
+    static func effortLabel(_ e: String) -> String {
+        e == "xhigh" ? "Extra high" : e.prefix(1).uppercased() + e.dropFirst()
+    }
+
+    func pickerLabel(_ text: String) -> some View {
+        HStack {
+            Text(text).font(.subheadline).foregroundStyle(.white)
+            Spacer()
+            Image(systemName: "chevron.up.chevron.down").font(.caption).foregroundStyle(.secondary)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.white.opacity(0.08)))
     }
 }

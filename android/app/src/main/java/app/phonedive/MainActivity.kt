@@ -3,6 +3,7 @@ package app.phonedive
 import java.util.Locale
 import android.Manifest
 import android.app.Activity
+import android.app.AlertDialog
 import android.app.role.RoleManager
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -416,11 +417,7 @@ class MainActivity : Activity() {
                     }
                 }
                 providerConfig.addView(btn, lp(bottom = 8))
-                val model = cleanInput("Model (e.g. gpt-5.4)", prefs.chatGptModel)
-                providerConfig.addView(keySaveRow(model, "Set") {
-                    prefs.chatGptModel = model.text.toString().trim().ifEmpty { "gpt-5.4" }
-                    Toast.makeText(this, "Saved", Toast.LENGTH_SHORT).show()
-                })
+                addChatGptModelPickers()
             }
             "gemini_live", "gemini_flash" -> {
                 if (prefs.provider == "gemini_live") {
@@ -606,6 +603,104 @@ class MainActivity : Activity() {
     private fun sectionLabel(s: String) = TextView(this).apply {
         text = s; textSize = 11.5f; letterSpacing = 0.08f; setTextColor(0xFF64748B.toInt())
         setTypeface(typeface, Typeface.BOLD); setPadding(dp(4f), 0, 0, 0)
+    }
+
+    /** The ChatGPT model and reasoning pickers. The list comes from the signed-in account. */
+    private fun addChatGptModelPickers() {
+        val models = prefs.chatGptModels
+        val model = prefs.chatGptModel
+        val info = models.firstOrNull { it.id == model }
+        val efforts = info?.efforts?.ifEmpty { null } ?: ChatGptModelInfo.STANDARD_EFFORTS
+        val effort = prefs.chatGptEffectiveEffort(model)
+
+        providerConfig.addView(rowLabel("Model"), lp(top = 4, bottom = 6))
+        providerConfig.addView(pickerField(info?.name ?: model) {
+            val names = models.map { it.name } + "Other model…"
+            AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle("ChatGPT model")
+                .setSingleChoiceItems(names.toTypedArray(), models.indexOfFirst { it.id == model }) { d, which ->
+                    d.dismiss()
+                    if (which < models.size) {
+                        prefs.chatGptModel = models[which].id
+                        AgentService.instance?.applySettings()
+                        renderProviders()
+                    } else askCustomChatGptModel()
+                }
+                .setNegativeButton("Cancel", null)
+                .show()
+        }, lp(bottom = 4))
+        val hint = when {
+            models.isEmpty() && prefs.chatGptSignedIn -> "No model list yet. Tap Refresh list."
+            models.isEmpty() -> "Sign in to load your model list."
+            info == null -> "This model is not in your list."
+            else -> info.description
+        }
+        if (hint.isNotBlank()) providerConfig.addView(mutedText(hint), lp(bottom = 10))
+
+        providerConfig.addView(rowLabel("Reasoning"), lp(bottom = 6))
+        providerConfig.addView(pickerField(effortLabel(effort)) {
+            AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle("Reasoning level")
+                .setSingleChoiceItems(efforts.map { effortLabel(it) }.toTypedArray(), efforts.indexOf(effort)) { d, which ->
+                    d.dismiss()
+                    prefs.setChatGptEffort(model, efforts[which])
+                    AgentService.instance?.applySettings()
+                    renderProviders()
+                }
+                .setNegativeButton("Cancel", null)
+                .show()
+        }, lp(bottom = 4))
+        providerConfig.addView(mutedText("Higher levels think longer, so each phone step takes more time."), lp(bottom = 8))
+
+        if (prefs.chatGptSignedIn) {
+            providerConfig.addView(TextView(this).apply {
+                text = "Refresh list"; textSize = 13f; setTypeface(typeface, Typeface.BOLD)
+                setTextColor(0xFF60A5FA.toInt()); setPadding(0, dp(6f), 0, dp(6f))
+                setOnClickListener {
+                    text = "Refreshing…"; isEnabled = false
+                    scope.launch {
+                        runCatching { chatGptAuth.refreshModels() }
+                            .onSuccess { Toast.makeText(this@MainActivity, "${it.size} models", Toast.LENGTH_SHORT).show() }
+                            .onFailure { Toast.makeText(this@MainActivity, it.message, Toast.LENGTH_LONG).show() }
+                        renderProviders()
+                    }
+                }
+            }, lp(bottom = 4))
+        }
+    }
+
+    private fun askCustomChatGptModel() {
+        val field = cleanInput("Model id, for example gpt-6.1-terra", prefs.chatGptModel)
+        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle("Other model")
+            .setView(field)
+            .setPositiveButton("Use") { _, _ ->
+                val id = field.text.toString().trim()
+                if (id.isNotEmpty()) {
+                    prefs.chatGptModel = id
+                    AgentService.instance?.applySettings()
+                    renderProviders()
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun effortLabel(e: String) = when (e) {
+        "xhigh" -> "Extra high"
+        else -> e.replaceFirstChar { it.uppercase() }
+    }
+
+    private fun pickerField(value: String, onClick: () -> Unit) = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+        setPadding(dp(12f), dp(11f), dp(12f), dp(11f))
+        background = rounded(bgField, 12f, strokeSubtle)
+        setOnClickListener { onClick() }
+        addView(TextView(this@MainActivity).apply {
+            text = value; textSize = 14f; setTextColor(textPrimary)
+            layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+        })
+        addView(TextView(this@MainActivity).apply { text = "▾"; textSize = 14f; setTextColor(textMuted) })
     }
 
     private fun rowLabel(s: String) = TextView(this).apply {

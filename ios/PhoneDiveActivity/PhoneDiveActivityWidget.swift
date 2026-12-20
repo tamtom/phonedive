@@ -1,13 +1,40 @@
 import ActivityKit
+import AppIntents
 import SwiftUI
 import WidgetKit
 
-private struct PhoneDiveOrb: View {
-    let phase: PhoneDiveAttributes.ContentState.Phase
-    let size: CGFloat
+private typealias Phase = PhoneDiveAttributes.ContentState.Phase
+private typealias State = PhoneDiveAttributes.ContentState
 
-    private var colors: [Color] {
-        switch phase {
+// MARK: - Phase style
+
+private extension Phase {
+    var title: String {
+        switch self {
+        case .idle: return "Ready"
+        case .listening: return "Listening"
+        case .thinking: return "Thinking"
+        case .acting: return "Acting"
+        case .waitingConfirm: return "Confirm"
+        case .answering: return "Reply"
+        case .error: return "Error"
+        }
+    }
+
+    var tint: Color {
+        switch self {
+        case .idle: return Color(red: 0.58, green: 0.64, blue: 0.72)
+        case .listening: return Color(red: 0.20, green: 0.83, blue: 0.60)
+        case .thinking: return Color(red: 0.65, green: 0.55, blue: 0.98)
+        case .acting: return Color(red: 0.13, green: 0.83, blue: 0.93)
+        case .waitingConfirm: return Color(red: 0.98, green: 0.75, blue: 0.14)
+        case .answering: return Color(red: 0.38, green: 0.65, blue: 0.98)
+        case .error: return Color(red: 0.97, green: 0.44, blue: 0.44)
+        }
+    }
+
+    var colors: [Color] {
+        switch self {
         case .listening: return [Color(red: 0.06, green: 0.73, blue: 0.51), Color(red: 0.02, green: 0.47, blue: 0.85)]
         case .thinking: return [Color(red: 0.23, green: 0.51, blue: 0.96), Color(red: 0.49, green: 0.23, blue: 0.93)]
         case .acting: return [Color(red: 0.02, green: 0.71, blue: 0.83), Color(red: 0.23, green: 0.51, blue: 0.96)]
@@ -18,92 +45,202 @@ private struct PhoneDiveOrb: View {
         }
     }
 
-    private var symbol: String {
-        switch phase {
+    var symbol: String {
+        switch self {
         case .listening: return "waveform"
         case .thinking: return "sparkles"
-        case .acting: return "bolt.fill"
+        case .acting: return "hand.tap.fill"
         case .waitingConfirm: return "exclamationmark.shield.fill"
         case .answering: return "text.bubble.fill"
         case .error: return "exclamationmark.triangle.fill"
-        case .idle: return "mic.slash"
+        case .idle: return "mic.fill"
         }
     }
+
+    /// Phases where a running timer helps the user see that PhoneDive works.
+    var showsTimer: Bool { self == .thinking || self == .acting || self == .listening }
+}
+
+private extension State {
+    /// The short word for the compact island.
+    var compactWord: String {
+        if phase == .acting && stepCount > 0 { return "Step \(stepCount)" }
+        return phase.title
+    }
+
+    /// The line under the title: the current step, or the status text.
+    var subtitle: String {
+        if phase == .acting, let step = stepText, !step.isEmpty { return step }
+        if phase == .listening { return "Speak now" }
+        if phase == .idle && micActive { return "Tap Talk or speak" }
+        return statusText
+    }
+}
+
+// MARK: - Parts
+
+private struct Orb: View {
+    let phase: Phase
+    let size: CGFloat
 
     var body: some View {
         ZStack {
             Circle()
-                .fill(LinearGradient(colors: colors, startPoint: .topLeading, endPoint: .bottomTrailing))
-                .frame(width: size, height: size)
-            Image(systemName: symbol)
-                .font(.system(size: size * 0.44, weight: .semibold))
+                .fill(LinearGradient(colors: phase.colors, startPoint: .topLeading, endPoint: .bottomTrailing))
+            Circle()
+                .stroke(phase.tint.opacity(0.55), lineWidth: max(1, size * 0.06))
+            Image(systemName: phase.symbol)
+                .font(.system(size: size * 0.46, weight: .semibold))
                 .foregroundStyle(.white)
+        }
+        .frame(width: size, height: size)
+    }
+}
+
+private struct Header: View {
+    let state: State
+    let orbSize: CGFloat
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Orb(phase: state.phase, size: orbSize)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(state.phase.title)
+                    .font(.headline)
+                    .foregroundStyle(state.phase.tint)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                    .fixedSize(horizontal: true, vertical: false)
+                HStack(spacing: 4) {
+                    if state.phase.showsTimer {
+                        Text(state.phaseSince, style: .timer)
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.white.opacity(0.55))
+                            .frame(maxWidth: 34, alignment: .leading)
+                    }
+                Text(state.subtitle)
+                    .font(.caption)
+                    .foregroundStyle(.white.opacity(0.75))
+                    .lineLimit(1)
+                }
+            }
         }
     }
 }
+
+private struct CircleButton: View {
+    let symbol: String
+    let tint: Color
+    let fill: Color
+    let action: String
+
+    var body: some View {
+        Button(intent: PhoneDiveActivityButtonIntent(action: action)) {
+            Image(systemName: symbol)
+                .font(.subheadline.weight(.bold))
+                .foregroundStyle(tint)
+                .frame(width: 36, height: 36)
+                .background(fill, in: Circle())
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+/// What the user said, the step, the reply and the action buttons.
+private struct DetailPanel: View {
+    let state: State
+    let compact: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: compact ? 6 : 8) {
+            if let user = state.userText, !user.isEmpty {
+                HStack(alignment: .top, spacing: 6) {
+                    Image(systemName: "person.fill")
+                        .font(.caption2)
+                        .foregroundStyle(.white.opacity(0.5))
+                    Text(user)
+                        .font(.caption)
+                        .foregroundStyle(.white.opacity(0.85))
+                        .lineLimit(compact ? 1 : 2)
+                }
+            }
+
+            if let question = state.confirmQuestion, !question.isEmpty {
+                Text(question)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .lineLimit(3)
+                HStack(spacing: 8) {
+                    confirmButton(state.confirmYesLabel ?? "Yes", color: .green, action: "confirm-yes")
+                    confirmButton(state.confirmNoLabel ?? "No", color: .red, action: "confirm-no")
+                }
+            } else if let reply = state.detailText, !reply.isEmpty, state.phase != .listening {
+                Text(reply)
+                    .font(compact ? .caption : .subheadline)
+                    .foregroundStyle(.white)
+                    .lineLimit(compact ? 3 : 5)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(compact ? 8 : 10)
+                    .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
+            }
+
+            if !compact {
+            HStack(spacing: 8) {
+                Button(intent: PhoneDiveListenIntent()) {
+                    Label(state.micActive ? "Mute" : "Talk", systemImage: state.micActive ? "mic.slash.fill" : "mic.fill")
+                        .font(.caption.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 8)
+                        .background(state.micActive ? Color.white.opacity(0.12) : Color.green.opacity(0.8), in: Capsule())
+                        .foregroundStyle(.white)
+                }
+                .buttonStyle(.plain)
+                Link(destination: PhoneDiveAttributes.replyURL) {
+                    Label("Type", systemImage: "keyboard")
+                        .font(.caption.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 8)
+                        .background(Color.white.opacity(0.12), in: Capsule())
+                        .foregroundStyle(.white)
+                }
+            }
+            }
+        }
+    }
+
+    private func confirmButton(_ label: String, color: Color, action: String) -> some View {
+        Button(intent: PhoneDiveActivityButtonIntent(action: action)) {
+            Text(label)
+                .font(.caption.weight(.bold))
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 8)
+                .background(color.opacity(0.85), in: Capsule())
+                .foregroundStyle(.white)
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+// MARK: - Widget
 
 @main
 struct PhoneDiveActivityWidget: Widget {
     var body: some WidgetConfiguration {
         ActivityConfiguration(for: PhoneDiveAttributes.self) { context in
+            // Lock Screen and banner.
             VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 12) {
-                    PhoneDiveOrb(phase: context.state.phase, size: 42)
-                    VStack(alignment: .leading, spacing: 2) {
-                        HStack(spacing: 6) {
-                            Text("PhoneDive")
-                                .font(.headline)
-                                .foregroundStyle(.white)
-                            Text(context.state.providerLabel)
-                                .font(.caption2.weight(.semibold))
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 2)
-                                .background(Color.white.opacity(0.12), in: Capsule())
-                                .foregroundStyle(.white.opacity(0.85))
-                        }
-                        Text(context.state.statusText)
-                            .font(.subheadline)
-                            .foregroundStyle(.white.opacity(0.75))
-                            .lineLimit(1)
-                    }
-                    Spacer()
-                    Link(destination: PhoneDiveAttributes.stopURL) {
-                        Image(systemName: "stop.circle.fill")
-                            .font(.title2)
-                            .foregroundStyle(.red.opacity(0.9))
-                    }
+                HStack {
+                    Header(state: context.state, orbSize: 40)
+                    Spacer(minLength: 6)
+                    Text(context.state.providerLabel)
+                        .font(.caption2.weight(.semibold))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(Color.white.opacity(0.12), in: Capsule())
+                        .foregroundStyle(.white.opacity(0.8))
+                    CircleButton(symbol: "xmark", tint: .white, fill: .red.opacity(0.75), action: "stop")
                 }
-
-                if let question = context.state.confirmQuestion, !question.isEmpty {
-                    Text(question)
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(.white)
-                        .lineLimit(2)
-                    HStack(spacing: 10) {
-                        Link(destination: PhoneDiveAttributes.confirmYesURL) {
-                            Text(context.state.confirmYesLabel ?? "Yes")
-                                .font(.subheadline.weight(.semibold))
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 8)
-                                .background(Color.green.opacity(0.85), in: RoundedRectangle(cornerRadius: 10))
-                                .foregroundStyle(.white)
-                        }
-                        Link(destination: PhoneDiveAttributes.confirmNoURL) {
-                            Text(context.state.confirmNoLabel ?? "No")
-                                .font(.subheadline.weight(.semibold))
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 8)
-                                .background(Color.red.opacity(0.8), in: RoundedRectangle(cornerRadius: 10))
-                                .foregroundStyle(.white)
-                        }
-                    }
-                } else if let detail = context.state.detailText, !detail.isEmpty {
-                    Text(detail)
-                        .font(.subheadline)
-                        .foregroundStyle(.white.opacity(0.92))
-                        .lineLimit(3)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
+                DetailPanel(state: context.state, compact: false)
             }
             .padding(16)
             .activityBackgroundTint(Color(red: 0.05, green: 0.07, blue: 0.11))
@@ -111,90 +248,51 @@ struct PhoneDiveActivityWidget: Widget {
         } dynamicIsland: { context in
             DynamicIsland {
                 DynamicIslandExpandedRegion(.leading) {
-                    PhoneDiveOrb(phase: context.state.phase, size: 36)
+                    Header(state: context.state, orbSize: 38)
                         .padding(.leading, 4)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 DynamicIslandExpandedRegion(.trailing) {
-                    HStack(spacing: 8) {
-                        Link(destination: PhoneDiveAttributes.listenURL) {
-                            Image(systemName: context.state.micActive ? "mic.fill" : "mic.slash.fill")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(context.state.micActive ? .green : .secondary)
-                                .frame(width: 34, height: 34)
-                                .background(Color.white.opacity(0.1), in: Circle())
-                        }
-                        Link(destination: PhoneDiveAttributes.stopURL) {
-                            Image(systemName: "xmark")
-                                .font(.caption.weight(.bold))
+                    HStack(spacing: 6) {
+                        Button(intent: PhoneDiveListenIntent()) {
+                            Image(systemName: context.state.micActive ? "mic.slash.fill" : "mic.fill")
+                                .font(.subheadline.weight(.bold))
                                 .foregroundStyle(.white)
-                                .frame(width: 34, height: 34)
-                                .background(Color.red.opacity(0.75), in: Circle())
+                                .frame(width: 36, height: 36)
+                                .background(context.state.micActive ? Color.white.opacity(0.15) : Color.green.opacity(0.8), in: Circle())
                         }
+                        .buttonStyle(.plain)
+                        Link(destination: PhoneDiveAttributes.replyURL) {
+                            Image(systemName: "keyboard")
+                                .font(.subheadline.weight(.bold))
+                                .foregroundStyle(.white)
+                                .frame(width: 36, height: 36)
+                                .background(Color.white.opacity(0.15), in: Circle())
+                        }
+                        CircleButton(symbol: "xmark", tint: .white, fill: .red.opacity(0.75), action: "stop")
                     }
-                }
-                DynamicIslandExpandedRegion(.center) {
-                    VStack(spacing: 2) {
-                        Text("PhoneDive")
-                            .font(.subheadline.weight(.bold))
-                        Text(context.state.statusText)
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    }
+                    .padding(.trailing, 4)
                 }
                 DynamicIslandExpandedRegion(.bottom) {
-                    VStack(alignment: .leading, spacing: 8) {
-                        if let question = context.state.confirmQuestion, !question.isEmpty {
-                            Text(question)
-                                .font(.caption.weight(.medium))
-                                .lineLimit(2)
-                            HStack(spacing: 8) {
-                                Link(destination: PhoneDiveAttributes.confirmYesURL) {
-                                    Text(context.state.confirmYesLabel ?? "Yes")
-                                        .font(.caption.weight(.semibold))
-                                        .frame(maxWidth: .infinity)
-                                        .padding(.vertical, 6)
-                                        .background(Color.green.opacity(0.85), in: Capsule())
-                                        .foregroundStyle(.white)
-                                }
-                                Link(destination: PhoneDiveAttributes.confirmNoURL) {
-                                    Text(context.state.confirmNoLabel ?? "No")
-                                        .font(.caption.weight(.semibold))
-                                        .frame(maxWidth: .infinity)
-                                        .padding(.vertical, 6)
-                                        .background(Color.red.opacity(0.8), in: Capsule())
-                                        .foregroundStyle(.white)
-                                }
-                            }
-                        } else if let detail = context.state.detailText, !detail.isEmpty {
-                            Text(detail)
-                                .font(.caption)
-                                .foregroundStyle(.white.opacity(0.9))
-                                .lineLimit(3)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                    }
-                    .padding(.horizontal, 6)
-                    .padding(.bottom, 4)
+                    DetailPanel(state: context.state, compact: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 4)
+                        .padding(.top, 2)
                 }
             } compactLeading: {
-                PhoneDiveOrb(phase: context.state.phase, size: 22)
+                Orb(phase: context.state.phase, size: 22)
             } compactTrailing: {
-                if context.state.phase == .waitingConfirm {
-                    Image(systemName: "exclamationmark.circle.fill")
-                        .foregroundStyle(.orange)
-                } else if context.state.micActive {
-                    Image(systemName: "waveform")
-                        .foregroundStyle(.cyan)
-                } else {
-                    Text(context.state.statusText.prefix(8))
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
+                Text(context.state.compactWord)
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(context.state.phase.tint)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.7)
+                    .frame(maxWidth: 62)
             } minimal: {
-                PhoneDiveOrb(phase: context.state.phase, size: 22)
+                Orb(phase: context.state.phase, size: 22)
             }
             .widgetURL(PhoneDiveAttributes.openURL)
+            .keylineTint(context.state.phase.tint)
         }
     }
 }

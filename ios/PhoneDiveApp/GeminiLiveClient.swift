@@ -8,6 +8,10 @@ final class GeminiLiveClient {
     var onPhase: ((PhoneDiveAttributes.ContentState.Phase, String) -> Void)?
     var onUserTranscript: ((String) -> Void)?
     var onAgentTranscript: ((String) -> Void)?
+    /// The user starts a new utterance.
+    var onNewUserTurn: (() -> Void)?
+    /// A phone command starts, with its grammar text.
+    var onStep: ((String) -> Void)?
     var onRms: ((Float) -> Void)?
     var onMicSleep: (() -> Void)?
     var onError: ((String) -> Void)?
@@ -105,6 +109,8 @@ final class GeminiLiveClient {
     }
 
     func sendText(_ text: String) {
+        onLog?("live: typed: \"\(text.prefix(200))\"")
+        toolCallsThisRequest = 0
         stopPlayback()
         ensureConnected()
         lastActivityAt = Date()
@@ -228,6 +234,20 @@ final class GeminiLiveClient {
         ws = nil
     }
 
+    /// Runs [work] and returns [fallback] if it takes longer than [seconds].
+    @MainActor
+    static func withTimeout<T>(_ seconds: Double, _ fallback: T, _ work: @escaping @MainActor () async -> T) async -> T {
+        let box = TimeoutBox<T>()
+        let task = Task { @MainActor in box.value = await work() }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(seconds))
+        while box.value == nil && ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+        if let value = box.value { return value }
+        task.cancel()
+        return fallback
+    }
+
     private func startWatchdog() {
         watchdogTask?.cancel()
         watchdogTask = Task { [weak self] in
@@ -238,8 +258,14 @@ final class GeminiLiveClient {
                 if self.userSpeaking && now.timeIntervalSince(self.userSpeakingSince) > 60 {
                     self.userSpeaking = false
                 }
-                let quiet = !self.userSpeaking && !self.modelBusy && self.toolsRunning == 0 && !self.awaitingConfirm
                 let idleFor = now.timeIntervalSince(max(self.lastActivityAt, self.playbackEndsAt))
+                // A lost "turn complete" must not leave "Thinking…" on the screen for all time.
+                if self.modelBusy && self.toolsRunning == 0 && !self.awaitingConfirm && idleFor > 20 {
+                    self.onLog?("live: no answer from the model for \(Int(idleFor)) s, back to ready")
+                    self.modelBusy = false
+                    self.onPhase?(self.micStreaming ? .listening : .idle, self.micStreaming ? "Listening…" : "Ready")
+                }
+                let quiet = !self.userSpeaking && !self.modelBusy && self.toolsRunning == 0 && !self.awaitingConfirm
 
                 // Auto-sleep mic in Smart PTT mode after follow-up window
                 if self.micStreaming && self.prefs.micMode == .smart && quiet && idleFor > Double(self.prefs.followUpSeconds) {
@@ -442,7 +468,12 @@ You are PhoneDive Live, an ultra-fast real-time iPhone voice & screen agent on i
            let piece = inp["text"] as? String, !piece.isEmpty {
             lastActivityAt = now
             if freshUtterance { freshUtterance = false; actionMode = false }
-            if turnEnded { userTurn = ""; turnEnded = false }
+            if turnEnded || userTurn.isEmpty {
+                userTurn = ""
+                turnEnded = false
+                toolCallsThisRequest = 0
+                onNewUserTurn?()
+            }
             userTurn += piece
             let clean = userTurn.trimmingCharacters(in: .whitespacesAndNewlines)
             if !clean.isEmpty {
@@ -550,13 +581,13 @@ You are PhoneDive Live, an ultra-fast real-time iPhone voice & screen agent on i
                 let id = c["id"] as? String ?? ""
                 let name = c["name"] as? String ?? ""
                 let args = c["args"] as? [String: Any] ?? [:]
-                self.onLog?("live: tool \(name)")
+                self.onLog?("live: tool call: \(name)(\(String(describing: args).prefix(200)))")
                 self.onPhase?(.acting, name == "run_commands" ? "Acting…" : "Reading screen…")
 
                 let resultText: String
                 switch name {
                 case "read_screen":
-                    if let obs = await self.controller.observe(includeImage: false, annotateSoM: false) {
+                    if let obs = await Self.withTimeout(6, nil, { await self.controller.observe(includeImage: false, annotateSoM: false) }) {
                         resultText = "Screen \(obs.width)x\(obs.height) (\(obs.appHint))\n\(obs.describe())"
                     } else {
                         resultText = "Screen not available (connect Phone Control first)."
@@ -567,10 +598,15 @@ You are PhoneDive Live, an ultra-fast real-time iPhone voice & screen agent on i
                         ? (PhoneBrain.latestOTP() ?? "No recent OTP found in clipboard.")
                         : PhoneBrain.readClipboard()
                 case "run_commands":
-                    resultText = await self.runLiveCommands(args["commands"] as? String ?? "")
+                    // A tool call must always answer, or the model waits for all time.
+                    // The confirm card has its own 30 s limit, so allow it in the limit.
+                    resultText = await Self.withTimeout(45, "Timed out: the phone did not finish this command in 45 s. Read the screen and decide the next step.") {
+                        await self.runLiveCommands(args["commands"] as? String ?? "")
+                    }
                 default:
                     resultText = "Unknown tool \(name)"
                 }
+                self.onLog?("live: tool result: \(resultText.replacingOccurrences(of: "\n", with: " | ").prefix(260))")
                 responses.append([
                     "id": id,
                     "name": name,
@@ -583,11 +619,42 @@ You are PhoneDive Live, an ultra-fast real-time iPhone voice & screen agent on i
         }
     }
 
+    /// The model can send the same command again before it sees the first result.
+    /// The same commands within 4 s run only once; the copy gets the first result.
+    private var lastCommands: (text: String, at: Date, result: String)?
+
+    /// The phone tool calls since the user last spoke or typed. A runaway loop stops at the limit.
+    private var toolCallsThisRequest = 0
+    private static let maxToolCallsPerRequest = 14
+
     private func runLiveCommands(_ raw: String) async -> String {
+        let key = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        toolCallsThisRequest += 1
+        if toolCallsThisRequest > Self.maxToolCallsPerRequest {
+            onLog?("live: step limit reached (\(Self.maxToolCallsPerRequest)), command refused: \(key.prefix(80))")
+            return "STOP. This request already used \(Self.maxToolCallsPerRequest) phone steps. Do not call any tool again. "
+                + "Say in one short sentence what blocked you, then wait for the user."
+        }
+        if let last = lastCommands, last.text == key, Date().timeIntervalSince(last.at) < 4 {
+            onLog?("live: duplicate command skipped: \(key.prefix(120))")
+            return last.result + "\n(This command already ran. Do not send it again.)"
+        }
+        let result = await runLiveCommandsNow(raw)
+        lastCommands = (key, Date(), result)
+        return result
+    }
+
+    private func runLiveCommandsNow(_ raw: String) async -> String {
         let before = await controller.observe(includeImage: false, annotateSoM: false)
         var logs: [String] = []
+        var changedScreen = false
+        var parsedAny = false
         for line in raw.split(separator: "\n") {
-            guard let cmd = Grammar.parse(String(line)) else { continue }
+            guard let cmd = Grammar.parse(String(line)) else {
+                logs.append("\(line) -> NOT RUN: this is not a valid command.")
+                continue
+            }
+            parsedAny = true
             if let before, let risk = SafetyGuard.risk(for: cmd, observation: before) {
                 let ok = await requestConfirmation(risk: risk)
                 if !ok {
@@ -595,11 +662,27 @@ You are PhoneDive Live, an ultra-fast real-time iPhone voice & screen agent on i
                     break
                 }
             }
+            onStep?(cmd.raw)
             let out = await controller.execute(cmd, observation: before)
             logs.append("\(cmd.raw) -> \(out.note)")
+            if cmd.mutating { changedScreen = true }
         }
-        await controller.waitForFreshFrame(timeoutMs: 900)
-        let after = await controller.observe(includeImage: false, annotateSoM: false)
+        if !parsedAny {
+            return "Nothing ran: no valid command.\n\(logs.joined(separator: "\n"))\n"
+                + "Use the command grammar, for example: open \"YouTube\", tap #3, type \"lofi\", back, home."
+        }
+        // An app launch or a tap takes time to draw. Without this wait, the result showed the old
+        // screen, the model thought the command failed, and it sent the command again and again.
+        var after = await controller.observe(includeImage: false, annotateSoM: false)
+        if changedScreen, let before {
+            let deadline = ContinuousClock.now.advanced(by: .milliseconds(2500))
+            while after?.fingerprint == before.fingerprint && ContinuousClock.now < deadline {
+                await controller.waitForFreshFrame(timeoutMs: 400)
+                after = await controller.observe(includeImage: false, annotateSoM: false)
+            }
+        } else {
+            await controller.waitForFreshFrame(timeoutMs: 600)
+        }
         pushScreenIfChanged(force: true)
         let diff = (before != nil && after != nil) ? ScreenObservation.diff(before!, after!) : "updated"
         return "Executed:\n\(logs.joined(separator: "\n"))\nScreen diff: \(diff)\n\(after?.describe().prefix(2200) ?? "")"
@@ -634,10 +717,17 @@ You are PhoneDive Live, an ultra-fast real-time iPhone voice & screen agent on i
     // MARK: - Full-Duplex AVAudioEngine (VoiceProcessingIO AEC/NS)
 
     private func startAudioEngine() {
+        var stage = "category"
         do {
             let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.playAndRecord, mode: .voiceChat, options: [.defaultToSpeaker, .allowBluetoothHFP])
-            try session.setPreferredSampleRate(16000)
+            // In the background, iOS refuses a category change (error '!int'). The keep-alive already
+            // sets this category for the session, so the island Talk button works from another app.
+            if session.category != .playAndRecord || session.mode != .voiceChat {
+                try session.setCategory(.playAndRecord, mode: .voiceChat, options: BackgroundKeepAlive.voiceOptions)
+            }
+            stage = "sample rate"
+            try? session.setPreferredSampleRate(16000)
+            stage = "activate"
             try session.setActive(true)
 
             let engine = audioEngine ?? AVAudioEngine()
@@ -675,13 +765,14 @@ You are PhoneDive Live, an ultra-fast real-time iPhone voice & screen agent on i
             }
 
             if !engine.isRunning {
+                stage = "engine start"
                 engine.prepare()
                 try engine.start()
             }
             if !player.isPlaying { player.play() }
             onLog?("live: mic streaming (\(Int(hwFormat.sampleRate))Hz -> 16kHz)")
         } catch {
-            onError?("Live audio failed: \(error.localizedDescription)")
+            onError?("Live audio failed at \(stage): \(error.localizedDescription)")
         }
     }
 
@@ -717,3 +808,5 @@ You are PhoneDive Live, an ultra-fast real-time iPhone voice & screen agent on i
         player.scheduleBuffer(buf, completionHandler: nil)
     }
 }
+
+@MainActor private final class TimeoutBox<T> { var value: T? }
