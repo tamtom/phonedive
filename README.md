@@ -1,38 +1,56 @@
-# PhoneDive 10x
+# PhoneDive
 
-**The 10x Skydive for Android** — a real-time voice, vision, and Android-native AI operator running directly on Android 13–16 (API 33–36) with zero provider lock-in.
+**Real-time voice, vision, and on-device AI operator for Android & iOS 27 — with zero provider lock-in.**
 
-## What Makes PhoneDive 10x
+## Monorepo Layout
 
-- **5-Provider AI Brain (Zero Lock-In, OkHttp 5.5.1 Pooled Sockets):**
-  - **Gemini Live (`gemini-live-1`)** — Full-duplex WebSocket (`BidiGenerateContent` + `contextWindowCompression` + `sessionResumption`), native Jordanian Arabic + English code-mixing, native neural voice with barge-in, event-driven clean window frames, and native tool calling (Free AI Studio tier: 20 sessions/day, up to 60 min each).
-  - **ChatGPT Subscription (Official OpenAI SIWC OAuth)** — Policy-compliant PKCE OAuth (`chatgpt.tokens.use.direct`) hitting the Responses API (`POST /v1/responses`, `store: false`, `stream: true`) using your existing ChatGPT plan with zero Mac bridge.
-  - **DeepSeek Flash (`deepseek-flash` / DeepSeek-V4.1-Flash)** — Streaming multi-action execution with prompt-cache-first ordering (`$0.003/1M` off-peak cached input).
-  - **Gemini 3.8 Flash** — Free Google AI Studio streaming vision + text.
-  - **Claude Code Bridge** — Your own Claude Pro/Max plan via local bridge (`bridge/claude-bridge.mjs`, personal use only).
-- **Anti-Hijack 3-Mode Speaking UX:**
-  - **Smart Tap / Walkie-Talkie PTT (Default):** Mic is physically **OFF** at rest. Tap the pill, hold **Volume Down**, or use the **Default Assistant gesture** to speak, with an 8s post-task follow-up window before auto-sleeping.
-  - **Skydive Hands-Free Live:** Hardware near-field audio (`VOICE_COMMUNICATION` + AEC/NS) + RMS proximity gate + AI `ignore` command for side conversations.
-  - **Silent Type Only:** Swipe the pill left anytime to open the inline Command & Mic-Mode bar over any app.
-- **Speech-to-text for Arabic + English in one sentence:** With a Gemini key, the app records the audio, finds speech on the phone with Silero VAD, and streams each sentence to **`gemini-transcribe-live-1`**. The app decides the end of speech: a pause of 1.2 s by default (Settings → Voice → Pause). A task starts on the final text only; "open X and …" opens X while you still speak. With no key or no network, the Android `SpeechRecognizer` does the work. The last 10 sentences stay on the phone as WAV files in `files/stt/` for debugging.
-- **Natural Arabic & English Voice Output:** Quiet text-only cards (default), free **`gemini-3.8-flash-tts`**, or **100% offline Jordanian Arabic (`ar_JO-kareem-medium` via Sherpa-ONNX TTS Engine)**.
-- **Android Intent Teleportation (10x–30x faster than tapping UI):** Direct OS intents for Maps, Navigation, YouTube search, Play Store, Alarms/Timers, 19 Android Settings pages, 11 Default App Roles, plus 0ms offline tools (math, unit conversions, world clock, battery/storage).
-- **Skill Memory & Teach-by-Showing:** Record any workflow once with your finger → replay semantically by `viewId`/label in ~1s with 0 LLM calls, plus per-app personal notes.
-- **Phone Brain (Opt-In):** Read recent notifications, extract OTPs, and read clipboard context across apps.
-- **Skydive-Grade Visuals & Reliability:** Android 13+ `AccessibilityInputConnection` (works in WebViews/Flutter/Compose), crisp 960px Q78 screenshots + Set-of-Marks (`#N`) auto-tagging, Region-aware safe swipes, expressive edge-flipping cursor, boxes/arrows/contrast-rimmed vector ink, and smart anchored movable answer cards with Follow-up/Copy/Speak.
+```text
+phonedive/
+├── android/      # Android 13–16 (API 33–36) app (`app.phonedive`)
+├── ios/          # iOS 27 standalone Swift 6 app (`PhoneDive` + `PhoneDiveTunnel` + `PhoneDiveActivity`)
+├── bridge/       # Shared Claude Code local bridge (`claude-bridge.mjs`)
+├── docs/         # Architecture & parity matrix
+└── tools/        # Android (`dev.sh`) & iOS (`ios-build.sh`) CLI helpers
+```
+
+## Shared Capabilities (Android & iOS)
+
+- **5-Provider AI Brain (Zero Lock-In):**
+  - **Gemini Live (`gemini-4-live` / `gemini-live-1`)** — Full-duplex WebSocket (`BidiGenerateContent` + `contextWindowCompression` + `sessionResumption` + configurable keep-alive), native Jordanian Arabic + English code-mixing, hardware AEC/NS, live screen frames, native tool calling, and strict silent-action muting (never narrates after actions).
+  - **ChatGPT Subscription (Official OpenAI SIWC PKCE OAuth)** — Policy-compliant `chatgpt.tokens.use.direct` hitting the public Responses API (`POST /v1/responses`, `store: false`, `stream: true`) using your own ChatGPT plan.
+  - **DeepSeek (`deepseek-flash` / `deepseek-chat`)** — Streaming line-by-line execution with prompt-cache-first ordering.
+  - **Gemini 3.8 Flash** — Free Google AI Studio multimodal vision + SSE streaming.
+  - **Claude Code Bridge** — Your own Claude Pro/Max subscription via `bridge/claude-bridge.mjs`.
+- **Anti-Hijack 3-Mode Speaking UX:** Smart PTT (default, mic OFF at rest + follow-up window), Hands-Free Live (AEC/NS + side-conversation filter), and Silent Type.
+- **Streaming Bilingual Speech-to-Text:** `gemini-transcribe-live-1` with configurable end-of-speech pause (default `1.2s`), early-open while speaking, debug WAV ring buffer (`stt/`), and offline fallback (Android `SpeechRecognizer` / Apple `SFSpeechRecognizer`).
+- **Natural Bilingual Voice Output:** Quiet text-card mode (default), `gemini-3.8-flash-tts`, or system neural TTS (including Sherpa-ONNX Jordanian Arabic on Android and `AVSpeechSynthesizer` on iOS).
+- **Instant Teleportation & 0ms Offline Tools:** Direct deep-link execution for Maps, Navigation, YouTube, Play Store / App Store, Settings pages, Apple Shortcuts / Android Roles, plus 0ms offline Battery, Storage, Time/Date, World Clock, Unit Conversions, and Calculator.
+- **Skill Memory, Per-App Notes & Phone Brain:** 0-LLM macro replay, per-app personal notes injected into prompts, and opt-in Clipboard/OTP/Notification context.
+- **Strict Safety Guard:** Explicit Yes/No confirmation (tap or spoken) before send, pay, buy, delete, post, install, call, or password actions.
+
+## Platform-Specific Engines
+
+| Feature | Android (`android/`) | iOS (`ios/`) |
+|---|---|---|
+| **Screen Vision** | API 34+ `takeScreenshotOfWindow()` + Accessibility tree + Set-of-Marks (`#N`) | On-device iOS 27 `CellUse` capture + Apple Vision AR/EN OCR + Set-of-Marks (`#N`) |
+| **Control & Typing** | `AccessibilityService` + `AccessibilityInputConnection` | Embedded `NEPacketTunnelProvider` (`PhoneDiveTunnel`) + Rust `idevice` HID + Arabic `Cmd+V` paste |
+| **Direct App Launch** | Android PackageManager & Intents | Upgraded Rust `phonedive_launch_bundle` over iOS `AppService` (50+ AR/EN app aliases) |
+| **Live Overlay / Triggers** | Floating Pill, Volume-Down PTT, Default Assistant, Widget, Hey Jarvis wake word | Dynamic Island & Lock Screen Live Activity (`PhoneDiveActivity`), Action Button & Siri `AppIntents` |
 
 ## Build & Install
 
-### Android (`android/`)
-
+### Android
 ```sh
 cd android
 ./gradlew assembleDebug
 adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
 
-### iOS (`ios/`)
+### iOS (iOS 27 + Xcode 27)
+```sh
+cp ios/Config/Local.xcconfig.example ios/Config/Local.xcconfig
+# Set PHONEDIVE_BUNDLE_ID and PHONEDIVE_TEAM in ios/Config/Local.xcconfig
+bash tools/ios-build.sh
+```
 
-See [ios/README.md](ios/README.md) for the standalone iOS 27 build (embedded `CellUse` loopback tunnel + Dynamic Island + multi-provider voice & vision).
-
-See [docs/skydive-parity.md](docs/skydive-parity.md) for the complete Skydive → Android API 36 → PhoneDive 10x matrix.
+See [ios/README.md](ios/README.md) and [docs/skydive-parity.md](docs/skydive-parity.md) for full setup and parity details.

@@ -1,0 +1,3 @@
+PHONEDIVE_BUNDLE_ID = com.example.phonedive
+PHONEDIVE_TEAM =
+#include? "Local.xcconfig"

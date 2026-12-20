@@ -1,0 +1,300 @@
+import Foundation
+import Observation
+import Security
+
+public enum AIProvider: String, CaseIterable, Identifiable, Codable, Sendable {
+    case geminiLive = "gemini_live"
+    case chatgpt = "chatgpt"
+    case deepseek = "deepseek"
+    case geminiFlash = "gemini_flash"
+    case claude = "claude"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .geminiLive: return "Gemini Live"
+        case .chatgpt: return "ChatGPT"
+        case .deepseek: return "DeepSeek"
+        case .geminiFlash: return "Gemini Flash"
+        case .claude: return "Claude Bridge"
+        }
+    }
+
+    public var subtitle: String {
+        switch self {
+        case .geminiLive: return "Full-duplex real-time voice + screen"
+        case .chatgpt: return "Official Sign in with ChatGPT (Responses API)"
+        case .deepseek: return "Ultra-fast streaming actions ($0.003/1M cached)"
+        case .geminiFlash: return "Free AI Studio vision + streaming"
+        case .claude: return "Your Claude Pro/Max via local bridge"
+        }
+    }
+}
+
+public enum MicMode: String, CaseIterable, Identifiable, Sendable {
+    case smart = "smart"
+    case live = "live"
+    case type = "type"
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .smart: return "Smart PTT"
+        case .live: return "Hands-Free"
+        case .type: return "Type Only"
+        }
+    }
+
+    public var hint: String {
+        switch self {
+        case .smart: return "Mic stays OFF at rest. Tap orb, Dynamic Island, or Action Button to speak; auto-sleeps after follow-up."
+        case .live: return "Always listening with VoiceProcessing echo cancellation and AI side-conversation filter."
+        case .type: return "Silent typed commands only — microphone never opens."
+        }
+    }
+}
+
+public enum TtsMode: String, CaseIterable, Identifiable, Sendable {
+    case off = "off"
+    case gemini = "gemini_tts"
+    case system = "system"
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .off: return "Quiet"
+        case .gemini: return "Gemini Voice"
+        case .system: return "iOS Voice"
+        }
+    }
+}
+
+public enum SttEngine: String, CaseIterable, Identifiable, Sendable {
+    case gemini = "gemini"
+    case apple = "apple"
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .gemini: return "Gemini Live STT"
+        case .apple: return "Apple On-Device"
+        }
+    }
+}
+
+/// Encrypted Keychain + UserDefaults preferences, mirroring Android `Prefs.kt` 1-to-1.
+@MainActor
+@Observable
+final class PhoneDivePrefs {
+    private let defaults = UserDefaults.standard
+    private let keychainService = "app.phonedive.secrets"
+
+    var provider: AIProvider {
+        didSet { defaults.set(provider.rawValue, forKey: "provider") }
+    }
+    var geminiLiveModel: String {
+        didSet { defaults.set(geminiLiveModel, forKey: "gemini_live_model") }
+    }
+    var geminiFlashModel: String {
+        didSet { defaults.set(geminiFlashModel, forKey: "gemini_flash_model") }
+    }
+    var geminiTtsModel: String {
+        didSet { defaults.set(geminiTtsModel, forKey: "gemini_tts_model") }
+    }
+    var geminiVoice: String {
+        didSet { defaults.set(geminiVoice, forKey: "gemini_voice") }
+    }
+    var chatGptModel: String {
+        didSet { defaults.set(chatGptModel, forKey: "chatgpt_model") }
+    }
+    var chatGptModelsCache: [String] {
+        didSet { defaults.set(chatGptModelsCache.joined(separator: ","), forKey: "chatgpt_models_cache") }
+    }
+    var deepseekModel: String {
+        didSet { defaults.set(deepseekModel, forKey: "deepseek_model") }
+    }
+    var claudeModel: String {
+        didSet { defaults.set(claudeModel, forKey: "claude_model") }
+    }
+    var claudeEffort: String {
+        didSet { defaults.set(claudeEffort, forKey: "claude_effort") }
+    }
+    var bridgeUrl: String {
+        didSet { defaults.set(bridgeUrl, forKey: "bridge_url") }
+    }
+
+    // Voice & Speech
+    var micMode: MicMode {
+        didSet { defaults.set(micMode.rawValue, forKey: "mic_mode") }
+    }
+    var followUpSeconds: Int {
+        didSet { defaults.set(followUpSeconds, forKey: "follow_up_sec") }
+    }
+    var languages: String {
+        didSet { defaults.set(languages, forKey: "languages") }
+    }
+    var sttEngine: SttEngine {
+        didSet { defaults.set(sttEngine.rawValue, forKey: "stt_engine") }
+    }
+    var sttModel: String {
+        didSet { defaults.set(sttModel, forKey: "stt_model") }
+    }
+    var pauseMs: Int {
+        didSet { defaults.set(pauseMs, forKey: "pause_ms") }
+    }
+    var ttsMode: TtsMode {
+        didSet { defaults.set(ttsMode.rawValue, forKey: "tts_mode") }
+    }
+    /// Idle disconnect seconds for Gemini Live (45s default, or 600s = 10 min with silence keep-alive).
+    var liveIdleDisconnectSeconds: Int {
+        didSet { defaults.set(liveIdleDisconnectSeconds, forKey: "live_idle_sec") }
+    }
+
+    // Vision & Capabilities
+    var setOfMarks: Bool {
+        didSet { defaults.set(setOfMarks, forKey: "set_of_marks") }
+    }
+    var teleportEnabled: Bool {
+        didSet { defaults.set(teleportEnabled, forKey: "teleport") }
+    }
+    var macroReplayEnabled: Bool {
+        didSet { defaults.set(macroReplayEnabled, forKey: "macro_replay") }
+    }
+    var phoneBrainEnabled: Bool {
+        didSet { defaults.set(phoneBrainEnabled, forKey: "phone_brain") }
+    }
+    var useEmbeddedTunnel: Bool {
+        didSet { defaults.set(useEmbeddedTunnel, forKey: "use_embedded_tunnel") }
+    }
+    var vpnPeerIP: String {
+        didSet { defaults.set(vpnPeerIP, forKey: "vpn_peer_ip") }
+    }
+
+    // ChatGPT SIWC metadata
+    var chatGptHostId: String {
+        didSet { defaults.set(chatGptHostId, forKey: "cg_host") }
+    }
+    var chatGptClientId: String? {
+        didSet { defaults.set(chatGptClientId, forKey: "cg_client") }
+    }
+    var chatGptPendingClient: String? {
+        didSet { defaults.set(chatGptPendingClient, forKey: "cg_pending_client") }
+    }
+    var chatGptSubjectHash: String? {
+        didSet { defaults.set(chatGptSubjectHash, forKey: "cg_subject") }
+    }
+    var chatGptExpiresAt: TimeInterval {
+        didSet { defaults.set(chatGptExpiresAt, forKey: "cg_exp") }
+    }
+
+    // Keychain-backed secrets
+    var geminiKey: String {
+        didSet { setSecret("gmk", value: geminiKey) }
+    }
+    var deepseekKey: String {
+        didSet { setSecret("dsk", value: deepseekKey) }
+    }
+    var chatGptAccessToken: String? {
+        didSet { setSecret("cg_at", value: chatGptAccessToken ?? "") }
+    }
+    var chatGptRefreshToken: String? {
+        didSet { setSecret("cg_rt", value: chatGptRefreshToken ?? "") }
+    }
+
+    var chatGptSignedIn: Bool {
+        !(chatGptAccessToken ?? "").isEmpty && !(chatGptClientId ?? "").isEmpty
+    }
+
+    var languageList: [String] {
+        let list = languages.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        return list.isEmpty ? ["ar-JO", "en-US"] : list
+    }
+
+    init() {
+        let d = UserDefaults.standard
+        self.provider = AIProvider(rawValue: d.string(forKey: "provider") ?? "gemini_live") ?? .geminiLive
+        self.geminiLiveModel = d.string(forKey: "gemini_live_model") ?? "gemini-4-live"
+        self.geminiFlashModel = d.string(forKey: "gemini_flash_model") ?? "gemini-3.8-flash"
+        self.geminiTtsModel = d.string(forKey: "gemini_tts_model") ?? "gemini-3.8-flash-tts"
+        self.geminiVoice = d.string(forKey: "gemini_voice") ?? "Kore"
+        self.chatGptModel = d.string(forKey: "chatgpt_model") ?? "gpt-5.4"
+        let cached = d.string(forKey: "chatgpt_models_cache") ?? ""
+        self.chatGptModelsCache = cached.split(separator: ",").map(String.init).filter { !$0.isEmpty }
+        self.deepseekModel = d.string(forKey: "deepseek_model") ?? "deepseek-flash"
+        self.claudeModel = d.string(forKey: "claude_model") ?? "sonnet"
+        self.claudeEffort = d.string(forKey: "claude_effort") ?? "low"
+        self.bridgeUrl = d.string(forKey: "bridge_url") ?? "http://127.0.0.1:8765"
+
+        self.micMode = MicMode(rawValue: d.string(forKey: "mic_mode") ?? "smart") ?? .smart
+        self.followUpSeconds = d.object(forKey: "follow_up_sec") as? Int ?? 8
+        self.languages = d.string(forKey: "languages") ?? "ar-JO,en-US"
+        self.sttEngine = SttEngine(rawValue: d.string(forKey: "stt_engine") ?? "gemini") ?? .gemini
+        self.sttModel = d.string(forKey: "stt_model") ?? "gemini-transcribe-live-1"
+        self.pauseMs = d.object(forKey: "pause_ms") as? Int ?? 1200
+        self.ttsMode = TtsMode(rawValue: d.string(forKey: "tts_mode") ?? "off") ?? .off
+        self.liveIdleDisconnectSeconds = d.object(forKey: "live_idle_sec") as? Int ?? 600
+
+        self.setOfMarks = d.object(forKey: "set_of_marks") as? Bool ?? true
+        self.teleportEnabled = d.object(forKey: "teleport") as? Bool ?? true
+        self.macroReplayEnabled = d.object(forKey: "macro_replay") as? Bool ?? true
+        self.phoneBrainEnabled = d.object(forKey: "phone_brain") as? Bool ?? true
+        self.useEmbeddedTunnel = d.object(forKey: "use_embedded_tunnel") as? Bool ?? true
+        self.vpnPeerIP = d.string(forKey: "vpn_peer_ip") ?? "10.7.0.1"
+
+        if let host = d.string(forKey: "cg_host"), !host.isEmpty {
+            self.chatGptHostId = host
+        } else {
+            let created = "urn:uuid:\(UUID().uuidString.lowercased())"
+            d.set(created, forKey: "cg_host")
+            self.chatGptHostId = created
+        }
+        self.chatGptClientId = d.string(forKey: "cg_client")
+        self.chatGptPendingClient = d.string(forKey: "cg_pending_client")
+        self.chatGptSubjectHash = d.string(forKey: "cg_subject")
+        self.chatGptExpiresAt = d.double(forKey: "cg_exp")
+
+        self.geminiKey = Self.readKeychain(service: "app.phonedive.secrets", account: "gmk") ?? ""
+        self.deepseekKey = Self.readKeychain(service: "app.phonedive.secrets", account: "dsk") ?? ""
+        self.chatGptAccessToken = Self.readKeychain(service: "app.phonedive.secrets", account: "cg_at")
+        self.chatGptRefreshToken = Self.readKeychain(service: "app.phonedive.secrets", account: "cg_rt")
+    }
+
+    func clearChatGptTokens() {
+        chatGptAccessToken = nil
+        chatGptRefreshToken = nil
+        chatGptExpiresAt = 0
+    }
+
+    private func setSecret(_ account: String, value: String) {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: keychainService,
+            kSecAttrAccount as String: account
+        ]
+        SecItemDelete(query as CFDictionary)
+        guard !trimmed.isEmpty, let data = trimmed.data(using: .utf8) else { return }
+        var add = query
+        add[kSecValueData as String] = data
+        add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        SecItemAdd(add as CFDictionary, nil)
+    }
+
+    private static func readKeychain(service: String, account: String) -> String? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne
+        ]
+        var out: AnyObject?
+        guard SecItemCopyMatching(query as CFDictionary, &out) == errSecSuccess,
+              let data = out as? Data else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+}

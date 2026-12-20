@@ -1,0 +1,3 @@
+// Copy to Config/Local.xcconfig and fill in your unique bundle ID and Apple Developer Team ID.
+PHONEDIVE_BUNDLE_ID = com.yourname.phonedive
+PHONEDIVE_TEAM = YOUR_TEAM_ID

@@ -1,0 +1,83 @@
+import AppIntents
+import Foundation
+import Observation
+
+/// Bridges Siri, Apple Shortcuts, and the iPhone 16 Pro Max Action Button directly into PhoneDive.
+@MainActor
+@Observable
+final class PhoneDiveIntentBridge {
+    static let shared = PhoneDiveIntentBridge()
+    private(set) var pendingStartAt: Date?
+    private(set) var pendingQuery: String?
+
+    func requestStart() {
+        pendingStartAt = Date()
+    }
+
+    func requestQuery(_ query: String) {
+        pendingQuery = query
+        pendingStartAt = Date()
+    }
+
+    func consumeStart() -> Bool {
+        guard let t = pendingStartAt else { return false }
+        pendingStartAt = nil
+        return Date().timeIntervalSince(t) <= 10
+    }
+
+    func consumeQuery() -> String? {
+        defer { pendingQuery = nil }
+        return pendingQuery
+    }
+}
+
+struct StartPhoneDiveIntent: AppIntent {
+    static let title: LocalizedStringResource = "Start PhoneDive"
+    static let description = IntentDescription("Open PhoneDive and start listening to control your iPhone by voice.")
+    static let openAppWhenRun = true
+
+    @MainActor
+    func perform() async throws -> some IntentResult {
+        PhoneDiveIntentBridge.shared.requestStart()
+        return .result()
+    }
+}
+
+struct AskPhoneDiveIntent: AppIntent {
+    static let title: LocalizedStringResource = "Ask PhoneDive"
+    static let description = IntentDescription("Send a command or question directly to PhoneDive.")
+    static let openAppWhenRun = true
+
+    @Parameter(title: "Command or Question")
+    var command: String
+
+    @MainActor
+    func perform() async throws -> some IntentResult {
+        PhoneDiveIntentBridge.shared.requestQuery(command)
+        return .result()
+    }
+}
+
+struct PhoneDiveAppShortcuts: AppShortcutsProvider {
+    static var appShortcuts: [AppShortcut] {
+        AppShortcut(
+            intent: StartPhoneDiveIntent(),
+            phrases: [
+                "Start \(.applicationName)",
+                "Dive in with \(.applicationName)",
+                "Listen with \(.applicationName)"
+            ],
+            shortTitle: "Start PhoneDive",
+            systemImageName: "waveform.circle.fill"
+        )
+        AppShortcut(
+            intent: AskPhoneDiveIntent(),
+            phrases: [
+                "Ask \(.applicationName)",
+                "Run command in \(.applicationName)"
+            ],
+            shortTitle: "Ask PhoneDive",
+            systemImageName: "bolt.circle.fill"
+        )
+    }
+}

@@ -1,0 +1,653 @@
+import CellUse
+import CellUseTunnel
+import DeviceHubClient
+import DeviceHubCore
+import DeviceHubDiagnostics
+import DeviceHubLive
+import DeviceHubMedia
+import DeviceHubPersistence
+import DeviceHubTransport
+import Foundation
+import Observation
+import PhoneProbeCore
+import UIKit
+import UserNotifications
+
+struct ActionOutcome: Sendable {
+    let ok: Bool
+    let note: String
+}
+
+/// Owns the embedded loopback VPN tunnel (`CellUseTunnel`), one-time Developer Mode pairing,
+/// `DeviceHubClient` session, live `RemoteDisplayFrame` stream, and HID + AppService execution.
+@MainActor
+@Observable
+final class PhoneController {
+    let tunnel = CellUseTunnelController(
+        providerBundleIdentifier: (Bundle.main.bundleIdentifier ?? "com.omartamimi.phonedive") + ".tunnel"
+    )
+    let launcher = PairedLauncher()
+
+    private(set) var initialized = false
+    private(set) var devices: [DeviceSummary] = []
+    private(set) var pairing = false
+    private(set) var advertising = false
+    private(set) var pairingCode: String?
+    private(set) var connecting = false
+    private(set) var inputReady = false
+    private(set) var statusMessage = "Preparing on-device control…"
+    private(set) var latestFrame: RemoteDisplayFrame?
+    private(set) var receivedFrames = 0
+    private(set) var activeAppHint = "iPhone"
+    private(set) var lastError: String?
+
+    @ObservationIgnored var onNewFrame: ((RemoteDisplayFrame) -> Void)?
+    @ObservationIgnored private var client: DeviceHubClient?
+    @ObservationIgnored private var session: DeviceSession?
+    @ObservationIgnored private let availability = AvailabilityObserver<[DeviceSummary]>()
+    @ObservationIgnored private var pairingTask: Task<Void, Never>?
+    @ObservationIgnored private var eventsTask: Task<Void, Never>?
+    @ObservationIgnored private var framesTask: Task<Void, Never>?
+    @ObservationIgnored private var routeDiagnostics: RouteDiagnostics?
+    @ObservationIgnored private var bgTaskID: UIBackgroundTaskIdentifier = .invalid
+    @ObservationIgnored private var lastDeviceIDKey = "phonedive.lastDeviceID"
+
+    var hasSession: Bool { session != nil }
+    var isReady: Bool { hasSession && inputReady && latestFrame != nil }
+    var reachableDevice: DeviceSummary? {
+        if let saved = UserDefaults.standard.string(forKey: lastDeviceIDKey),
+           let match = devices.first(where: { $0.id.rawValue == saved && $0.reachability == .reachable }) {
+            return match
+        }
+        return devices.first(where: { $0.reachability == .reachable }) ?? devices.first
+    }
+
+    func prepare(useEmbeddedTunnel: Bool = true, peerIP: String = "10.7.0.1") async {
+        if useEmbeddedTunnel {
+            await ensureTunnelUp()
+        }
+        guard !initialized else { return }
+        do {
+            let route = try ConnectionRoute(mode: .localVPN, peer: peerIP)
+            let dir = try FileManager.default.url(
+                for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true
+            )
+            let diagnostics = try DeviceHubDiagnosticsRuntime.live(applicationSupportDirectory: dir)
+            let routeRecorder = RouteDiagnostics(mode: route.mode)
+            routeDiagnostics = routeRecorder
+            // Keep probeScreenshots = true so iOS preserves microphone capture across apps!
+            let native = RoutedNativeClient.wrap(
+                try NativeSessionClient.deviceHubLive(probeScreenshots: true),
+                route: route,
+                diagnostics: routeRecorder
+            )
+            let config = try DeviceHubTransportConfiguration(
+                controllerDisplayName: "PhoneDive",
+                controllerModel: "Mac17,7",
+                remoteTargetPolicy: .authenticatedDevices
+            )
+            let persistence = PairingPersistenceClient.live(
+                descriptor: .pairingVault(service: "\(Bundle.main.bundleIdentifier ?? "app.phonedive").pairing")
+            )
+            client = DeviceHubClient.live(
+                nativeSessions: native,
+                configuration: config,
+                diagnostics: diagnostics.recorder,
+                pairingPersistence: persistence
+            )
+            devices = try await client!.pairedDevices()
+            initialized = true
+            statusMessage = devices.isEmpty
+                ? "Pair this iPhone once in Settings → Developer Mode."
+                : "Paired. Ready to connect."
+            startDiscovery()
+        } catch {
+            lastError = error.localizedDescription
+            statusMessage = "Setup failed: \(error.localizedDescription)"
+        }
+    }
+
+    func ensureTunnelUp() async {
+        if tunnel.status != .connected && tunnel.status != .connecting {
+            statusMessage = "Starting embedded loopback tunnel…"
+            do {
+                try await tunnel.connect(displayName: "PhoneDive Tunnel")
+            } catch {
+                lastError = error.localizedDescription
+                statusMessage = "Tunnel: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    func stopTunnel() async {
+        await disconnect()
+        tunnel.disconnect()
+    }
+
+    func startDiscovery() {
+        guard initialized, let client, !availability.isRunning else { return }
+        availability.start(
+            source: { client.availability() },
+            onValue: { [weak self] snapshot in
+                guard let self else { return }
+                self.devices = snapshot
+                if !self.hasSession && !self.pairing {
+                    if snapshot.contains(where: { $0.reachability == .reachable }) {
+                        self.statusMessage = "iPhone reachable — ready to dive."
+                    } else if !snapshot.isEmpty {
+                        self.statusMessage = "Waiting for local tunnel & Wi-Fi…"
+                    }
+                }
+            },
+            onEnd: { [weak self] _ in
+                guard let self else { return }
+                self.devices = self.devices.map {
+                    var copy = $0
+                    copy.reachability = .unavailable
+                    return copy
+                }
+            }
+        )
+    }
+
+    func startPairing() {
+        guard initialized, let client, !pairing, !hasSession else { return }
+        pairing = true
+        advertising = false
+        pairingCode = nil
+        lastError = nil
+        statusMessage = "Starting pairing… wait for 6-digit code."
+        beginBackgroundLease()
+
+        pairingTask = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                self.pairing = false
+                self.pairingCode = nil
+                self.endBackgroundLease()
+            }
+            do {
+                let authCenter = UNUserNotificationCenter.current()
+                _ = try? await authCenter.requestAuthorization(options: [.alert, .sound])
+                for try await event in client.pair(PairingRequest()) {
+                    guard !Task.isCancelled else { return }
+                    switch event {
+                    case .advertising:
+                        self.advertising = true
+                        self.statusMessage = "Discoverable! Open Settings → Privacy & Security → Developer Mode → PhoneDive."
+                    case .waitingForCodeEntry(let code):
+                        let repeated = self.pairingCode == code.displayValue
+                        self.pairingCode = code.displayValue
+                        self.statusMessage = "Enter code \(code.displayValue) in Developer Mode → PhoneDive."
+                        if repeated {
+                            let content = UNMutableNotificationContent()
+                            content.title = "PhoneDive Pairing Code"
+                            content.body = "Enter \(code.displayValue) in Developer Mode"
+                            let req = UNNotificationRequest(identifier: "phonedive.pair", content: content, trigger: nil)
+                            try? await authCenter.add(req)
+                        }
+                    case .saving:
+                        self.pairingCode = nil
+                        self.statusMessage = "Saving pairing key in Keychain…"
+                        authCenter.removeDeliveredNotifications(withIdentifiers: ["phonedive.pair"])
+                    case .paired(let device):
+                        if !self.devices.contains(where: { $0.id == device.id }) {
+                            self.devices.append(device)
+                        }
+                        UserDefaults.standard.set(device.id.rawValue, forKey: self.lastDeviceIDKey)
+                        self.statusMessage = "Paired with \(device.name)! Tap Connect."
+                    }
+                }
+            } catch {
+                if !Task.isCancelled {
+                    self.lastError = error.localizedDescription
+                    self.statusMessage = "Pairing error: \(error.localizedDescription)"
+                }
+            }
+        }
+    }
+
+    func cancelPairing() {
+        pairingTask?.cancel()
+        pairingTask = nil
+        pairing = false
+        pairingCode = nil
+    }
+
+    func forgetAllPairings() async {
+        await disconnect()
+        guard let client else { return }
+        for d in devices {
+            try? await client.forget(d.id)
+        }
+        devices = []
+        UserDefaults.standard.removeObject(forKey: lastDeviceIDKey)
+        statusMessage = "Pairings cleared."
+    }
+
+    func connect(to device: DeviceSummary? = nil) async -> Bool {
+        if hasSession { return true }
+        guard initialized, let client else {
+            lastError = "Controller not initialized"
+            return false
+        }
+        await ensureTunnelUp()
+        // Wait briefly for discovery to mark device reachable after tunnel starts
+        if reachableDevice == nil {
+            for _ in 0..<15 {
+                try? await Task.sleep(for: .milliseconds(250))
+                if reachableDevice != nil { break }
+            }
+        }
+        guard let target = device ?? reachableDevice else {
+            lastError = "No paired iPhone found. Pair once in Phone Control Setup."
+            statusMessage = lastError!
+            return false
+        }
+
+        connecting = true
+        lastError = nil
+        statusMessage = "Connecting to \(target.name)…"
+        beginBackgroundLease()
+
+        do {
+            let newSession = try await client.connect(target.id)
+            session = newSession
+            UserDefaults.standard.set(target.id.rawValue, forKey: lastDeviceIDKey)
+            connecting = false
+            statusMessage = "Connected to \(target.name)"
+
+            framesTask = Task { [weak self] in
+                for await frame in newSession.frames {
+                    guard let self, !Task.isCancelled else { break }
+                    self.latestFrame = frame
+                    self.receivedFrames += 1
+                    self.onNewFrame?(frame)
+                }
+            }
+
+            eventsTask = Task { [weak self] in
+                do {
+                    for try await update in newSession.events {
+                        guard let self, !Task.isCancelled else { break }
+                        self.handleSessionUpdate(update)
+                    }
+                } catch {
+                    guard let self, !Task.isCancelled else { return }
+                    self.lastError = error.localizedDescription
+                    self.statusMessage = "Session ended: \(error.localizedDescription)"
+                    await self.disconnect()
+                }
+            }
+
+            // Wait up to 4 seconds for first frame + inputReady
+            let deadline = ContinuousClock.now.advanced(by: .seconds(4))
+            while ContinuousClock.now < deadline && (!inputReady || latestFrame == nil) {
+                try? await Task.sleep(for: .milliseconds(100))
+            }
+            return true
+        } catch {
+            connecting = false
+            lastError = error.localizedDescription
+            statusMessage = "Connection failed: \(error.localizedDescription)"
+            endBackgroundLease()
+            return false
+        }
+    }
+
+    private func handleSessionUpdate(_ update: SessionUpdate) {
+        switch update.event {
+        case .phaseChanged(let phase):
+            statusMessage = phase.title
+        case .hidReadinessChanged(let readiness):
+            inputReady = (readiness == .ready)
+            if inputReady { statusMessage = "Phone control live" }
+        case .ended(let error):
+            inputReady = false
+            if let error {
+                lastError = error.localizedDescription
+                statusMessage = "Ended: \(error.localizedDescription)"
+            } else {
+                statusMessage = "Disconnected"
+            }
+        default:
+            break
+        }
+    }
+
+    func disconnect() async {
+        launcher.cancel()
+        eventsTask?.cancel(); eventsTask = nil
+        framesTask?.cancel(); framesTask = nil
+        if let s = session {
+            session = nil
+            await s.disconnect()
+        }
+        inputReady = false
+        connecting = false
+        endBackgroundLease()
+    }
+
+    // MARK: - Observation
+
+    func observe(includeImage: Bool = true, maxDim: CGFloat = 960, quality: CGFloat = 0.78, annotateSoM: Bool = true) async -> ScreenObservation? {
+        guard let frame = latestFrame else { return nil }
+        return await VisionEngine.analyze(
+            cgImage: frame.image,
+            appHint: activeAppHint,
+            includeImage: includeImage,
+            maxDim: maxDim,
+            quality: quality,
+            annotateSoM: annotateSoM
+        )
+    }
+
+    func waitForFreshFrame(timeoutMs: Int = 1100) async {
+        let startCount = receivedFrames
+        let deadline = ContinuousClock.now.advanced(by: .milliseconds(timeoutMs))
+        while ContinuousClock.now < deadline {
+            if receivedFrames > startCount {
+                try? await Task.sleep(for: .milliseconds(160))
+                return
+            }
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+    }
+
+    // MARK: - Command Execution (Full HID + AppService + Teleport Parity)
+
+    func execute(_ cmd: Cmd, observation: ScreenObservation?) async -> ActionOutcome {
+        // 1. Instant URL-scheme teleports first
+        if let res = await Teleport.executeTeleport(cmd, launcher: launcher) {
+            if res.ok { activeAppHint = cmd.text ?? cmd.verb }
+            return ActionOutcome(ok: res.ok, note: res.note)
+        }
+
+        // 2. Direct app open (+ optional compound `open "App" -> "Tab"`)
+        if cmd.verb == "open", let appName = cmd.text {
+            let outcome = await openApp(named: appName)
+            if outcome.ok, let targetTab = cmd.word, !targetTab.isEmpty {
+                await waitForFreshFrame(timeoutMs: 1600)
+                if let fresh = await observe(includeImage: false, annotateSoM: false) {
+                    let normTab = Words.norm(targetTab)
+                    if let el = fresh.elements.first(where: {
+                        let nl = Words.norm($0.label)
+                        return nl == normTab || nl.contains(normTab) || (nl.count >= 3 && normTab.contains(nl))
+                    }) {
+                        let tapOut = await tapGrid(x: el.gridX, y: el.gridY)
+                        return ActionOutcome(ok: tapOut.ok, note: "\(outcome.note) -> tapped \"\(el.label)\"")
+                    }
+                }
+            }
+            return outcome
+        }
+
+        // 3. HID actions require an active paired session
+        guard let session, let frame = latestFrame else {
+            return ActionOutcome(ok: false, note: "iPhone control session not connected")
+        }
+        let w = Double(frame.image.width)
+        let h = Double(frame.image.height)
+        func pt(_ gx: Int, _ gy: Int) -> TargetPixelPoint {
+            let nx = Double(gx.clamped(to: 5...995)) / 1000.0
+            let ny = Double(gy.clamped(to: 45...960)) / 1000.0
+            return TargetPixelPoint(x: nx * w, y: ny * h)
+        }
+        func resolveCoords() -> (Int, Int)? {
+            if let ref = cmd.ref, let el = observation?.element(ref) { return (el.gridX, el.gridY) }
+            if cmd.nums.count >= 2 { return (cmd.nums[0], cmd.nums[1]) }
+            return nil
+        }
+
+        do {
+            switch cmd.verb {
+            case "tap":
+                guard let (gx, gy) = resolveCoords() else { return ActionOutcome(ok: false, note: "missing tap target") }
+                try await session.command(.tap(pt(gx, gy)))
+                return ActionOutcome(ok: true, note: "tapped (\(gx),\(gy))")
+
+            case "double":
+                guard let (gx, gy) = resolveCoords() else { return ActionOutcome(ok: false, note: "missing double-tap target") }
+                let p = pt(gx, gy)
+                try await session.command(.tap(p))
+                try? await Task.sleep(for: .milliseconds(70))
+                try await session.command(.tap(p))
+                return ActionOutcome(ok: true, note: "double-tapped (\(gx),\(gy))")
+
+            case "long":
+                guard let (gx, gy) = resolveCoords() else { return ActionOutcome(ok: false, note: "missing long-press target") }
+                let p = pt(gx, gy)
+                try await session.command(.touch(TouchCommand(contactID: 0, point: p, phase: .began)))
+                try? await Task.sleep(for: .milliseconds(650))
+                try await session.command(.touch(TouchCommand(contactID: 0, point: p, phase: .ended)))
+                return ActionOutcome(ok: true, note: "long-pressed (\(gx),\(gy))")
+
+            case "drag":
+                let coords: (Int, Int, Int, Int)?
+                if let r1 = cmd.ref, let r2 = cmd.ref2,
+                   let e1 = observation?.element(r1), let e2 = observation?.element(r2) {
+                    coords = (e1.gridX, e1.gridY, e2.gridX, e2.gridY)
+                } else if cmd.nums.count >= 4 {
+                    coords = (cmd.nums[0], cmd.nums[1], cmd.nums[2], cmd.nums[3])
+                } else {
+                    coords = nil
+                }
+                guard let (x1, y1, x2, y2) = coords else { return ActionOutcome(ok: false, note: "missing drag coords") }
+                try await performSwipe(session: session, from: pt(x1, y1), to: pt(x2, y2), durationMs: 480, holdStartMs: 220)
+                return ActionOutcome(ok: true, note: "dragged (\(x1),\(y1))->(\(x2),\(y2))")
+
+            case "swipe":
+                guard cmd.nums.count >= 4 else { return ActionOutcome(ok: false, note: "missing swipe coords") }
+                let dur = (cmd.nums.count >= 5 ? cmd.nums[4] : 300).clamped(to: 120...1500)
+                try await performSwipe(
+                    session: session,
+                    from: pt(cmd.nums[0], cmd.nums[1]),
+                    to: pt(cmd.nums[2], cmd.nums[3]),
+                    durationMs: dur
+                )
+                return ActionOutcome(ok: true, note: "swiped")
+
+            case "scroll":
+                let dir = cmd.word ?? "down"
+                let (x1, y1, x2, y2): (Int, Int, Int, Int) = switch dir {
+                case "down": (500, 740, 500, 260)
+                case "up": (500, 260, 500, 740)
+                case "left": (820, 500, 180, 500)
+                case "right": (180, 500, 820, 500)
+                default: (500, 740, 500, 260)
+                }
+                try await performSwipe(session: session, from: pt(x1, y1), to: pt(x2, y2), durationMs: 320)
+                return ActionOutcome(ok: true, note: "scrolled \(dir)")
+
+            case "type":
+                guard let txt = cmd.text else { return ActionOutcome(ok: false, note: "nothing to type") }
+                if let ref = cmd.ref, let el = observation?.element(ref) {
+                    try await session.command(.tap(pt(el.gridX, el.gridY)))
+                    try? await Task.sleep(for: .milliseconds(180))
+                }
+                try await typeText(session: session, text: txt)
+                return ActionOutcome(ok: true, note: "typed \"\(txt.prefix(40))\"")
+
+            case "enter":
+                try await session.command(.keyTap(.return, modifiers: []))
+                return ActionOutcome(ok: true, note: "pressed enter")
+
+            case "key":
+                let k = (cmd.text ?? "").lowercased()
+                try await sendSpecialKey(session: session, name: k)
+                return ActionOutcome(ok: true, note: "sent key \(k)")
+
+            case "home":
+                try await session.command(.buttonTap(.home))
+                activeAppHint = "Home Screen"
+                return ActionOutcome(ok: true, note: "pressed Home")
+
+            case "back":
+                // Standard iOS edge swipe-back gesture
+                try await performSwipe(
+                    session: session,
+                    from: TargetPixelPoint(x: 0.02 * w, y: 0.50 * h),
+                    to: TargetPixelPoint(x: 0.72 * w, y: 0.50 * h),
+                    durationMs: 260
+                )
+                return ActionOutcome(ok: true, note: "swiped back")
+
+            case "recents":
+                try await performSwipe(
+                    session: session,
+                    from: TargetPixelPoint(x: 0.50 * w, y: 0.98 * h),
+                    to: TargetPixelPoint(x: 0.50 * w, y: 0.58 * h),
+                    durationMs: 380,
+                    holdEndMs: 250
+                )
+                return ActionOutcome(ok: true, note: "opened App Switcher")
+
+            case "spotlight":
+                try await performSwipe(session: session, from: pt(500, 350), to: pt(500, 680), durationMs: 240)
+                return ActionOutcome(ok: true, note: "opened Spotlight")
+
+            case "notifications":
+                try await performSwipe(
+                    session: session,
+                    from: TargetPixelPoint(x: 0.30 * w, y: 0.02 * h),
+                    to: TargetPixelPoint(x: 0.30 * w, y: 0.72 * h),
+                    durationMs: 280
+                )
+                return ActionOutcome(ok: true, note: "opened Notification Center")
+
+            case "quicksettings":
+                try await performSwipe(
+                    session: session,
+                    from: TargetPixelPoint(x: 0.88 * w, y: 0.02 * h),
+                    to: TargetPixelPoint(x: 0.88 * w, y: 0.65 * h),
+                    durationMs: 280
+                )
+                return ActionOutcome(ok: true, note: "opened Control Center")
+
+            case "wait":
+                let ms = (cmd.nums.first ?? 500).clamped(to: 100...3000)
+                try? await Task.sleep(for: .milliseconds(ms))
+                return ActionOutcome(ok: true, note: "waited \(ms)ms")
+
+            default:
+                return ActionOutcome(ok: false, note: "unsupported verb \(cmd.verb)")
+            }
+        } catch {
+            return ActionOutcome(ok: false, note: "HID error: \(error.localizedDescription)")
+        }
+    }
+
+    func tapGrid(x: Int, y: Int) async -> ActionOutcome {
+        await execute(Cmd(verb: "tap", nums: [x, y], raw: "tap \(x) \(y)"), observation: nil)
+    }
+
+    func openApp(named appName: String) async -> ActionOutcome {
+        if let bundle = AppCatalog.resolveBundleID(for: appName), launcher.isAvailable {
+            let res = await launcher.launch(bundleID: bundle)
+            if res.ok {
+                activeAppHint = appName
+                return ActionOutcome(ok: true, note: res.note)
+            }
+        }
+        // Fallback: Spotlight search via Home + Swipe down + type + Return
+        guard let session, let frame = latestFrame else {
+            return ActionOutcome(ok: false, note: "Could not open \(appName) — connect phone control first")
+        }
+        do {
+            try await session.command(.buttonTap(.home))
+            try? await Task.sleep(for: .milliseconds(350))
+            let w = Double(frame.image.width)
+            let h = Double(frame.image.height)
+            try await performSwipe(
+                session: session,
+                from: TargetPixelPoint(x: 0.5 * w, y: 0.38 * h),
+                to: TargetPixelPoint(x: 0.5 * w, y: 0.70 * h),
+                durationMs: 220
+            )
+            try? await Task.sleep(for: .milliseconds(380))
+            try await typeText(session: session, text: appName)
+            try? await Task.sleep(for: .milliseconds(250))
+            try await session.command(.keyTap(.return, modifiers: []))
+            activeAppHint = appName
+            return ActionOutcome(ok: true, note: "opened \(appName) via Spotlight")
+        } catch {
+            return ActionOutcome(ok: false, note: "Spotlight open failed: \(error.localizedDescription)")
+        }
+    }
+
+    private func typeText(session: DeviceSession, text: String) async throws {
+        let isPureASCII = text.unicodeScalars.allSatisfy { $0.isASCII && $0.value >= 32 && $0.value <= 126 }
+        if isPureASCII {
+            for ch in text {
+                if ch == " " {
+                    try await session.command(.keyTap(.space, modifiers: []))
+                } else {
+                    try await session.command(.keyTap(.character(ch), modifiers: []))
+                }
+                try? await Task.sleep(for: .milliseconds(22))
+            }
+        } else {
+            // Arabic / Emoji / Unicode: place on pasteboard and send hardware Cmd+V!
+            UIPasteboard.general.string = text
+            try? await Task.sleep(for: .milliseconds(60))
+            try await session.command(.keyTap(.character("v"), modifiers: [.command]))
+        }
+    }
+
+    private func sendSpecialKey(session: DeviceSession, name: String) async throws {
+        switch name {
+        case "backspace", "delete": try await session.command(.keyTap(.delete, modifiers: []))
+        case "enter", "return", "search", "go": try await session.command(.keyTap(.return, modifiers: []))
+        case "tab": try await session.command(.keyTap(.tab, modifiers: []))
+        case "escape", "esc": try await session.command(.keyTap(.escape, modifiers: []))
+        case "select_all": try await session.command(.keyTap(.character("a"), modifiers: [.command]))
+        case "copy": try await session.command(.keyTap(.character("c"), modifiers: [.command]))
+        case "paste": try await session.command(.keyTap(.character("v"), modifiers: [.command]))
+        case "undo": try await session.command(.keyTap(.character("z"), modifiers: [.command]))
+        case "up": try await session.command(.keyTap(.upArrow, modifiers: []))
+        case "down": try await session.command(.keyTap(.downArrow, modifiers: []))
+        case "left": try await session.command(.keyTap(.leftArrow, modifiers: []))
+        case "right": try await session.command(.keyTap(.rightArrow, modifiers: []))
+        default: break
+        }
+    }
+
+    private func performSwipe(
+        session: DeviceSession,
+        from: TargetPixelPoint,
+        to: TargetPixelPoint,
+        durationMs: Int,
+        holdStartMs: Int = 0,
+        holdEndMs: Int = 0
+    ) async throws {
+        let steps = max(6, min(20, durationMs / 24))
+        let stepDelay = max(12, durationMs / steps)
+        try await session.command(.touch(TouchCommand(contactID: 0, point: from, phase: .began)))
+        if holdStartMs > 0 { try? await Task.sleep(for: .milliseconds(holdStartMs)) }
+        for i in 1...steps {
+            let t = Double(i) / Double(steps)
+            let eased = t * (2.0 - t)
+            let p = TargetPixelPoint(
+                x: from.x + (to.x - from.x) * eased,
+                y: from.y + (to.y - from.y) * eased
+            )
+            try await session.command(.touch(TouchCommand(contactID: 0, point: p, phase: .moved)))
+            try? await Task.sleep(for: .milliseconds(stepDelay))
+        }
+        if holdEndMs > 0 { try? await Task.sleep(for: .milliseconds(holdEndMs)) }
+        try await session.command(.touch(TouchCommand(contactID: 0, point: to, phase: .ended)))
+    }
+
+    private func beginBackgroundLease() {
+        guard bgTaskID == .invalid else { return }
+        bgTaskID = UIApplication.shared.beginBackgroundTask(withName: "PhoneDiveSession") { [weak self] in
+            self?.endBackgroundLease()
+        }
+    }
+
+    private func endBackgroundLease() {
+        guard bgTaskID != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(bgTaskID)
+        bgTaskID = .invalid
+    }
+}
