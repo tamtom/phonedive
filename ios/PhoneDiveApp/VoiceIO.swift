@@ -2,6 +2,94 @@ import AVFoundation
 import Foundation
 import Speech
 
+/// Strictly `nonisolated` CoreAudio / Speech callback helpers so Swift 6 NEVER inserts
+/// a `@MainActor` `dispatch_assert_queue` trap on CoreAudio's `RealtimeMessenger.mServiceQueue`!
+enum AudioTapBridge {
+    /// Installs a 16 kHz mono Int16 PCM capture tap completely off the MainActor.
+    nonisolated static func installPCM16kTap(
+        on input: AVAudioInputNode,
+        hwFormat: AVAudioFormat,
+        onChunk: @escaping @Sendable (Data, Float) -> Void
+    ) -> Bool {
+        guard hwFormat.sampleRate > 0, hwFormat.channelCount > 0 else { return false }
+        guard let targetFmt = AVAudioFormat(
+            commonFormat: .pcmFormatInt16,
+            sampleRate: 16000,
+            channels: 1,
+            interleaved: true
+        ), let converter = AVAudioConverter(from: hwFormat, to: targetFmt) else {
+            return false
+        }
+
+        input.removeTap(onBus: 0)
+        input.installTap(onBus: 0, bufferSize: 1600, format: hwFormat) { buffer, _ in
+            let ratio = 16000.0 / hwFormat.sampleRate
+            let cap = AVAudioFrameCount(Double(buffer.frameLength) * ratio + 64)
+            guard let outBuf = AVAudioPCMBuffer(pcmFormat: targetFmt, frameCapacity: cap) else { return }
+            var err: NSError?
+            var consumed = false
+            converter.convert(to: outBuf, error: &err) { _, status in
+                if consumed { status.pointee = .noDataNow; return nil }
+                consumed = true
+                status.pointee = .haveData
+                return buffer
+            }
+            guard err == nil, outBuf.frameLength > 0, let ch = outBuf.int16ChannelData else { return }
+            let count = Int(outBuf.frameLength)
+            let data = Data(bytes: ch[0], count: count * 2)
+            var sumSq = 0.0
+            for i in 0..<count {
+                let s = Double(ch[0][i]) / 32768.0
+                sumSq += s * s
+            }
+            let rms = Float(sqrt(sumSq / Double(max(1, count))))
+            onChunk(data, rms)
+        }
+        return true
+    }
+
+    /// Installs an Apple Speech recognizer audio tap completely off the MainActor.
+    nonisolated static func installSpeechTap(
+        on input: AVAudioInputNode,
+        hwFormat: AVAudioFormat,
+        request: SFSpeechAudioBufferRecognitionRequest,
+        onRms: @escaping @Sendable (Float) -> Void
+    ) -> Bool {
+        guard hwFormat.sampleRate > 0, hwFormat.channelCount > 0 else { return false }
+        input.removeTap(onBus: 0)
+        input.installTap(onBus: 0, bufferSize: 1024, format: hwFormat) { buf, _ in
+            request.append(buf)
+            var rms: Float = 0
+            if let ch = buf.floatChannelData {
+                let n = Int(buf.frameLength)
+                if n > 0 {
+                    var sum: Float = 0
+                    for i in 0..<n { let s = ch[0][i]; sum += s * s }
+                    rms = sqrt(sum / Float(n))
+                }
+            }
+            onRms(rms)
+        }
+        return true
+    }
+
+    /// Starts an `SFSpeechRecognitionTask` with a strictly `nonisolated` callback.
+    nonisolated static func startRecognitionTask(
+        recognizer: SFSpeechRecognizer,
+        request: SFSpeechAudioBufferRecognitionRequest,
+        onUpdate: @escaping @Sendable (String?, Bool, String?) -> Void
+    ) -> SFSpeechRecognitionTask {
+        recognizer.recognitionTask(with: request) { result, error in
+            if let result {
+                let txt = result.bestTranscription.formattedString.trimmingCharacters(in: .whitespacesAndNewlines)
+                onUpdate(txt, result.isFinal, nil)
+            } else if let error {
+                onUpdate(nil, false, error.localizedDescription)
+            }
+        }
+    }
+}
+
 /// Streaming bilingual Speech-to-Text (`gemini-transcribe-live-1` + Apple `SFSpeechRecognizer` fallback)
 /// with configurable end-of-speech pause (default 1.2s) and WAV recording ring buffer in `Documents/stt/`.
 @MainActor
@@ -31,11 +119,19 @@ final class SpeechTranscriber {
 
     func start() {
         stop()
-        let useGemini = prefs.sttEngine == .gemini && !prefs.geminiKey.isEmpty
-        if useGemini {
-            startGeminiTranscribe()
-        } else {
-            startAppleSpeech()
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let granted = await AVAudioApplication.requestRecordPermission()
+            guard granted else {
+                self.onError?("Microphone permission denied. Allow mic access in Settings → PhoneDive.")
+                return
+            }
+            let useGemini = self.prefs.sttEngine == .gemini && !self.prefs.geminiKey.isEmpty
+            if useGemini {
+                self.startGeminiTranscribe()
+            } else {
+                self.startAppleSpeech()
+            }
         }
     }
 
@@ -124,7 +220,6 @@ final class SpeechTranscriber {
                     ]
                 ])
             }
-            // End-of-speech pause detection
             let silenceMs = now.timeIntervalSince(self.lastSpeechAt) * 1000.0
             if self.heardSpeech && silenceMs >= Double(self.prefs.pauseMs) {
                 self.finalized = true
@@ -132,7 +227,6 @@ final class SpeechTranscriber {
                 if let ws = self.wsTask {
                     self.sendJSON(ws, ["realtimeInput": ["activityEnd": [:]]])
                 }
-                // Wait up to 900ms for final flush from server, then deliver transcript
                 Task { @MainActor [weak self] in
                     try? await Task.sleep(for: .milliseconds(750))
                     guard let self, self.listening else { return }
@@ -180,25 +274,24 @@ final class SpeechTranscriber {
         request.shouldReportPartialResults = true
         sfRequest = request
 
-        sfTask = recognizer.recognitionTask(with: request) { [weak self] result, error in
+        sfTask = AudioTapBridge.startRecognitionTask(recognizer: recognizer, request: request) { [weak self] text, isFinal, errMsg in
             Task { @MainActor [weak self] in
                 guard let self, self.listening else { return }
-                if let result {
-                    let txt = result.bestTranscription.formattedString.trimmingCharacters(in: .whitespacesAndNewlines)
+                if let txt = text {
                     if !txt.isEmpty {
                         self.transcriptBuffer = txt
                         self.heardSpeech = true
                         self.lastSpeechAt = Date()
                         self.onPartial?(txt)
                     }
-                    if result.isFinal && !self.finalized {
+                    if isFinal && !self.finalized {
                         self.finalized = true
                         self.stop()
                         if !txt.isEmpty { self.onFinal?(txt) }
                     }
-                } else if let error, !self.finalized {
+                } else if let errMsg, !self.finalized {
                     self.stop()
-                    self.onError?(error.localizedDescription)
+                    self.onError?(errMsg)
                 }
             }
         }
@@ -207,13 +300,11 @@ final class SpeechTranscriber {
         audioEngine = engine
         do {
             let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.playAndRecord, mode: .voiceChat, options: [.defaultToSpeaker, .allowBluetooth])
+            try session.setCategory(.playAndRecord, mode: .voiceChat, options: [.defaultToSpeaker, .allowBluetoothHFP])
             try session.setActive(true)
             let input = engine.inputNode
             let fmt = input.outputFormat(forBus: 0)
-            input.installTap(onBus: 0, bufferSize: 1024, format: fmt) { [weak self] buf, _ in
-                request.append(buf)
-                let rms = Self.computeRMS(buf)
+            let ok = AudioTapBridge.installSpeechTap(on: input, hwFormat: fmt, request: request) { [weak self] rms in
                 Task { @MainActor [weak self] in
                     guard let self, self.listening, !self.finalized else { return }
                     self.onRms?(rms)
@@ -227,6 +318,7 @@ final class SpeechTranscriber {
                     }
                 }
             }
+            guard ok else { stop(); onError?("Audio format unavailable"); return }
             engine.prepare()
             try engine.start()
         } catch {
@@ -240,38 +332,18 @@ final class SpeechTranscriber {
         audioEngine = engine
         do {
             let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.playAndRecord, mode: .voiceChat, options: [.defaultToSpeaker, .allowBluetooth])
+            try session.setCategory(.playAndRecord, mode: .voiceChat, options: [.defaultToSpeaker, .allowBluetoothHFP])
             try session.setPreferredSampleRate(16000)
             try session.setActive(true)
             let input = engine.inputNode
             let hwFormat = input.outputFormat(forBus: 0)
-            guard let targetFormat = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16000, channels: 1, interleaved: true),
-                  let converter = AVAudioConverter(from: hwFormat, to: targetFormat) else {
-                onError?("Audio converter failed")
-                return
-            }
-            input.installTap(onBus: 0, bufferSize: 1600, format: hwFormat) { buffer, _ in
-                let ratio = 16000.0 / hwFormat.sampleRate
-                let cap = AVAudioFrameCount(Double(buffer.frameLength) * ratio + 64)
-                guard let outBuf = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: cap) else { return }
-                var err: NSError?
-                var consumed = false
-                converter.convert(to: outBuf, error: &err) { _, outStatus in
-                    if consumed { outStatus.pointee = .noDataNow; return nil }
-                    consumed = true
-                    outStatus.pointee = .haveData
-                    return buffer
-                }
-                guard err == nil, outBuf.frameLength > 0, let ch = outBuf.int16ChannelData else { return }
-                let byteCount = Int(outBuf.frameLength) * 2
-                let data = Data(bytes: ch[0], count: byteCount)
-                var sumSq = 0.0
-                for i in 0..<Int(outBuf.frameLength) {
-                    let s = Double(ch[0][i]) / 32768.0
-                    sumSq += s * s
-                }
-                let rms = Float(sqrt(sumSq / Double(max(1, Int(outBuf.frameLength)))))
+            let ok = AudioTapBridge.installPCM16kTap(on: input, hwFormat: hwFormat) { data, rms in
                 Task { @MainActor in onChunk(data, rms) }
+            }
+            guard ok else {
+                stop()
+                onError?("Audio converter unavailable")
+                return
             }
             engine.prepare()
             try engine.start()
@@ -279,15 +351,6 @@ final class SpeechTranscriber {
             stop()
             onError?("Could not start mic: \(error.localizedDescription)")
         }
-    }
-
-    private static func computeRMS(_ buffer: AVAudioPCMBuffer) -> Float {
-        guard let ch = buffer.floatChannelData else { return 0 }
-        let n = Int(buffer.frameLength)
-        guard n > 0 else { return 0 }
-        var sum: Float = 0
-        for i in 0..<n { let s = ch[0][i]; sum += s * s }
-        return sqrt(sum / Float(n))
     }
 
     private func sendJSON(_ ws: URLSessionWebSocketTask, _ dict: [String: Any]) {
@@ -318,7 +381,6 @@ final class SpeechTranscriber {
         wav.append(pcm)
         let file = dir.appendingPathComponent("utt-\(Int(Date().timeIntervalSince1970)).wav")
         try? wav.write(to: file)
-        // Keep last 10 debug WAVs
         if let files = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.creationDateKey])
             .sorted(by: { $0.lastPathComponent > $1.lastPathComponent }), files.count > 10 {
             for old in files.dropFirst(10) { try? FileManager.default.removeItem(at: old) }
@@ -399,7 +461,7 @@ final class SpeechSpeaker: NSObject, AVSpeechSynthesizerDelegate {
               let pcm = Data(base64Encoded: b64) else { return false }
         let wav = wrapPCM24kAsWAV(pcm)
         do {
-            try AVAudioSession.sharedInstance().setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .allowBluetooth])
+            try AVAudioSession.sharedInstance().setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .allowBluetoothHFP])
             try AVAudioSession.sharedInstance().setActive(true)
             let p = try AVAudioPlayer(data: wav)
             player = p

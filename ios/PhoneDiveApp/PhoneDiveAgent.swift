@@ -69,6 +69,9 @@ final class PhoneDiveAgent {
     }
 
     func boot() async {
+        // Clear any orphaned Live Activities left over from an earlier termination.
+        let box = liveActivityBox
+        await box.clearAll()
         await controller.prepare(useEmbeddedTunnel: prefs.useEmbeddedTunnel, peerIP: prefs.vpnPeerIP)
     }
 
@@ -77,7 +80,11 @@ final class PhoneDiveAgent {
     func startSession(listenNow: Bool = true) async {
         errorBanner = nil
         if !controller.hasSession {
-            _ = await controller.connect()
+            setPhase(.thinking, status: "Connecting to iPhone…")
+            let connected = await controller.connect()
+            if !connected {
+                appendLog("control not connected yet: \(controller.lastError ?? "unpaired")")
+            }
         }
         sessionActive = true
         startLiveActivity()
@@ -605,5 +612,12 @@ private actor LiveActivityBox {
         guard let existing = activity else { return }
         activity = nil
         await existing.end(ActivityContent(state: state, staleDate: nil), dismissalPolicy: .immediate)
+    }
+
+    func clearAll() async {
+        activity = nil
+        for existing in Activity<PhoneDiveAttributes>.activities {
+            await existing.end(nil, dismissalPolicy: .immediate)
+        }
     }
 }

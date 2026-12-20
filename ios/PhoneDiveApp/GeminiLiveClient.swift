@@ -82,9 +82,19 @@ final class GeminiLiveClient {
             actionMode = false
             stopPlayback()
             ensureConnected()
-            startAudioEngine()
             onPhase?(.listening, "Listening…")
             pushScreenIfChanged(force: true)
+            Task { @MainActor [weak self] in
+                guard let self, self.micStreaming, !self.closed else { return }
+                let granted = await AVAudioApplication.requestRecordPermission()
+                guard granted else {
+                    self.micStreaming = false
+                    self.onError?("Microphone permission denied. Allow mic access in Settings → PhoneDive.")
+                    return
+                }
+                guard self.micStreaming, !self.closed else { return }
+                self.startAudioEngine()
+            }
         } else {
             stopMicCapture()
             sendJSON(["realtimeInput": ["audioStreamEnd": true]])
@@ -626,7 +636,7 @@ You are PhoneDive Live, an ultra-fast real-time iPhone voice & screen agent on i
     private func startAudioEngine() {
         do {
             let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.playAndRecord, mode: .voiceChat, options: [.defaultToSpeaker, .allowBluetooth])
+            try session.setCategory(.playAndRecord, mode: .voiceChat, options: [.defaultToSpeaker, .allowBluetoothHFP])
             try session.setPreferredSampleRate(16000)
             try session.setActive(true)
 
@@ -646,32 +656,8 @@ You are PhoneDive Live, an ultra-fast real-time iPhone voice & screen agent on i
             }
 
             let input = engine.inputNode
-            input.removeTap(onBus: 0)
             let hwFormat = input.outputFormat(forBus: 0)
-            guard let targetFmt = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16000, channels: 1, interleaved: true),
-                  let converter = AVAudioConverter(from: hwFormat, to: targetFmt) else { return }
-
-            input.installTap(onBus: 0, bufferSize: 1600, format: hwFormat) { [weak self] buffer, _ in
-                let ratio = 16000.0 / hwFormat.sampleRate
-                let cap = AVAudioFrameCount(Double(buffer.frameLength) * ratio + 64)
-                guard let outBuf = AVAudioPCMBuffer(pcmFormat: targetFmt, frameCapacity: cap) else { return }
-                var err: NSError?
-                var done = false
-                converter.convert(to: outBuf, error: &err) { _, status in
-                    if done { status.pointee = .noDataNow; return nil }
-                    done = true
-                    status.pointee = .haveData
-                    return buffer
-                }
-                guard err == nil, outBuf.frameLength > 0, let ch = outBuf.int16ChannelData else { return }
-                let count = Int(outBuf.frameLength)
-                let data = Data(bytes: ch[0], count: count * 2)
-                var sumSq = 0.0
-                for i in 0..<count {
-                    let s = Double(ch[0][i]) / 32768.0
-                    sumSq += s * s
-                }
-                let rms = Float(sqrt(sumSq / Double(max(1, count))))
+            let ok = AudioTapBridge.installPCM16kTap(on: input, hwFormat: hwFormat) { [weak self] data, rms in
                 let b64 = data.base64EncodedString()
                 Task { @MainActor [weak self] in
                     guard let self, self.micStreaming, !self.closed else { return }
@@ -683,12 +669,17 @@ You are PhoneDive Live, an ultra-fast real-time iPhone voice & screen agent on i
                     ])
                 }
             }
+            guard ok else {
+                onError?("Could not configure microphone format (\(hwFormat.sampleRate)Hz / \(hwFormat.channelCount)ch)")
+                return
+            }
 
             if !engine.isRunning {
                 engine.prepare()
                 try engine.start()
             }
             if !player.isPlaying { player.play() }
+            onLog?("live: mic streaming (\(Int(hwFormat.sampleRate))Hz -> 16kHz)")
         } catch {
             onError?("Live audio failed: \(error.localizedDescription)")
         }
