@@ -257,10 +257,21 @@ final class PhoneDivePrefs {
         self.chatGptSubjectHash = d.string(forKey: "cg_subject")
         self.chatGptExpiresAt = d.double(forKey: "cg_exp")
 
-        self.geminiKey = Self.readKeychain(service: "app.phonedive.secrets", account: "gmk") ?? ""
-        self.deepseekKey = Self.readKeychain(service: "app.phonedive.secrets", account: "dsk") ?? ""
+        let savedGem = Self.readKeychain(service: "app.phonedive.secrets", account: "gmk") ?? ""
+        let seedGem = (Bundle.main.object(forInfoDictionaryKey: "PhoneDiveSeedGeminiKey") as? String ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        self.geminiKey = savedGem.isEmpty ? seedGem : savedGem
+
+        let savedDsk = Self.readKeychain(service: "app.phonedive.secrets", account: "dsk") ?? ""
+        let seedDsk = (Bundle.main.object(forInfoDictionaryKey: "PhoneDiveSeedDeepSeekKey") as? String ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        self.deepseekKey = savedDsk.isEmpty ? seedDsk : savedDsk
+
         self.chatGptAccessToken = Self.readKeychain(service: "app.phonedive.secrets", account: "cg_at")
         self.chatGptRefreshToken = Self.readKeychain(service: "app.phonedive.secrets", account: "cg_rt")
+
+        if savedGem.isEmpty && !seedGem.isEmpty { setSecret("gmk", value: seedGem) }
+        if savedDsk.isEmpty && !seedDsk.isEmpty { setSecret("dsk", value: seedDsk) }
     }
 
     func clearChatGptTokens() {

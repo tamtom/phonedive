@@ -94,8 +94,12 @@ class Prefs(context: Context) {
     val chatGptSignedIn: Boolean get() = !chatGptAccessToken.isNullOrBlank() && !chatGptClientId.isNullOrBlank()
 
     // ---- Encrypted Secrets (Android Keystore AES-GCM) ----
-    var deepseekKey: String? get() = getSecret("dsk"); set(v) = setSecret("dsk", v)
-    var geminiKey: String? get() = getSecret("gmk"); set(v) = setSecret("gmk", v)
+    var deepseekKey: String?
+        get() = getSecret("dsk") ?: BuildConfig.SEED_DEEPSEEK_KEY.takeIf { it.isNotBlank() }?.also { setSecret("dsk", it) }
+        set(v) = setSecret("dsk", v)
+    var geminiKey: String?
+        get() = getSecret("gmk") ?: BuildConfig.SEED_GEMINI_KEY.takeIf { it.isNotBlank() }?.also { setSecret("gmk", it) }
+        set(v) = setSecret("gmk", v)
     var chatGptAccessToken: String? get() = getSecret("cg_at"); set(v) = setSecret("cg_at", v)
     var chatGptRefreshToken: String? get() = getSecret("cg_rt"); set(v) = setSecret("cg_rt", v)
 

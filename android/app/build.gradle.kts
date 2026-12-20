@@ -1,4 +1,13 @@
+import java.util.Properties
+
 plugins { id("com.android.application") }
+
+val localProps = Properties().apply {
+    val f = rootProject.file("local.properties")
+    if (f.exists()) f.inputStream().use { load(it) }
+}
+fun localStr(key: String): String =
+    (localProps.getProperty(key) ?: "").replace("\\", "\\\\").replace("\"", "\\\"")
 
 android {
     buildFeatures { buildConfig = true }
@@ -10,6 +19,8 @@ android {
         targetSdk = 36
         versionCode = 2
         versionName = "1.0.0"
+        buildConfigField("String", "SEED_GEMINI_KEY", "\"${localStr("phonedive.gemini.key")}\"")
+        buildConfigField("String", "SEED_DEEPSEEK_KEY", "\"${localStr("phonedive.deepseek.key")}\"")
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17

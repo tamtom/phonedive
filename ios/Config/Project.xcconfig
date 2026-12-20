@@ -1,3 +1,5 @@
 PHONEDIVE_BUNDLE_ID = com.example.phonedive
 PHONEDIVE_TEAM =
+PHONEDIVE_SEED_GEMINI_KEY =
+PHONEDIVE_SEED_DEEPSEEK_KEY =
 #include? "Local.xcconfig"
