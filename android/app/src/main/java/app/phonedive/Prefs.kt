@@ -1,0 +1,145 @@
+package app.phonedive
+
+import android.content.Context
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import android.util.Base64
+import java.security.KeyStore
+import java.util.UUID
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
+
+/**
+ * Encrypted settings & preferences.
+ * Preserves the original "phonedive.secrets" Keystore alias and "dsk" key so existing keys stay intact.
+ */
+class Prefs(context: Context) {
+    private val sp = context.getSharedPreferences("phonedive", Context.MODE_PRIVATE)
+
+    private fun str(name: String, default: String) = sp.getString(name, default) ?: default
+    private fun put(name: String, value: String) = sp.edit().putString(name, value).apply()
+    private fun bool(name: String, default: Boolean) = sp.getBoolean(name, default)
+    private fun put(name: String, value: Boolean) = sp.edit().putBoolean(name, value).apply()
+    private fun int(name: String, default: Int) = sp.getInt(name, default)
+    private fun put(name: String, value: Int) = sp.edit().putInt(name, value).apply()
+    private fun long(name: String, default: Long) = sp.getLong(name, default)
+    private fun put(name: String, value: Long) = sp.edit().putLong(name, value).apply()
+
+    // ---- Active AI Provider ----
+    // "gemini_live" | "chatgpt" | "deepseek" | "gemini_flash" | "claude"
+    var provider: String get() = str("provider", "deepseek"); set(v) = put("provider", v)
+
+    // ---- Models per provider ----
+    var geminiLiveModel: String get() = str("gemini_live_model", "gemini-live-1"); set(v) = put("gemini_live_model", v)
+    var geminiFlashModel: String get() = str("gemini_flash_model", "gemini-3.8-flash"); set(v) = put("gemini_flash_model", v)
+    var geminiTtsModel: String get() = str("gemini_tts_model", "gemini-3.8-flash-tts"); set(v) = put("gemini_tts_model", v)
+    var geminiVoice: String get() = str("gemini_voice", "Kore"); set(v) = put("gemini_voice", v)
+    /** Microphone for Gemini Live: "comm" (echo cancellation) | "mic" (full level; muted while the model speaks). */
+    var liveMicSource: String get() = str("live_mic_source", "comm"); set(v) = put("live_mic_source", v)
+    var chatGptModel: String get() = str("chatgpt_model", "gpt-5.4"); set(v) = put("chatgpt_model", v)
+    var chatGptModelsCache: String get() = str("chatgpt_models_cache", ""); set(v) = put("chatgpt_models_cache", v)
+    var deepseekModel: String get() = str("deepseek_model", "deepseek-flash"); set(v) = put("deepseek_model", v)
+    var claudeModel: String get() = str("claude_model", "sonnet"); set(v) = put("claude_model", v)
+    var claudeEffort: String get() = str("claude_effort", "low"); set(v) = put("claude_effort", v)
+    var bridgeUrl: String get() = str("bridge_url", "http://127.0.0.1:8765"); set(v) = put("bridge_url", v)
+
+    // ---- Speaking & Voice UX ----
+    // "smart" (Tap/Hold PTT + 8s follow-up, mic OFF at rest) | "live" (Skydive Hands-Free) | "type" (Silent)
+    var micMode: String get() = str("mic_mode", "smart"); set(v) = put("mic_mode", v)
+    var followUpSeconds: Int get() = int("follow_up_sec", 8); set(v) = put("follow_up_sec", v.coerceIn(0, 30))
+    var volumePtt: Boolean get() = bool("volume_ptt", true); set(v) = put("volume_ptt", v)
+    var languages: String get() = str("languages", "ar-JO,en-US"); set(v) = put("languages", v)
+    val language get() = languageList.first()
+    val languageList get() = languages.split(',').map { it.trim() }.filter { it.isNotEmpty() }.ifEmpty { listOf("ar-JO", "en-US") }
+    var onDeviceSpeech: Boolean get() = bool("on_device_speech", true); set(v) = put("on_device_speech", v)
+    /** Speech-to-text: "gemini" (Arabic + English; falls back to Android with no key or no network) | "android". */
+    var sttEngine: String get() = str("stt_engine", "gemini"); set(v) = put("stt_engine", v)
+    var sttModel: String get() = str("stt_model", "gemini-transcribe-live-1"); set(v) = put("stt_model", v)
+    /** Silence that ends an utterance, in milliseconds. Used by the Gemini speech-to-text. */
+    var pauseMs: Int get() = int("pause_ms", 1200); set(v) = put("pause_ms", v.coerceIn(400, 5000))
+
+    // ---- Natural Voice Output (TTS) ----
+    // "off" (quiet, text card only) | "gemini_tts" (free Gemini neural Arabic+English) | "system" (Android / Sherpa-ONNX engine)
+    var ttsMode: String get() = str("tts_mode", if (bool("speak_replies", false)) "system" else "off"); set(v) {
+        put("tts_mode", v)
+        put("speak_replies", v != "off")
+    }
+    var speakReplies: Boolean get() = ttsMode != "off"; set(v) {
+        if (!v) ttsMode = "off" else if (ttsMode == "off") ttsMode = if (geminiKey != null) "gemini_tts" else "system"
+    }
+    /** Optional explicit Android TTS engine package (e.g. Sherpa-ONNX Jordanian ar_JO-kareem engine). */
+    var ttsEnginePkg: String get() = str("tts_engine_pkg", ""); set(v) = put("tts_engine_pkg", v)
+
+    // ---- Vision & Capabilities ----
+    /** auto (smart 960px + SoM when tree is sparse/stuck), always, or never. */
+    var screenshots: String get() = str("screenshots_mode", "auto"); set(v) = put("screenshots_mode", v)
+    var setOfMarks: Boolean get() = bool("set_of_marks", true); set(v) = put("set_of_marks", v)
+    var phoneBrainEnabled: Boolean get() = bool("phone_brain", true); set(v) = put("phone_brain", v)
+    var teleportEnabled: Boolean get() = bool("teleport", true); set(v) = put("teleport", v)
+    var macroReplayEnabled: Boolean get() = bool("macro_replay", true); set(v) = put("macro_replay", v)
+
+    /** Wall-clock time until which a session auto-resumes after vivo pauses Accessibility in Settings. */
+    var resumeUntil: Long get() = long("resume_until", 0L); set(v) = put("resume_until", v)
+
+    // ---- Official ChatGPT Sign-In (SIWC) Registration Metadata ----
+    var chatGptHostId: String
+        get() = sp.getString("cg_host", null) ?: "urn:uuid:${UUID.randomUUID()}".also { put("cg_host", it) }
+        set(v) = put("cg_host", v)
+    var chatGptClientId: String? get() = sp.getString("cg_client", null); set(v) = setOrRemove("cg_client", v)
+    var chatGptPendingClient: String? get() = sp.getString("cg_pending_client", null); set(v) = setOrRemove("cg_pending_client", v)
+    var chatGptSubjectHash: String? get() = sp.getString("cg_subject", null); set(v) = setOrRemove("cg_subject", v)
+    var chatGptExpiresAt: Long get() = long("cg_exp", 0L); set(v) = put("cg_exp", v)
+    val chatGptSignedIn: Boolean get() = !chatGptAccessToken.isNullOrBlank() && !chatGptClientId.isNullOrBlank()
+
+    // ---- Encrypted Secrets (Android Keystore AES-GCM) ----
+    var deepseekKey: String? get() = getSecret("dsk"); set(v) = setSecret("dsk", v)
+    var geminiKey: String? get() = getSecret("gmk"); set(v) = setSecret("gmk", v)
+    var chatGptAccessToken: String? get() = getSecret("cg_at"); set(v) = setSecret("cg_at", v)
+    var chatGptRefreshToken: String? get() = getSecret("cg_rt"); set(v) = setSecret("cg_rt", v)
+
+    fun clearChatGptTokens() {
+        chatGptAccessToken = null
+        chatGptRefreshToken = null
+        chatGptExpiresAt = 0L
+    }
+
+    private fun setOrRemove(name: String, v: String?) {
+        if (v.isNullOrBlank()) sp.edit().remove(name).apply() else sp.edit().putString(name, v).apply()
+    }
+
+    private fun getSecret(name: String): String? =
+        sp.getString(name, null)?.let { runCatching { decrypt(it) }.getOrNull() }
+
+    private fun setSecret(name: String, v: String?) {
+        if (v.isNullOrBlank()) sp.edit().remove(name).apply()
+        else sp.edit().putString(name, encrypt(v.trim())).apply()
+    }
+
+    private fun key(): SecretKey {
+        val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        (store.getKey(ALIAS, null) as? SecretKey)?.let { return it }
+        return KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore").run {
+            init(KeyGenParameterSpec.Builder(ALIAS, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE).build())
+            generateKey()
+        }
+    }
+
+    private fun encrypt(text: String): String {
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, key())
+        return Base64.encodeToString(cipher.iv + cipher.doFinal(text.toByteArray()), Base64.NO_WRAP)
+    }
+
+    private fun decrypt(data: String): String {
+        val bytes = Base64.decode(data, Base64.NO_WRAP)
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(128, bytes, 0, 12))
+        return String(cipher.doFinal(bytes, 12, bytes.size - 12))
+    }
+
+    private companion object { const val ALIAS = "phonedive.secrets" }
+}

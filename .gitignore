@@ -1,0 +1,32 @@
+# Android / Gradle
+.gradle/
+.kotlin/
+build/
+android/.gradle/
+android/.kotlin/
+android/build/
+android/app/build/
+local.properties
+android/local.properties
+.idea/
+*.iml
+
+# iOS / Xcode / SwiftPM / Rust native build
+ios/.build/
+ios/DerivedData/
+ios/PhoneDive.xcodeproj/
+ios/Config/Local.xcconfig
+*.xcuserdata/
+*.xcworkspace/xcuserdata/
+*.ipa
+*.dSYM.zip
+*.dSYM
+
+# Secrets & OS
+.env
+.env.*
+*.keystore
+*.jks
+*.p12
+*.mobileprovision
+.DS_Store

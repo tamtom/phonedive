@@ -1,0 +1,384 @@
+package app.phonedive
+
+import android.content.Context
+import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
+import java.io.File
+
+/**
+ * 3-Mode Speaking Engine designed to eliminate accidental background triggers:
+ * - SMART (default): Mic is physically OFF at rest. Tap pill or hold Volume Down to talk for one turn,
+ *   plus an optional 8s follow-up window after a task completes, then auto-sleeps.
+ * - LIVE: Continuous listening (with near-field RMS peak tracking so faint side chatter doesn't hijack tasks).
+ * - TYPE: Mic stays off; pill opens inline text bar.
+ *
+ * Two speech-to-text engines:
+ * - GEMINI ([GeminiTranscriber]): Arabic and English in one sentence. The app decides the end of speech
+ *   ([Prefs.pauseMs] of silence). It needs a Gemini key and a network.
+ * - ANDROID (`SpeechRecognizer`): the fallback when there is no key, no network, or the Gemini engine fails.
+ */
+class Voice(private val context: Context, private val prefs: Prefs, private val listener: Listener) :
+    GeminiTranscriber.Callbacks {
+    interface Listener {
+        fun onSpeechStart()
+        fun onSpeech(text: String, final: Boolean, nearField: Boolean)
+        fun onLevel(rms: Float)
+        fun onListening(on: Boolean, followUp: Boolean)
+        fun onSpeechEnd() {}
+        fun onVoiceProblem(message: String)
+    }
+
+    private val main = Handler(Looper.getMainLooper())
+    val tts = TtsEngine(context, prefs)
+    private var recognizer: SpeechRecognizer? = null
+    private var onDevice = prefs.onDeviceSpeech
+    @Volatile private var wanted = false
+    @Volatile private var singleShot = false
+    private var inFollowUp = false
+    private var pttHeld = false
+    private var peakRms = 0f
+    private var pendingRestart: Runnable? = null
+    private val stt = GeminiTranscriber(context, prefs, this)
+    private var engine = ENGINE_NONE
+    private var geminiBlockedUntil = 0L
+    private var testPcm: File? = null
+    private var testDry = false
+
+    val listening get() = wanted
+    val isFollowUp get() = inFollowUp
+
+    private inline fun onMain(crossinline block: () -> Unit) {
+        if (Looper.myLooper() == Looper.getMainLooper()) block() else main.post { block() }
+    }
+
+    private fun cancelPendingRestart() {
+        pendingRestart?.let { main.removeCallbacks(it) }
+        pendingRestart = null
+    }
+
+    private val sleepTimer = Runnable {
+        if (inFollowUp && !pttHeld) {
+            L.i(TAG, "follow-up window expired -> mic sleeping")
+            stop()
+        }
+    }
+
+    /** Starts listening. In SMART/WAKE mode [oneShot]=true closes the mic automatically once the utterance completes. */
+    fun start(oneShot: Boolean = prefs.micMode == "smart" || prefs.micMode == "wake", followUpMs: Long = 0L) {
+        onMain {
+            if (prefs.micMode == "type" && !oneShot && followUpMs <= 0L) { stop(); return@onMain }
+            main.removeCallbacks(sleepTimer)
+            cancelPendingRestart()
+            wanted = true
+            singleShot = oneShot
+            inFollowUp = followUpMs > 0L
+            peakRms = 0f
+            if (followUpMs > 0L) main.postDelayed(sleepTimer, followUpMs)
+            begin()
+        }
+    }
+
+    /** Push-to-talk pressed (Volume Down hold). */
+    fun pttDown() {
+        onMain {
+            pttHeld = true
+            main.removeCallbacks(sleepTimer)
+            cancelPendingRestart()
+            tts.stop()
+            wanted = true
+            singleShot = true
+            inFollowUp = false
+            peakRms = 10f // Intentional PTT is always treated as near-field!
+            begin()
+        }
+    }
+
+    /** Push-to-talk released — signals end of utterance cleanly so final transcript arrives fast. */
+    fun pttUp() {
+        onMain {
+            if (!pttHeld) return@onMain
+            pttHeld = false
+            if (engine == ENGINE_GEMINI) stt.endNow() else runCatching { recognizer?.stopListening() }
+        }
+    }
+
+    fun stop() {
+        // Clear flags synchronously so callers immediately see listening == false (no WakeWord re-arm race!).
+        wanted = false
+        singleShot = false
+        onMain {
+            main.removeCallbacks(sleepTimer)
+            cancelPendingRestart()
+            wanted = false
+            singleShot = false
+            inFollowUp = false
+            pttHeld = false
+            stt.stop()
+            runCatching { recognizer?.cancel() }
+            listener.onListening(false, false)
+        }
+    }
+
+    fun release() {
+        wanted = false
+        singleShot = false
+        onMain {
+            main.removeCallbacks(sleepTimer)
+            cancelPendingRestart()
+            wanted = false
+            stt.release()
+            runCatching { recognizer?.destroy() }; recognizer = null
+            tts.release()
+        }
+    }
+
+    fun say(text: String, force: Boolean = false, then: (() -> Unit)? = null) {
+        onMain {
+            if (wanted) { stt.stop(); runCatching { recognizer?.cancel() } }
+            tts.speak(text, force = force) {
+                if (then != null) then.invoke()
+                else if (wanted && !singleShot && !tts.speaking) begin()
+            }
+        }
+    }
+
+    fun quiet() { onMain { tts.stop() } }
+
+    private fun create() {
+        runCatching { recognizer?.destroy() }
+        recognizer = if (onDevice && SpeechRecognizer.isOnDeviceRecognitionAvailable(context))
+            SpeechRecognizer.createOnDeviceSpeechRecognizer(context)
+        else SpeechRecognizer.createSpeechRecognizer(context)
+        recognizer!!.setRecognitionListener(recognition)
+    }
+
+    private fun intent() = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+        putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+        putExtra(RecognizerIntent.EXTRA_LANGUAGE, prefs.language)
+        putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+        putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+        putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, onDevice)
+        putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, context.packageName)
+        val langs = ArrayList(prefs.languageList)
+        putExtra("android.speech.extra.EXTRA_ADDITIONAL_LANGUAGES", langs.drop(1).toTypedArray())
+        if (Build.VERSION.SDK_INT >= 34 && langs.size > 1) {
+            putExtra(RecognizerIntent.EXTRA_ENABLE_LANGUAGE_DETECTION, true)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_DETECTION_ALLOWED_LANGUAGES, langs)
+            putExtra(RecognizerIntent.EXTRA_ENABLE_LANGUAGE_SWITCH, RecognizerIntent.LANGUAGE_SWITCH_QUICK_RESPONSE)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_SWITCH_ALLOWED_LANGUAGES, langs)
+        }
+    }
+
+    private fun begin() {
+        if (!wanted || tts.speaking) return
+        if (geminiUsable()) {
+            engine = ENGINE_GEMINI
+            runCatching { recognizer?.cancel() }
+            val pcm = testPcm
+            testPcm = null
+            // In a follow-up window the sleep timer closes the microphone, so the transcriber needs no limit.
+            val noSpeechMs = if (singleShot && !pttHeld && !inFollowUp) NO_SPEECH_MS else 0L
+            stt.start(continuous = !singleShot, hold = pttHeld, noSpeechMs = noSpeechMs, vocabulary = vocabulary(), testPcm = pcm)
+        } else {
+            engine = ENGINE_ANDROID
+            stt.stop()
+            if (recognizer == null) create()
+            runCatching { recognizer!!.startListening(intent()) }.onFailure { restart(350, recreate = true) }
+        }
+        listener.onListening(true, inFollowUp)
+    }
+
+    private fun geminiUsable(): Boolean =
+        prefs.sttEngine == "gemini" && !prefs.geminiKey.isNullOrBlank() &&
+            SystemClock.elapsedRealtime() >= geminiBlockedUntil && online()
+
+    private fun online(): Boolean = runCatching {
+        val cm = context.getSystemService(ConnectivityManager::class.java)
+        val caps = cm.getNetworkCapabilities(cm.activeNetwork ?: return false) ?: return false
+        caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+    }.getOrDefault(true)
+
+    /** App names and common product names help the transcriber write them in Latin letters. */
+    private fun vocabulary(): List<String> =
+        (BASE_VOCABULARY + ((context as? AgentService)?.apps?.labels().orEmpty())).distinct().take(300)
+
+    /** The name of the engine that the next listen uses. For the settings screen. */
+    val engineName get() = if (geminiUsable()) "gemini" else "android"
+
+    /**
+     * Test without a voice: read a 16 kHz mono PCM file as if it came from the microphone.
+     * With [dry] the final text goes to the log only, and no task starts.
+     */
+    fun testPcm(file: File, dry: Boolean) {
+        onMain {
+            testPcm = file
+            testDry = dry
+            start(oneShot = true)
+        }
+    }
+
+    /** Test: the next listen reads this file in place of the microphone. For a spoken answer to a question. */
+    fun testPcmNext(file: File) { onMain { testPcm = file } }
+
+    // ---- GeminiTranscriber.Callbacks (main thread) ----
+
+    override fun sttSpeechStart() {
+        if (engine != ENGINE_GEMINI || !wanted) return
+        main.removeCallbacks(sleepTimer)
+        inFollowUp = false
+        listener.onSpeechStart()
+    }
+
+    override fun sttLevel(level: Float) {
+        if (engine != ENGINE_GEMINI || !wanted) return
+        if (level > peakRms) peakRms = level
+        listener.onLevel(level)
+    }
+
+    override fun sttPartial(text: String) {
+        if (engine != ENGINE_GEMINI || !wanted || testDry) return
+        listener.onSpeech(text, false, pttHeld || singleShot || peakRms >= NEAR_FIELD_RMS)
+    }
+
+    override fun sttSpeechEnd() {
+        if (engine == ENGINE_GEMINI && wanted) listener.onSpeechEnd()
+    }
+
+    override fun sttFinal(text: String) {
+        if (engine != ENGINE_GEMINI || !wanted) return
+        if (testDry) {
+            testDry = false
+            L.i(TAG, "stt test (dry): $text")
+            stop()
+            return
+        }
+        deliver(text)
+    }
+
+    override fun sttNoSpeech() {
+        if (engine != ENGINE_GEMINI || !wanted) return
+        testDry = false
+        stop()
+    }
+
+    override fun sttFailed(reason: String) {
+        if (engine != ENGINE_GEMINI) return
+        L.w(TAG, "stt gemini failed ($reason) -> Android recognizer for ${GEMINI_BLOCK_MS / 1000} s")
+        geminiBlockedUntil = SystemClock.elapsedRealtime() + GEMINI_BLOCK_MS
+        testDry = false
+        listener.onVoiceProblem("Gemini transcription failed. PhoneDive uses Android speech for now.")
+        if (wanted) begin()
+    }
+
+    /** One final text from one of the two engines. */
+    private fun deliver(t: String) {
+        val near = pttHeld || singleShot || peakRms >= NEAR_FIELD_RMS
+        peakRms = 0f
+        L.i(TAG, "final (near=$near, oneShot=$singleShot, stt=${if (engine == ENGINE_GEMINI) "gemini" else "android"}): $t")
+        val wasOneShot = singleShot
+        if (wasOneShot) {
+            wanted = false
+            singleShot = false
+            inFollowUp = false
+        }
+        // Deliver speech FIRST so Agent starts a task before onListening(false) runs (prevents 200ms WakeWord bounce!).
+        if (t.isNotEmpty()) listener.onSpeech(t, true, near)
+        if (wasOneShot) listener.onListening(false, false)
+        // The Gemini engine continues by itself in continuous mode. The Android recognizer needs a restart.
+        if (wanted && !singleShot && engine == ENGINE_ANDROID) restart()
+    }
+
+    private fun restart(delayMs: Long = 0, recreate: Boolean = false) {
+        cancelPendingRestart()
+        val r = Runnable {
+            pendingRestart = null
+            if (!wanted || tts.speaking || engine != ENGINE_ANDROID) return@Runnable
+            if (recreate) { runCatching { recognizer?.destroy() }; recognizer = null }
+            else runCatching { recognizer?.cancel() }
+            begin()
+        }
+        pendingRestart = r
+        main.postDelayed(r, delayMs)
+    }
+
+    private fun best(results: Bundle?): String =
+        results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.trim() ?: ""
+
+    private val recognition = object : RecognitionListener {
+        override fun onReadyForSpeech(params: Bundle?) {}
+        override fun onBeginningOfSpeech() {
+            if (engine != ENGINE_ANDROID) return
+            main.removeCallbacks(sleepTimer)
+            inFollowUp = false
+            listener.onSpeechStart()
+        }
+        override fun onRmsChanged(rmsdB: Float) {
+            if (engine != ENGINE_ANDROID) return
+            if (rmsdB > peakRms) peakRms = rmsdB
+            listener.onLevel(rmsdB)
+        }
+        override fun onBufferReceived(buffer: ByteArray?) {}
+        override fun onEndOfSpeech() { if (engine == ENGINE_ANDROID) listener.onSpeechEnd() }
+        override fun onPartialResults(partial: Bundle?) {
+            if (engine != ENGINE_ANDROID) return
+            val t = best(partial)
+            if (t.isNotEmpty()) listener.onSpeech(t, false, pttHeld || singleShot || peakRms >= NEAR_FIELD_RMS)
+        }
+        override fun onResults(results: Bundle?) {
+            if (engine != ENGINE_ANDROID) return
+            deliver(best(results))
+        }
+        override fun onError(error: Int) {
+            if (engine != ENGINE_ANDROID) return
+            L.d(TAG, "recognizer error $error (onDevice=$onDevice, oneShot=$singleShot)")
+            when (error) {
+                SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> {
+                    if (singleShot && !pttHeld) stop()
+                    else if (wanted) restart()
+                }
+                SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> if (wanted) restart(250, recreate = true)
+                SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> {
+                    stop()
+                    listener.onVoiceProblem("Microphone permission is missing. Allow microphone in PhoneDive.")
+                }
+                SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED, SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE,
+                SpeechRecognizer.ERROR_SERVER_DISCONNECTED -> {
+                    if (onDevice) {
+                        runCatching { recognizer?.triggerModelDownload(intent()) }
+                        onDevice = false
+                        if (wanted) restart(100, recreate = true)
+                    } else if (singleShot) stop() else if (wanted) restart(900, recreate = true)
+                }
+                SpeechRecognizer.ERROR_CLIENT -> if (wanted) restart(200)
+                else -> if (singleShot && !pttHeld) stop() else if (wanted) restart(600, recreate = true)
+            }
+        }
+        override fun onEvent(eventType: Int, params: Bundle?) {}
+    }
+
+    companion object {
+        const val TAG = "PhoneDive"
+        private const val NEAR_FIELD_RMS = 4.2f
+        private const val ENGINE_NONE = 0
+        private const val ENGINE_GEMINI = 1
+        private const val ENGINE_ANDROID = 2
+        /** One-shot listening stops when no speech starts in this time. */
+        private const val NO_SPEECH_MS = 7000L
+        /** After a Gemini failure the Android recognizer does the work for this time. */
+        private const val GEMINI_BLOCK_MS = 60_000L
+        private val BASE_VOCABULARY = listOf(
+            "PhoneDive", "ChatGPT", "Gemini", "DeepSeek", "Claude", "WhatsApp", "YouTube", "Play Store", "Google Play",
+            "Gmail", "Instagram", "TikTok", "Telegram", "Google Maps", "Chrome", "Spotify", "Netflix", "Snapchat",
+            "Facebook", "LinkedIn", "Wi-Fi", "Bluetooth",
+        )
+    }
+}

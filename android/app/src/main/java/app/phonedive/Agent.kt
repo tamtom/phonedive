@@ -1,0 +1,905 @@
+package app.phonedive
+
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
+import java.util.UUID
+
+/**
+ * PhoneDive 10x Execution Engine:
+ * 1. Instant 0ms LocalTools (math, conversions, world clock, battery/storage)
+ * 2. Instant 0.1s OS shortcuts & Intent Teleportation (Maps, YouTube, Play Store, 19 Settings, Timers/Alarms)
+ * 3. Instant ~1s Learned Skill Macro Replay (0 LLM calls, semantic viewId/label resolution)
+ * 4. Full-Duplex Gemini Live Mode (`gemini-live-1`) OR Multi-Provider Streaming Turn Loop
+ *    (ChatGPT SIWC / DeepSeek Flash / Gemini 3.8 Flash / Claude Bridge)
+ * 5. Anti-hijack Speaking UX: never blindly cancels on distant room chatter; supports `ignore` command,
+ *    8s follow-up window in Smart mode, live screen-change guard, loop breaker, and anchored Answer Cards!
+ */
+class Agent(private val svc: AgentService) {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val main = Handler(Looper.getMainLooper())
+    private val prefs get() = svc.prefs
+    private val chatGptAuth by lazy { ChatGptAuth(prefs) }
+
+    private var taskJob: Job? = null
+    private var turnJob: Deferred<End>? = null
+    private var current: Task? = null
+    private var reply: CompletableDeferred<String>? = null
+    private var lastScroll: String? = null
+    private var prefetch: Deferred<Observation>? = null
+    private var lastUserTouch = 0L
+    private var planner: Planner? = null
+    var liveClient: GeminiLiveClient? = null
+        private set
+
+    // Early open: "open X and ..." opens X while the user still speaks.
+    private var earlyOpenName: String? = null
+    private var earlyOpenSince = 0L
+    private var earlyOpened: String? = null
+    @Volatile private var taskRunning = false
+
+    val busy get() = taskRunning && taskJob?.isActive == true
+    val waiting get() = reply != null
+    var userArabic = true
+        private set
+
+    private enum class End { CONTINUE, DONE, STOPPED, IGNORED }
+
+    private fun log(msg: String) = L.i(TAG, msg)
+
+    // ---- Gemini Live Session Lifecycle ----
+
+    fun startLiveIfSelected(): Boolean {
+        if (prefs.provider != "gemini_live") return false
+        val key = prefs.geminiKey
+        if (key.isNullOrBlank()) {
+            svc.overlay.agentText(if (userArabic) "أضف مفتاح Gemini في الإعدادات." else "Add a Gemini API key in Settings.", 4500)
+            return false
+        }
+        stopLive()
+        liveClient = GeminiLiveClient(
+            svc = svc,
+            apiKey = key,
+            model = prefs.geminiLiveModel,
+            voiceName = prefs.geminiVoice,
+            autoSleep = prefs.micMode != "live",
+            sleepAfterMs = prefs.followUpSeconds.coerceAtLeast(4) * 1000L,
+            onState = { st, det ->
+                svc.overlay.state(st)
+                if (det != null) svc.overlay.detail(det)
+            },
+            onUserTranscript = { txt ->
+                if (Words.hasArabic(txt)) userArabic = true
+                svc.overlay.userText(txt)
+            },
+            onAgentTranscript = { txt -> svc.overlay.showAnswer(txt, anchorBounds = null, onFollowUp = { sendFollowUp(it) }) },
+            onRms = { rms -> svc.overlay.level(rms) },
+            onMicSleep = { if (prefs.micMode == "wake") svc.armWakeIfEnabled() else svc.overlay.state(AgentState.IDLE) },
+            onError = { err ->
+                svc.overlay.agentText(err, 6000)
+                svc.overlay.state(AgentState.IDLE)
+                if (prefs.micMode == "wake") svc.armWakeIfEnabled()
+            },
+        ).also { it.start() }
+        return true
+    }
+
+    fun stopLive() {
+        liveClient?.close()
+        liveClient = null
+    }
+
+    fun onScreenMutated() {
+        liveClient?.pushScreenIfChanged(force = false)
+    }
+
+    // ---- Voice, PTT, Touch & Pill Input ----
+
+    fun onSpeechStart() {
+        if (!busy && reply == null) svc.overlay.state(AgentState.HEARING)
+        if (!busy && reply == null && prefetch == null) prefetch = scope.async { look(null, 1) }
+    }
+
+    fun onSpeech(raw: String, final: Boolean, nearField: Boolean) {
+        val text = raw.trim()
+        if (text.isEmpty()) return
+        if (Words.isStop(text)) {
+            if (busy || reply != null) stopTask(spoken = true)
+            return
+        }
+        svc.overlay.userText(text)
+        if (!final) {
+            // A task starts on the final text only. Partial text changes while the user speaks.
+            if (reply == null && !busy && nearField) earlyOpen(text)
+            return
+        }
+        earlyOpenName = null
+        earlyOpened = null
+        reply?.let { it.complete(text); return }
+
+        val task = current
+        if (busy && task != null) {
+            // Anti-hijack rule: ignore distant room speech while a task is actively running!
+            if (!nearField) {
+                log("ignored faint background speech during task: $text")
+                return
+            }
+            task.added += text
+            log("steer (near-field): $text")
+            turnJob?.cancel(CancellationException("steer"))
+            return
+        }
+        log("heard (near=$nearField): $text")
+        handle(text)
+    }
+
+    /**
+     * "Open X and ..." opens X at once, while the user still speaks. An open is safe and easy to undo.
+     * The app name must be the same in two partial texts that are 300 ms apart, because partial text changes.
+     */
+    private fun earlyOpen(partial: String) {
+        val name = Instant.leadingOpen(partial, svc.apps)
+        if (name == null) { earlyOpenName = null; return }
+        val now = SystemClock.uptimeMillis()
+        if (name != earlyOpenName) {
+            earlyOpenName = name
+            earlyOpenSince = now
+            return
+        }
+        if (earlyOpened == name || now - earlyOpenSince < EARLY_OPEN_STABLE_MS) return
+        val component = svc.apps.find(name) ?: return
+        earlyOpened = name
+        log("early open \"$name\" while the user speaks -> ${if (svc.apps.launch(component)) "opened ${component.packageName}" else "failed"}")
+    }
+
+    fun sendFollowUp(question: String) {
+        val q = question.trim()
+        if (q.isEmpty()) return
+        if (liveClient != null) { liveClient?.sendText(q); return }
+        handle(q)
+    }
+
+    /** Main entry point for spoken, typed, assistant, widget, and text-selection requests. */
+    fun handle(text: String) {
+        userArabic = Words.hasArabic(text)
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) return
+        svc.overlay.hideAnswer()
+        svc.overlay.hideCommandBar()
+
+        // If Gemini Live is running and user typed a request, route straight into Live session.
+        // The wake word keeps its microphone: a typed request does not open the Live microphone.
+        if (liveClient != null && prefs.provider == "gemini_live") {
+            liveClient?.sendText(trimmed)
+            return
+        }
+        svc.wake.stop()
+
+        // 1. Zero-LLM 0ms Offline Phone Tools (math, conversions, world clock, battery, storage).
+        LocalTools.answer(svc, trimmed)?.let { ans ->
+            log("local tool answered in 0ms: $ans")
+            showLocalAnswer(ans)
+            return
+        }
+
+        // 2. Zero-LLM 0.1s OS shortcuts ("back", "scroll down", "open WhatsApp").
+        Instant.match(trimmed, lastScroll, svc.apps)?.let { lines ->
+            runInstant(lines)
+            return
+        }
+
+        // 3. Zero-LLM 0.2s Intent Teleportation (Maps, YouTube, Play Store, 19 Settings, Timers).
+        if (prefs.teleportEnabled) {
+            Teleport.matchInstant(trimmed)?.let { tp ->
+                if (tp.completesTask) {
+                    runInstant(listOf(tp.cmdLine))
+                    return
+                }
+            }
+        }
+
+        // 4. Zero-LLM Learned Skill Macro Replay ("Do once -> instant forever").
+        if (prefs.macroReplayEnabled) {
+            svc.memory.matchMacro(trimmed)?.let { macro ->
+                runMacro(macro, trimmed)
+                return
+            }
+        }
+
+        // 5. Full Multi-Action Streaming AI Task.
+        startTask(trimmed, Instant.leadingOpen(trimmed, svc.apps))
+    }
+
+    private fun showLocalAnswer(ans: String) {
+        svc.overlay.showAnswer(ans, anchorBounds = null, onFollowUp = { sendFollowUp(it) })
+        svc.voice.say(ans)
+        enterFollowUpIfSmart()
+    }
+
+    fun pillTapped() {
+        if (svc.memory.isRecording) {
+            val saved = svc.memory.stopRecording(save = true)
+            svc.overlay.agentText(
+                if (saved != null) (if (userArabic) "تم حفظ «${saved.name}» (${saved.steps.size} خطوات)" else "Saved \"${saved.name}\" (${saved.steps.size} steps)")
+                else (if (userArabic) "تم إلغاء التسجيل" else "Cancelled"),
+                2500
+            )
+            svc.overlay.state(AgentState.IDLE)
+            return
+        }
+        if (busy || reply != null) {
+            stopTask(spoken = false)
+            return
+        }
+        if (prefs.micMode == "type") {
+            svc.overlay.toggleCommandBar()
+            return
+        }
+        if (liveClient != null) {
+            val next = !(liveClient!!.micStreaming)
+            if (next) svc.wake.stop()
+            liveClient!!.setMicActive(next)
+            if (!next && prefs.micMode == "wake") svc.armWakeIfEnabled()
+            return
+        }
+        if (svc.voice.listening) {
+            svc.voice.stop()
+            if (prefs.micMode == "wake") svc.armWakeIfEnabled() else svc.overlay.state(AgentState.IDLE)
+        } else {
+            svc.wake.stop()
+            svc.voice.start(oneShot = prefs.micMode == "smart" || prefs.micMode == "wake")
+            svc.overlay.state(AgentState.LISTENING)
+        }
+    }
+
+    fun pttDown() {
+        svc.wake.stop()
+        if (liveClient != null) {
+            liveClient?.setMicActive(true, hold = true)
+            return
+        }
+        if (busy) {
+            // Intentional PTT press while busy prepares to steer without blindly dropping until user speaks.
+            svc.voice.pttDown()
+            return
+        }
+        svc.voice.pttDown()
+        svc.overlay.state(AgentState.HEARING)
+    }
+
+    fun pttUp() {
+        if (liveClient != null) {
+            liveClient?.releaseHold()
+            return
+        }
+        svc.voice.pttUp()
+    }
+
+    fun userTouched() {
+        val now = SystemClock.uptimeMillis()
+        if (now < svc.ownTouchUntil || !busy || reply != null) return
+        val first = now - lastUserTouch > 3000
+        lastUserTouch = now
+        if (first) {
+            log("user took over")
+            svc.overlay.agentText(Prompt.tookOver(userArabic), 2000)
+            turnJob?.cancel(CancellationException("touch"))
+        }
+    }
+
+    fun confirmTapped(yes: Boolean) {
+        liveClient?.confirmTapped(yes)
+        reply?.complete(if (yes) "yes" else "no")
+    }
+
+    fun stopTask(spoken: Boolean) {
+        val wasBusy = busy || reply != null
+        taskRunning = false
+        reply?.cancel(); reply = null
+        taskJob?.cancel(CancellationException("stop"))
+        liveClient?.stopPlayback()
+        svc.voice.quiet()
+        svc.overlay.hideConfirm()
+        svc.overlay.clearMarks()
+        if (prefs.micMode == "wake" && svc.sessionOn) {
+            svc.voice.stop()
+            svc.armWakeIfEnabled()
+        } else if (prefs.micMode == "live" && svc.sessionOn) {
+            if (!svc.voice.listening) svc.voice.start(oneShot = false)
+            svc.overlay.state(AgentState.LISTENING)
+        } else {
+            svc.overlay.state(restState())
+        }
+        if (wasBusy) svc.overlay.agentText(Prompt.stopped(userArabic), 1500)
+    }
+
+    fun shutdown() {
+        stopLive()
+        stopTask(false)
+        scope.cancel()
+    }
+
+    fun warm() {
+        planner = makePlanner()
+        scope.launch(Dispatchers.IO) { planner?.warm(Prompt.SYSTEM) }
+    }
+
+    private fun restState(): AgentState = when {
+        svc.memory.isRecording -> AgentState.RECORDING
+        liveClient?.micStreaming == true -> AgentState.LISTENING
+        svc.voice.listening -> AgentState.LISTENING
+        svc.wake.active -> AgentState.WAKE
+        else -> AgentState.IDLE
+    }
+
+    private fun enterFollowUpIfSmart() {
+        if (liveClient != null) return
+        if ((prefs.micMode == "smart" || prefs.micMode == "wake") && prefs.followUpSeconds > 0 && svc.sessionOn) {
+            svc.wake.stop()
+            svc.voice.start(oneShot = true, followUpMs = prefs.followUpSeconds * 1000L)
+        } else if (prefs.micMode == "wake" && svc.sessionOn) {
+            svc.armWakeIfEnabled()
+        } else if (prefs.micMode == "live" && svc.sessionOn && !svc.voice.listening) {
+            svc.voice.start(oneShot = false)
+        } else {
+            svc.overlay.state(restState())
+        }
+    }
+
+    private fun makePlanner(): Planner? = when (prefs.provider) {
+        "chatgpt" -> if (prefs.chatGptSignedIn) ChatGptPlanner(chatGptAuth, prefs.chatGptModel) else null
+        "deepseek" -> prefs.deepseekKey?.let { DeepSeekPlanner(it, prefs.deepseekModel) }
+        "gemini_flash", "gemini_live" -> prefs.geminiKey?.let { GeminiFlashPlanner(it, prefs.geminiFlashModel) }
+        else -> BridgePlanner(prefs.bridgeUrl, prefs.claudeModel, prefs.claudeEffort)
+    }
+
+    // ---- Instant & Macro Execution ----
+
+    private fun runInstant(lines: List<String>) {
+        taskJob?.cancel()
+        prefetch?.cancel(); prefetch = null
+        taskRunning = true
+        taskJob = scope.launch {
+            try {
+                val t0 = SystemClock.uptimeMillis()
+                val obs = svc.screen.tree()
+                svc.overlay.state(AgentState.ACTING)
+                for (line in lines) {
+                    val cmd = Grammar.parse(line) ?: continue
+                    if (cmd.verb == "scroll") lastScroll = cmd.raw
+                    if (cmd.verb == "clear") { svc.overlay.clearMarks(); continue }
+                    val out = svc.executor.run(cmd, obs)
+                    log("instant ${cmd.raw} -> ${out.note} in ${SystemClock.uptimeMillis() - t0} ms")
+                    if (!out.ok) svc.overlay.agentText(out.note, 2500)
+                }
+            } finally {
+                taskRunning = false
+            }
+            svc.overlay.state(AgentState.DONE)
+            delay(900)
+            if (!busy && reply == null) enterFollowUpIfSmart()
+        }
+    }
+
+    /** Replays a learned SkillMacro semantically (0 LLM calls). Falls back to LLM if UI drifted. */
+    private fun runMacro(macro: SkillMacro, originalRequest: String) {
+        taskJob?.cancel()
+        taskRunning = true
+        taskJob = scope.launch {
+            var completed = false
+            try {
+                val t0 = SystemClock.uptimeMillis()
+                log("replaying macro '${macro.name}' (${macro.steps.size} steps)")
+                svc.overlay.state(AgentState.ACTING)
+                svc.overlay.detail(if (userArabic) "اختصار «${macro.name.take(14)}»" else "Macro \"${macro.name.take(14)}\"")
+                for ((idx, step) in macro.steps.withIndex()) {
+                    val obs = svc.screen.tree()
+                    val cmd: Cmd? = when (step.verb) {
+                        "open" -> Cmd("open", text = step.text, raw = "open \"${step.text}\"")
+                        "back", "home", "enter" -> Cmd(step.verb, raw = step.verb)
+                        "scroll" -> Cmd("scroll", word = step.word.ifEmpty { "down" }, raw = "scroll ${step.word}")
+                        "tap", "long" -> {
+                            val el = svc.memory.resolveElement(step, obs)
+                            if (el != null) Cmd(step.verb, ref = el.id, raw = "${step.verb} #${el.id}")
+                            else if (step.gridX >= 0 && step.gridY >= 0) Cmd(step.verb, nums = listOf(step.gridX, step.gridY), raw = "${step.verb} ${step.gridX} ${step.gridY}")
+                            else null
+                        }
+                        "type" -> {
+                            val el = svc.memory.resolveElement(step, obs)
+                            Cmd("type", ref = el?.id, text = step.text, raw = "type \"${step.text}\"")
+                        }
+                        else -> null
+                    }
+                    if (cmd == null) {
+                        log("macro step $idx drifted — handing off to AI planner")
+                        taskRunning = false
+                        startTask(originalRequest, null)
+                        return@launch
+                    }
+                    Safety.risk(cmd, obs, svc)?.let { label ->
+                        val decision = confirmWithUser(Prompt.riskyTap(userArabic, label))
+                        if (decision != ConfirmOutcome.APPROVED) {
+                            taskRunning = false
+                            if (prefs.micMode == "wake" && svc.sessionOn) svc.armWakeIfEnabled() else svc.overlay.state(restState())
+                            return@launch
+                        }
+                    }
+                    val out = svc.executor.run(cmd, obs)
+                    if (!out.ok) {
+                        log("macro step $idx failed (${out.note}) — handing off to AI planner")
+                        taskRunning = false
+                        startTask(originalRequest, null)
+                        return@launch
+                    }
+                    svc.awaitIdle(quietMs = 180, maxMs = 1200)
+                }
+                svc.memory.bumpRuns(macro)
+                log("macro '${macro.name}' succeeded in ${SystemClock.uptimeMillis() - t0} ms (0 LLM calls)")
+                completed = true
+            } finally {
+                taskRunning = false
+            }
+            if (completed) {
+                svc.overlay.state(AgentState.DONE)
+                delay(1100)
+                if (!busy && reply == null) enterFollowUpIfSmart()
+            } else if (prefs.micMode == "wake" && svc.sessionOn) {
+                svc.armWakeIfEnabled()
+            } else if (prefs.micMode == "live" && svc.sessionOn && !svc.voice.listening) {
+                svc.voice.start(oneShot = false)
+            } else {
+                svc.overlay.state(restState())
+            }
+        }
+    }
+
+    // ---- Streaming Multi-Action Task Loop ----
+
+    private fun startTask(text: String, openFirst: String? = null) {
+        val p = makePlanner() ?: run {
+            val hint = when (prefs.provider) {
+                "chatgpt" -> if (userArabic) "سجّل الدخول إلى ChatGPT في الإعدادات." else "Sign in with ChatGPT in Settings."
+                "gemini_flash", "gemini_live" -> if (userArabic) "أضف مفتاح Gemini في الإعدادات." else "Add a Gemini API key in Settings."
+                else -> if (userArabic) "أضف مفتاح DeepSeek في الإعدادات." else "Add a DeepSeek key in Settings."
+            }
+            svc.overlay.agentText(hint, 4500)
+            if (prefs.micMode == "wake" && svc.sessionOn) svc.armWakeIfEnabled()
+            return
+        }
+        taskJob?.cancel()
+        planner = p
+        val task = Task(UUID.randomUUID().toString(), text)
+        current = task
+        taskRunning = true
+        log("task ${task.id.take(8)} via ${p.name}: $text")
+        taskJob = scope.launch {
+            val started = SystemClock.uptimeMillis()
+            var turn = 0
+            var empty = 0
+            var finished = false
+            var ignored = false
+            try {
+                if (openFirst != null) {
+                    svc.overlay.state(AgentState.ACTING)
+                    val cmd = Grammar.parse("open ${Observation.quote(openFirst)}")!!
+                    val out = svc.executor.run(cmd, svc.screen.tree())
+                    task.log += "${cmd.raw} -> ${out.note}"
+                    if (out.ok) task.trace += MacroStep(pkg = "", verb = "open", text = openFirst)
+                    prefetch?.cancel(); prefetch = null
+                    val pkg = out.note.removePrefix("opened ").takeIf { out.ok }
+                    val until = SystemClock.uptimeMillis() + 2400
+                    while (pkg != null && svc.rootInActiveWindow?.packageName != pkg && SystemClock.uptimeMillis() < until) delay(50)
+                    svc.awaitIdle(quietMs = 200, maxMs = 1300)
+                }
+                while (isActive && turn < MAX_TURNS) {
+                    turn++
+                    waitForHands()
+                    val job = async { runTurn(task, turn) }
+                    turnJob = job
+                    val end = try { job.await() } catch (e: CancellationException) {
+                        if (!isActive) throw e
+                        End.CONTINUE
+                    }
+                    if (end == End.IGNORED) { ignored = true; break }
+                    if (end == End.DONE) finished = true
+                    if (end != End.CONTINUE) break
+                    if (task.log.isEmpty() && task.added.isEmpty() && task.extraContext == null) { if (++empty >= 2) break } else empty = 0
+                    if (SystemClock.uptimeMillis() - started > MAX_TASK_MS) break
+                    svc.awaitIdle(quietMs = 200, maxMs = 1300)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                log("task failed: ${e.message}")
+                svc.overlay.agentText(Prompt.problem(userArabic, e.message ?: e.javaClass.simpleName), 8000)
+            } finally {
+                // Mark NOT busy BEFORE updating pill or re-arming WakeWord (fixes pill stuck on WAITING & WakeWord not re-arming!).
+                if (current === task) current = null
+                taskRunning = false
+                svc.overlay.hideConfirm()
+                if (finished) {
+                    svc.overlay.state(AgentState.DONE)
+                    main.postDelayed({
+                        if (!busy && reply == null && svc.overlay.state == AgentState.DONE) {
+                            enterFollowUpIfSmart()
+                        }
+                    }, 1200)
+                } else {
+                    if (prefs.micMode == "wake" && svc.sessionOn) {
+                        svc.voice.stop()
+                        svc.armWakeIfEnabled()
+                    } else if (prefs.micMode == "live" && svc.sessionOn) {
+                        if (!svc.voice.listening) svc.voice.start(oneShot = false)
+                        svc.overlay.state(AgentState.LISTENING)
+                    } else {
+                        svc.overlay.state(restState())
+                    }
+                }
+                scope.launch(Dispatchers.IO) { p.end(task.id) }
+                log("task ${task.id.take(8)} ended (finished=$finished, ignored=$ignored) after $turn turns in ${SystemClock.uptimeMillis() - started} ms")
+            }
+        }
+    }
+
+    private suspend fun waitForHands() {
+        while (SystemClock.uptimeMillis() - lastUserTouch < 1100) delay(120)
+    }
+
+    /** Captures element table + crisp 960px Q78 screenshot (with Set-of-Marks when labels are sparse or stuck). */
+    private suspend fun look(task: Task?, n: Int): Observation {
+        val obs = svc.screen.tree()
+        val wantImage = when (prefs.screenshots) {
+            "always" -> true
+            "never" -> false
+            else -> task == null || task.lookNext || task.stuck > 0 || obs.labelled < 6 ||
+                (n == 1 && Prompt.visual(task.text))
+        }
+        if (wantImage) {
+            val useSom = prefs.setOfMarks && (obs.labelled < 8 || (task?.stuck ?: 0) > 0)
+            obs.image = svc.screen.captureClean(maxDim = 960, quality = 78, somFor = if (useSom) obs else null)
+            obs.somAnnotated = useSom && obs.image != null
+        }
+        return obs
+    }
+
+    private suspend fun runTurn(task: Task, n: Int): End = coroutineScope {
+        val p = planner ?: return@coroutineScope End.STOPPED
+        val t0 = SystemClock.uptimeMillis()
+        svc.overlay.state(AgentState.THINKING)
+        val ready = prefetch?.takeIf { n == 1 }
+        prefetch = null
+        var obs = ready?.let { runCatching { it.await() }.getOrNull() }
+        if (obs != null && (obs.windowSerial != svc.windowSerial || t0 - obs.takenAt > 4500)) obs = null
+        if (obs != null && obs.image != null && prefs.screenshots == "auto" && obs.labelled >= 6 &&
+            !Prompt.visual(task.text)) { obs.image = null; obs.somAnnotated = false }
+        if (obs == null) obs = look(task, n)
+        task.lookNext = false
+        val appNote = svc.memory.noteFor(obs.pkg, obs.app)
+        val tLook = SystemClock.uptimeMillis()
+        log("turn $n: looked in ${tLook - t0} ms (${obs.elements.size} elems, img=${obs.image != null}, som=${obs.somAnnotated})")
+
+        val lines = Channel<String>(Channel.UNLIMITED)
+        var tFirstText = 0L
+        val producer = launch(Dispatchers.IO) {
+            val splitter = LineSplitter()
+            try {
+                p.stream(Turn(task.id, Prompt.SYSTEM, Prompt.turn(task, obs, n, appNote), obs.image)) { chunk ->
+                    if (tFirstText == 0L) tFirstText = SystemClock.uptimeMillis()
+                    splitter.feed(chunk).forEach { lines.trySend(it) }
+                }
+                splitter.flush().forEach { lines.trySend(it) }
+                lines.close()
+            } catch (e: CancellationException) {
+                lines.close(); throw e
+            } catch (e: Exception) {
+                lines.close(e)
+            }
+        }
+
+        var end = End.CONTINUE
+        var acted = 0
+        var informed = false
+        var tFirstAct = 0L
+        val serial = svc.windowSerial
+        try {
+            for (line in lines) {
+                val cmd = Grammar.parse(line)
+                if (cmd == null) { log("skip: $line"); continue }
+                if (cmd.verb == "ignore") { end = End.IGNORED; break }
+                if (cmd.verb == "answer" || cmd.verb == "point" || cmd.verb == "arrow" || cmd.verb == "box" || cmd.verb == "draw") {
+                    informed = true
+                }
+                // Live window-mutation guard: if window shifted mid-batch before a UI tap, stop and re-observe!
+                if (acted > 0 && cmd.mutating && svc.windowSerial != serial) {
+                    log("window mutated mid-batch -> re-observing before ${cmd.raw}")
+                    break
+                }
+                // Loop breaker: never execute identical mutating command twice on identical screen fingerprint!
+                if (cmd.mutating && !task.attempted.add(obs.fingerprint to cmd.raw)) {
+                    log("loop blocked: ${cmd.raw} already ran on this screen")
+                    task.log += "${cmd.raw} -> skipped (already tried on unchanged screen)"
+                    task.lookNext = true
+                    break
+                }
+                if (tFirstAct == 0L) tFirstAct = SystemClock.uptimeMillis()
+                val result = execute(cmd, obs, task)
+                if (result != null) { end = result; break }
+                if (cmd.mutating) {
+                    acted++
+                    if (cmd.verb in Cmd.SCREEN_CHANGING) {
+                        delay(110)
+                        if (svc.windowSerial != serial) break
+                    }
+                    if (acted >= 8) break
+                }
+            }
+        } finally {
+            producer.cancel()
+        }
+
+        if (end == End.CONTINUE && informed && acted == 0) end = End.DONE
+        if (end == End.CONTINUE && acted > 0) {
+            svc.awaitIdle(quietMs = 190, maxMs = 1100)
+            val after = svc.screen.tree()
+            val diff = Observation.diff(obs, after)
+            task.log += "screen -> $diff"
+            task.stuck = if (svc.windowSerial == serial && after.fingerprint == obs.fingerprint) task.stuck + 1 else 0
+        }
+        log("turn $n: look ${tLook - t0} ms, first text ${if (tFirstText > 0) tFirstText - tLook else -1} ms, " +
+            "first act ${if (tFirstAct > 0) tFirstAct - t0 else -1} ms, total ${SystemClock.uptimeMillis() - t0} ms")
+        end
+    }
+
+    private suspend fun execute(cmd: Cmd, obs: Observation, task: Task): End? {
+        val arabic = userArabic
+        when (cmd.verb) {
+            "answer" -> {
+                val s = cmd.text ?: ""
+                val anchorBounds = cmd.ref?.let { obs.element(it)?.bounds }
+                log("answer: $s")
+                svc.overlay.showAnswer(s, anchorBounds = anchorBounds, onFollowUp = { sendFollowUp(it) })
+                svc.voice.say(s)
+                task.log += "answered"
+                return null
+            }
+            "done" -> {
+                log("done${cmd.text?.let { ": $it" } ?: ""}")
+                task.log += "done"
+                return End.DONE
+            }
+            "look" -> { task.lookNext = true; return End.CONTINUE }
+            "read_notifs" -> {
+                val data = if (prefs.phoneBrainEnabled) PhoneBrain.formatNotifications(12) else "(Phone Brain disabled in PhoneDive settings)"
+                task.extraContext = "Recent notifications:\n$data"
+                task.log += "read_notifs -> loaded"
+                return End.CONTINUE
+            }
+            "read_clip" -> {
+                val data = if (prefs.phoneBrainEnabled) PhoneBrain.readClipboard(svc) else "(Phone Brain disabled in PhoneDive settings)"
+                task.extraContext = "Clipboard:\n$data"
+                task.log += "read_clip -> loaded"
+                return End.CONTINUE
+            }
+            "ask" -> {
+                val q = cmd.text ?: return null
+                val answer = askUser(q, confirm = false) ?: return End.STOPPED
+                task.added += "Reply to \"$q\": $answer"
+                task.log += "asked ${Observation.quote(q)}"
+                return End.CONTINUE
+            }
+            "confirm" -> {
+                val what = cmd.text ?: return null
+                when (val outcome = confirmWithUser(Prompt.confirmQuestion(arabic, what))) {
+                    is ConfirmOutcome.APPROVED -> {
+                        task.log += "confirm ${Observation.quote(what)} -> approved"
+                        task.approved = true
+                        return null
+                    }
+                    is ConfirmOutcome.STEERED -> {
+                        // User asked a question or gave a different instruction during confirmation -> handle hands-free!
+                        task.log += "confirm ${Observation.quote(what)} -> user replied: ${outcome.text}"
+                        task.added += outcome.text
+                        return End.CONTINUE
+                    }
+                    is ConfirmOutcome.DECLINED -> {
+                        task.log += "confirm ${Observation.quote(what)} -> declined"
+                        svc.overlay.agentText(Prompt.declined(arabic), 1800)
+                        return End.STOPPED
+                    }
+                }
+            }
+            "note" -> { task.notes += cmd.text ?: ""; return null }
+            "wait" -> { delay(cmd.nums.first().toLong().coerceIn(0, 3000)); task.log += cmd.raw; return null }
+            "clear" -> { svc.overlay.clearMarks(); return null }
+            "point" -> {
+                svc.executor.target(cmd, obs)?.let { (x, y) -> svc.overlay.mark(x, y, cmd.text) }
+                task.log += "${cmd.raw} -> shown"
+                return null
+            }
+            "box" -> {
+                cmd.ref?.let { obs.element(it)?.bounds }?.let { svc.overlay.box(it, cmd.text) }
+                task.log += "${cmd.raw} -> box shown"
+                return null
+            }
+            "arrow" -> {
+                val pts = if (cmd.ref != null && cmd.ref2 != null) {
+                    val a = obs.element(cmd.ref)?.bounds
+                    val b = obs.element(cmd.ref2)?.bounds
+                    if (a != null && b != null) floatArrayOf(a.exactCenterX(), a.exactCenterY(), b.exactCenterX(), b.exactCenterY()) else null
+                } else if (cmd.nums.size >= 4) {
+                    floatArrayOf(obs.pxX(cmd.nums[0]), obs.pxY(cmd.nums[1]), obs.pxX(cmd.nums[2]), obs.pxY(cmd.nums[3]))
+                } else null
+                pts?.let { svc.overlay.arrow(it[0], it[1], it[2], it[3], cmd.text) }
+                task.log += "${cmd.raw} -> arrow shown"
+                return null
+            }
+            "draw" -> {
+                val widthDp = cmd.nums.firstOrNull()?.toFloat()?.coerceIn(1f, 16f) ?: 4f
+                val coords = cmd.nums.drop(1)
+                if (coords.size >= 4 && coords.size % 2 == 0) {
+                    val px = FloatArray(coords.size) { i -> if (i % 2 == 0) obs.pxX(coords[i]) else obs.pxY(coords[i]) }
+                    svc.overlay.inkStroke(cmd.word ?: "blue", widthDp, px)
+                }
+                task.log += "draw -> stroked"
+                return null
+            }
+        }
+
+        // Device action: run safety check first.
+        Safety.risk(cmd, obs, svc)?.let { label ->
+            if (!task.approved) {
+                val q = if (label.startsWith("!")) Prompt.confirmQuestion(arabic, label.drop(1)) else Prompt.riskyTap(arabic, label)
+                when (val outcome = confirmWithUser(q)) {
+                    is ConfirmOutcome.APPROVED -> task.log += "safety check for ${Observation.quote(label)} -> approved"
+                    is ConfirmOutcome.STEERED -> {
+                        task.log += "safety check for ${Observation.quote(label)} -> user replied: ${outcome.text}"
+                        task.added += outcome.text
+                        return End.CONTINUE
+                    }
+                    is ConfirmOutcome.DECLINED -> {
+                        task.log += "safety check for ${Observation.quote(label)} -> declined"
+                        svc.overlay.agentText(Prompt.declined(arabic), 1800)
+                        return End.STOPPED
+                    }
+                }
+            }
+            task.approved = false
+        }
+        svc.overlay.state(AgentState.ACTING)
+        svc.overlay.detail(step(cmd, obs))
+        if (cmd.verb == "scroll") lastScroll = cmd.raw
+        val out = svc.executor.run(cmd, obs)
+        task.log += "${cmd.raw} -> ${out.note}"
+        if (out.ok) {
+            val el = cmd.ref?.let { obs.element(it) }
+            task.trace += MacroStep(
+                pkg = obs.pkg, verb = cmd.verb,
+                label = el?.label.orEmpty(), viewId = el?.viewId.orEmpty(),
+                text = cmd.text.orEmpty(), word = cmd.word.orEmpty(),
+                gridX = el?.let { obs.gridX(it.bounds.centerX()) } ?: -1,
+                gridY = el?.let { obs.gridY(it.bounds.centerY()) } ?: -1,
+            )
+        }
+        log("act ${cmd.raw} -> ${out.note}")
+        return null
+    }
+
+    private fun step(cmd: Cmd, obs: Observation): String? {
+        val ar = userArabic
+        val what = cmd.ref?.let { obs.element(it)?.label }?.takeIf { it.isNotBlank() } ?: cmd.text
+        val verb = when (cmd.verb) {
+            "tap", "double" -> if (ar) "ضغط" else "Tap"
+            "long" -> if (ar) "ضغط مطوّل" else "Hold"
+            "drag" -> if (ar) "سحب" else "Drag"
+            "type" -> if (ar) "كتابة" else "Type"
+            "scroll" -> if (ar) "تمرير" else "Scroll"
+            "swipe" -> if (ar) "سحب" else "Swipe"
+            "open", "settings", "default" -> if (ar) "فتح" else "Open"
+            "maps", "navigate" -> if (ar) "خرائط" else "Maps"
+            "yt" -> if (ar) "يوتيوب" else "YouTube"
+            "playstore" -> if (ar) "المتجر" else "Store"
+            "timer" -> if (ar) "مؤقت" else "Timer"
+            "alarm" -> if (ar) "منبه" else "Alarm"
+            "back" -> return if (ar) "رجوع" else "Back"
+            "enter" -> return if (ar) "إرسال" else "Enter"
+            "home" -> return if (ar) "الرئيسية" else "Home"
+            else -> return null
+        }
+        return what?.let { "$verb «${it.take(16)}»" } ?: verb
+    }
+
+    private sealed interface ConfirmOutcome {
+        data object APPROVED : ConfirmOutcome
+        data object DECLINED : ConfirmOutcome
+        data class STEERED(val text: String) : ConfirmOutcome
+    }
+
+    /**
+     * Truly hands-free prompt: keeps listening continuously (oneShot = false) until you answer or timeout,
+     * so brief pauses or thinking never leave the confirmation dialog stranded with a dead mic!
+     */
+    private suspend fun askUser(question: String, confirm: Boolean): String? {
+        log("waiting for user: $question")
+        svc.overlay.state(AgentState.WAITING)
+        val box = CompletableDeferred<String>()
+        reply = box
+        if (confirm) svc.overlay.showConfirm(question, Prompt.yes(userArabic), Prompt.no(userArabic))
+        else svc.overlay.agentText(question, 30000)
+        svc.wake.stop()
+        // Speak question if TTS is on, then ALWAYS start continuous hands-free listening until answered!
+        svc.voice.say(question) {
+            if (reply === box) svc.voice.start(oneShot = false)
+        }
+        val answer = withTimeoutOrNull(45_000) { runCatching { box.await() }.getOrNull() }
+        if (reply === box) reply = null
+        if (prefs.micMode != "live") svc.voice.stop()
+        svc.overlay.hideConfirm()
+        log("user answered: ${answer ?: "(no answer)"}")
+        return answer
+    }
+
+    private suspend fun confirmWithUser(question: String): ConfirmOutcome {
+        val answer = askUser(question, confirm = true) ?: return ConfirmOutcome.DECLINED
+        return when (Words.yesNo(answer)) {
+            true -> ConfirmOutcome.APPROVED
+            false -> ConfirmOutcome.DECLINED
+            null -> ConfirmOutcome.STEERED(answer) // e.g. "كم سعرها؟" or "لا، اختار غيرها" -> continues hands-free!
+        }
+    }
+
+    companion object {
+        const val TAG = "PhoneDive"
+        const val MAX_TURNS = 30
+        const val MAX_TASK_MS = 15 * 60_000L
+        const val EARLY_OPEN_STABLE_MS = 300L
+    }
+}
+
+/** Pauses before actions that send, pay, delete, post, install, call, or type a password. */
+object Safety {
+    private val risky = Regex(
+        "\\b(send|pay|buy|purchase|order|checkout|check out|delete|remove|post|publish|share|transfer|submit|" +
+            "place order|install|uninstall|reset|erase|sign out|log out|subscribe|donate|call)\\b|" +
+            "ارسال|ارسل|ابعث|دفع|ادفع|اشتر|شراء|حذف|احذف|امسح|نشر|انشر|مشاركه|شارك|تحويل|حول|اطلب|طلب|اتصل|اشترك|تثبيت|تنزيل|نزل التطبيق|الغاء التثبيت",
+        RegexOption.IGNORE_CASE,
+    )
+    private val messaging = setOf(
+        "com.whatsapp", "com.whatsapp.w4b", "org.telegram.messenger", "com.google.android.apps.messaging",
+        "com.google.android.gm", "com.instagram.android", "com.facebook.orca", "com.twitter.android",
+        "com.snapchat.android", "com.linkedin.android", "com.microsoft.teams", "com.slack"
+    )
+
+    fun risk(cmd: Cmd, obs: Observation, svc: AgentService): String? {
+        if (obs.sensitiveSystemDialog) return if (svc.agent.userArabic) "!التحكم بنافذة صلاحيات النظام" else "!Interact with system permission dialog"
+        when (cmd.verb) {
+            "tap", "long", "double" -> {
+                val element = cmd.ref?.let { obs.element(it) }
+                    ?: svc.executor.target(cmd, obs)?.let { (x, y) -> obs.at(x, y) }
+                    ?: return null
+                val name = element.label.ifEmpty { element.node.viewIdResourceName ?: "" }
+                return if (risky.containsMatchIn(Words.norm(name)) || risky.containsMatchIn(name)) name else null
+            }
+            "type" -> {
+                val field = cmd.ref?.let { obs.element(it) } ?: obs.elements.firstOrNull { it.editable && "focused" in it.flags }
+                if (field?.password == true) return if (svc.agent.userArabic) "!إدخال كلمة المرور" else "!Enter password"
+            }
+            "enter" -> if (obs.pkg in messaging) return if (svc.agent.userArabic) "!إرسال الرسالة" else "!Send message"
+        }
+        return null
+    }
+}

@@ -1,0 +1,7 @@
+<resources>
+    <string name="app_name">PhoneDive</string>
+    <string name="service_name">PhoneDive Controls</string>
+    <string name="service_description">Lets PhoneDive read the screen, capture app windows, and tap, drag, scroll and type when you ask. Nothing runs until you trigger PhoneDive.</string>
+    <string name="notif_service_name">PhoneDive Phone Brain</string>
+    <string name="text_action_label">Ask PhoneDive</string>
+</resources>
