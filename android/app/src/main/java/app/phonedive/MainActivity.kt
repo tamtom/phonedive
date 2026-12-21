@@ -204,6 +204,8 @@ class MainActivity : Activity() {
 
         voiceCard.addView(divider(), lp(top = 4, bottom = 6))
         voiceCard.addView(switchRow("Volume Down push-to-talk", prefs.volumePtt) { prefs.volumePtt = it })
+        voiceCard.addView(switchRow("Quiet after actions", prefs.quietAfterActions) { prefs.quietAfterActions = it })
+        voiceCard.addView(mutedText("On: Live speaks only when you ask a question. Off: it can say a short sentence after it acts."), lp(bottom = 6))
         root.addView(voiceCard, lp(bottom = 18))
 
         // ---- Section 3: Access ----

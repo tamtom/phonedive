@@ -432,6 +432,14 @@ struct ContentView: View {
                     }
                 }
             }
+            Toggle(isOn: $agent.prefs.quietAfterActions) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Quiet after actions").font(.subheadline)
+                    Text("On: Live speaks only when you ask a question. Off: it can say a short sentence after it acts.")
+                        .font(.caption2).foregroundStyle(textMuted)
+                }
+            }
+            .tint(accentGreen)
             HStack(spacing: 8) {
                 Text("Keep-alive:").font(.caption).foregroundStyle(textMuted)
                 chipButton("45s", selected: agent.prefs.liveIdleDisconnectSeconds == 45) {

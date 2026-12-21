@@ -37,6 +37,8 @@ class Prefs(context: Context) {
     var geminiTtsModel: String get() = str("gemini_tts_model", "gemini-3.8-flash-tts"); set(v) = put("gemini_tts_model", v)
     var geminiVoice: String get() = str("gemini_voice", "Kore"); set(v) = put("gemini_voice", v)
     /** Microphone for Gemini Live: "comm" (echo cancellation) | "mic" (full level; muted while the model speaks). */
+    /** Gemini Live: true = no speech after a phone action (speak only for a question). */
+    var quietAfterActions: Boolean get() = bool("quiet_after_actions", true); set(v) = put("quiet_after_actions", v)
     var liveMicSource: String get() = str("live_mic_source", "comm"); set(v) = put("live_mic_source", v)
     var chatGptModel: String get() = str("chatgpt_model", ChatGptAuth.DEFAULT_MODEL); set(v) = put("chatgpt_model", v)
     /** The model list from the last sign-in or refresh, as JSON (see ChatGptModelInfo). */

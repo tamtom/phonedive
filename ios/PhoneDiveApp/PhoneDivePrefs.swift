@@ -173,6 +173,10 @@ final class PhoneDivePrefs {
         didSet { defaults.set(ttsMode.rawValue, forKey: "tts_mode") }
     }
     /// Idle disconnect seconds for Gemini Live (45s default, or 600s = 10 min with silence keep-alive).
+    /// Gemini Live: true = no speech after a phone action (speak only for a question).
+    var quietAfterActions: Bool {
+        didSet { defaults.set(quietAfterActions, forKey: "quiet_after_actions") }
+    }
     var liveIdleDisconnectSeconds: Int {
         didSet { defaults.set(liveIdleDisconnectSeconds, forKey: "live_idle_sec") }
     }
@@ -265,6 +269,7 @@ final class PhoneDivePrefs {
         self.pauseMs = d.object(forKey: "pause_ms") as? Int ?? 1200
         self.ttsMode = TtsMode(rawValue: d.string(forKey: "tts_mode") ?? "off") ?? .off
         self.liveIdleDisconnectSeconds = d.object(forKey: "live_idle_sec") as? Int ?? 600
+        self.quietAfterActions = d.object(forKey: "quiet_after_actions") as? Bool ?? true
 
         self.setOfMarks = d.object(forKey: "set_of_marks") as? Bool ?? true
         self.teleportEnabled = d.object(forKey: "teleport") as? Bool ?? true

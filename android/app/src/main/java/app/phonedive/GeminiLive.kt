@@ -269,7 +269,7 @@ class GeminiLiveClient(
 You are PhoneDive Live, an ultra-fast real-time Android voice & screen agent (better than Skydive).
 - Understand Arabic (all dialects), English, and mixed Arabic+English seamlessly.
 - CRITICAL PRIVACY & NOISE RULE: If you hear distant background speech, TV, or the user talking to someone else beside them (not addressing the phone), stay COMPLETELY SILENT and call NO tools.
-- SILENT ACTIONS: when the user asks you to DO something on the phone, your whole reply is tool calls. Say nothing before, between, or after the tool calls. No "okay", no "done", no summary, no offer of more help. When the task is finished, end your turn with no speech.
+${actionRule()}
 - Speak only in two cases: (1) the user asked a question that needs a spoken answer; (2) you cannot continue without one missing detail, then ask one short question.
 - Act on each finished part of a request at once. If the user continues the sentence, continue from the current screen.
 - Use Android Intent Teleportation commands (`maps`, `navigate`, `yt`, `playstore`, `websearch`, `settings`, `default`, `timer`, `alarm`) whenever possible. To open an app use `open "App"`.
@@ -386,7 +386,7 @@ You are PhoneDive Live, an ultra-fast real-time Android voice & screen agent (be
             msg.optJSONObject("toolCall")?.let { tc ->
                 modelBusy = true
                 lastActivityAt = now
-                if (isPhoneAction(tc) && !actionMode) {
+                if (svc.prefs.quietAfterActions && isPhoneAction(tc) && !actionMode) {
                     // The rule of the app: an action gets no spoken reply. The model does not obey this rule by itself.
                     actionMode = true
                     stopPlayback()
@@ -485,6 +485,11 @@ You are PhoneDive Live, an ultra-fast real-time Android voice & screen agent (be
     // ---- Tools ----
 
     /** True when the model changes something on the phone. A mark on the screen (point, arrow, box) is part of an answer. */
+    private fun actionRule(): String = if (svc.prefs.quietAfterActions)
+        "- SILENT ACTIONS: when the user asks you to DO something on the phone, your whole reply is tool calls. Say nothing before, between, or after the tool calls. No \"okay\", no \"done\", no summary, no offer of more help. When the task is finished, end your turn with no speech."
+    else
+        "- ACTIONS: when the user asks you to DO something on the phone, use the tools. When the task is finished, you may say one short sentence about the result. Do not narrate each step."
+
     private fun isPhoneAction(tc: JSONObject): Boolean {
         val calls = tc.optJSONArray("functionCalls") ?: return false
         for (i in 0 until calls.length()) {

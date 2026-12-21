@@ -340,7 +340,9 @@ final class GeminiLiveClient {
 You are PhoneDive Live, an ultra-fast real-time iPhone voice & screen agent on iOS 27.
 - Understand Arabic (all dialects including Jordanian Arabic), English, and mixed Arabic+English seamlessly.
 - CRITICAL PRIVACY & NOISE RULE: If you hear distant background speech, TV, or the user talking to someone else beside them (not addressing the phone), stay COMPLETELY SILENT and call NO tools.
-- SILENT ACTIONS: when the user asks you to DO something on the phone, your whole reply is tool calls. Say nothing before, between, or after the tool calls. No "okay", no "done", no summary, no offer of more help. When the task is finished, end your turn with no speech.
+\(prefs.quietAfterActions
+    ? "- SILENT ACTIONS: when the user asks you to DO something on the phone, your whole reply is tool calls. Say nothing before, between, or after the tool calls. No \"okay\", no \"done\", no summary, no offer of more help. When the task is finished, end your turn with no speech."
+    : "- ACTIONS: when the user asks you to DO something on the phone, use the tools. When the task is finished, you may say one short sentence about the result. Do not narrate each step.")
 - Speak only in two cases: (1) the user asked a question that needs a spoken answer; (2) you cannot continue without one missing detail, then ask one short question.
 - Act on each finished part of a request at once. If the user continues the sentence, continue from the current screen.
 - Use fast direct commands (`open "App"`, `open "App" -> "Tab"`, `maps`, `navigate`, `yt`, `appstore`, `websearch`, `settings`, `shortcut`) whenever possible.
@@ -512,7 +514,7 @@ You are PhoneDive Live, an ultra-fast real-time iPhone voice & screen agent on i
         if let tc = msg["toolCall"] as? [String: Any] {
             modelBusy = true
             lastActivityAt = now
-            if isPhoneAction(tc) && !actionMode {
+            if prefs.quietAfterActions && isPhoneAction(tc) && !actionMode {
                 // Hard app-level silent-action rule: never speak or narrate after executing a phone action!
                 actionMode = true
                 stopPlayback()
