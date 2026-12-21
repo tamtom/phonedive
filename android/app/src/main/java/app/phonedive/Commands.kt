@@ -88,6 +88,26 @@ object Grammar {
     private val bullet = Regex("^(?:[-*•]+|\\d+[.)])\\s+")
     private val call = Regex("^([a-zA-Z_]+)\\((.*)\\)$")
 
+    private val proseConnectors = setOf(
+        "and", "then", "please", "because", "after", "before", "while", "when", "that", "which",
+        "with", "into", "onto", "should", "would", "could", "the", "this", "these", "those",
+        "to", "for", "from", "say", "send", "click", "tap", "open", "type", "write", "delete",
+        "scroll", "search", "message", "msg", "call", "button", "icon"
+    )
+    private val strictSingleTokenVerbs = setOf("url", "settings", "default", "key", "call", "volume")
+    private val freeTextMetaVerbs = setOf("ask", "confirm", "done", "note")
+
+    private fun hasProseConnector(tokens: List<Token>): Boolean =
+        tokens.any { t ->
+            t.text.lowercase() in proseConnectors ||
+                t.text.contains(',') || t.text.contains(';') || t.text.contains('?') || t.text.contains('!')
+        }
+
+    private fun cleanUnquotedPhrase(tokens: List<Token>, maxWords: Int): String? {
+        if (tokens.isEmpty() || tokens.size > maxWords || hasProseConnector(tokens)) return null
+        return tokens.joinToString(" ") { it.text }.trim().ifEmpty { null }
+    }
+
     fun parse(input: String): Cmd? {
         var s = input.trim().trim('`').trim()
         if (s.isEmpty() || s.startsWith("```")) return null
@@ -110,83 +130,152 @@ object Grammar {
         val words = rest.filter { !it.quoted && !it.text.startsWith("#") && !it.text.matches(Regex("-?\\d+")) }
 
         return when (verb) {
-            "tap", "long", "double" -> {
-                if (ref != null) Cmd(verb, ref = ref, text = quoted, raw = s)
-                else if (nums.size >= 2) Cmd(verb, nums = nums.take(2), text = quoted, raw = s)
-                else {
-                    val label = quoted ?: words.joinToString(" ") { it.text }.trim()
-                    if (label.isEmpty()) null else Cmd(verb, text = label, raw = s)
-                }
+            "tap", "long", "double" -> when {
+                ref != null -> if (words.isEmpty() && nums.isEmpty() && (verb != "double" || quotes.isEmpty())) Cmd(verb, ref = ref, text = if (verb == "double") null else quoted, raw = s) else null
+                nums.size >= 2 -> if (words.isEmpty() && nums.size == 2 && (verb != "double" || quotes.isEmpty())) Cmd(verb, nums = nums.take(2), text = if (verb == "double") null else quoted, raw = s) else null
+                quoted != null -> if (words.isEmpty() && nums.isEmpty() && quoted.isNotEmpty()) Cmd(verb, text = quoted, raw = s) else null
+                nums.isEmpty() -> cleanUnquotedPhrase(words, maxWords = 2)?.let { Cmd(verb, text = it, raw = s) }
+                else -> null
             }
-            "point", "box" ->
-                if (ref != null) Cmd(verb, ref = ref, text = quoted, raw = s)
-                else if (nums.size >= 2) Cmd(verb, nums = nums.take(2), text = quoted, raw = s)
-                else if (quoted != null) Cmd(verb, text = quoted, raw = s) else null
-            "drag", "arrow" ->
-                if (ref != null && ref2 != null) Cmd(verb, ref = ref, ref2 = ref2, text = quoted, raw = s)
-                else if (nums.size >= 4) Cmd(verb, nums = nums.take(4), text = quoted, raw = s) else null
+            "point", "box" -> when {
+                ref != null -> if (words.isEmpty() && nums.isEmpty()) Cmd(verb, ref = ref, text = quoted, raw = s) else null
+                nums.size >= 2 -> if (words.isEmpty() && nums.size == 2) Cmd(verb, nums = nums.take(2), text = quoted, raw = s) else null
+                quoted != null -> if (words.isEmpty() && nums.isEmpty() && quoted.isNotEmpty()) Cmd(verb, text = quoted, raw = s) else null
+                else -> null
+            }
+            "drag", "arrow" -> when {
+                ref != null && ref2 != null -> if (words.isEmpty() && nums.isEmpty()) Cmd(verb, ref = ref, ref2 = ref2, text = quoted, raw = s) else null
+                nums.size >= 4 -> if (words.isEmpty() && nums.size == 4) Cmd(verb, nums = nums.take(4), text = quoted, raw = s) else null
+                else -> null
+            }
             "draw" -> {
                 // draw color width x1 y1 x2 y2 ... (0-1000 grid)
                 val color = words.firstOrNull()?.text ?: "blue"
-                if (nums.size >= 5) Cmd(verb, word = color, nums = nums, raw = s) else null
+                if (words.size <= 1 && quotes.isEmpty() && nums.size >= 5) Cmd(verb, word = color, nums = nums, raw = s) else null
             }
-            "swipe" -> if (nums.size >= 4) Cmd(verb, nums = nums.take(5), raw = s) else null
+            "swipe" -> if (words.isEmpty() && quotes.isEmpty() && (nums.size == 4 || nums.size == 5)) Cmd(verb, nums = nums.take(5), raw = s) else null
             "scroll" -> {
-                val dir = words.firstOrNull()?.text?.lowercase() ?: "down"
-                if (dir in setOf("down", "up", "left", "right")) Cmd(verb, ref = ref, word = dir, raw = s) else null
+                if (quotes.isNotEmpty() || nums.isNotEmpty() || words.size > 1) null
+                else {
+                    val dir = words.firstOrNull()?.text?.lowercase() ?: "down"
+                    if (dir in setOf("down", "up", "left", "right")) Cmd(verb, ref = ref, word = dir, raw = s) else null
+                }
             }
             "scroll_until" -> {
                 val dirs = setOf("down", "up", "left", "right")
-                val dir = words.lastOrNull { it.text.lowercase() in dirs }?.text?.lowercase() ?: "down"
-                val target = quoted ?: words.filter { it.text.lowercase() !in dirs }.joinToString(" ") { it.text }.trim()
-                if (target.isEmpty()) null else Cmd(verb, text = target, word = dir, raw = s)
+                val dirTokens = words.filter { it.text.lowercase() in dirs }
+                val nonDirWords = words.filter { it.text.lowercase() !in dirs }
+                if (dirTokens.size > 1 || nums.isNotEmpty()) null
+                else {
+                    val dir = dirTokens.firstOrNull()?.text?.lowercase() ?: "down"
+                    if (quoted != null) {
+                        if (nonDirWords.isEmpty() && quoted.isNotEmpty()) Cmd(verb, text = quoted, word = dir, raw = s) else null
+                    } else {
+                        cleanUnquotedPhrase(nonDirWords, maxWords = 3)?.let { Cmd(verb, text = it, word = dir, raw = s) }
+                    }
+                }
             }
             "wait_for" -> {
-                val target = quoted ?: words.joinToString(" ") { it.text }.trim()
-                if (target.isEmpty()) null else Cmd(verb, nums = listOf(nums.firstOrNull() ?: 6000), text = target, raw = s)
+                if (nums.size > 1) null
+                else if (quoted != null) {
+                    if (words.isEmpty() && quoted.isNotEmpty()) Cmd(verb, nums = listOf(nums.firstOrNull() ?: 6000), text = quoted, raw = s) else null
+                } else {
+                    cleanUnquotedPhrase(words, maxWords = 3)?.let { Cmd(verb, nums = listOf(nums.firstOrNull() ?: 6000), text = it, raw = s) }
+                }
             }
             "type", "replace", "type_enter" -> {
-                val text = quoted ?: rest.filter { !it.text.startsWith("#") && it.text != "->" }.joinToString(" ") { it.text }.ifEmpty { null }
-                val fieldLabel = quotes.getOrNull(1)
-                text?.let { Cmd(verb, ref = ref, text = it, word = fieldLabel, raw = s) }
+                if (quoted != null) {
+                    val extraWords = words.filter { it.text != "->" }
+                    if (extraWords.isNotEmpty() || nums.isNotEmpty()) null
+                    else if (quotes.size == 1 && words.any { it.text == "->" }) null
+                    else if (quoted.isEmpty()) null
+                    else Cmd(verb, ref = ref, text = quoted, word = quotes.getOrNull(1), raw = s)
+                } else {
+                    val nonRef = rest.filter { !it.text.startsWith("#") }
+                    if (nonRef.size == 1 && !hasProseConnector(nonRef)) Cmd(verb, ref = ref, text = nonRef[0].text, raw = s) else null
+                }
             }
             "open" -> {
                 // Supports both: open "Clock" AND compound: open "Clock" -> "Stopwatch"
-                val appName = quoted ?: words.filter { it.text != "->" }.joinToString(" ").trim()
-                val targetTab = quotes.getOrNull(1)
-                if (appName.isEmpty()) null else Cmd(verb, text = appName, word = targetTab, raw = s)
+                if (quoted != null) {
+                    val extraWords = words.filter { it.text != "->" }
+                    if (extraWords.isNotEmpty() || nums.isNotEmpty()) null
+                    else if (quotes.size == 1 && words.any { it.text == "->" }) null
+                    else if (quoted.isEmpty()) null
+                    else Cmd(verb, text = quoted, word = quotes.getOrNull(1), raw = s)
+                } else {
+                    if (nums.isNotEmpty() || words.any { it.text == "->" }) null
+                    else cleanUnquotedPhrase(words, maxWords = 3)?.let { Cmd(verb, text = it, raw = s) }
+                }
             }
             "appsearch" -> {
-                val appName = quotes.getOrNull(0) ?: words.takeWhile { it.text != "->" }.joinToString(" ").trim()
-                val query = quotes.getOrNull(1) ?: words.dropWhile { it.text != "->" }.drop(1).joinToString(" ").trim()
-                if (appName.isEmpty() || query.isEmpty()) null else Cmd(verb, text = appName, word = query, raw = s)
+                if (quotes.size >= 2) {
+                    val extraWords = words.filter { it.text != "->" }
+                    if (extraWords.isNotEmpty() || nums.isNotEmpty() || quotes[0].isEmpty() || quotes[1].isEmpty()) null
+                    else Cmd(verb, text = quotes[0], word = quotes[1], raw = s)
+                } else if (quotes.isEmpty()) {
+                    val arrowIdx = words.indexOfFirst { it.text == "->" }
+                    if (arrowIdx <= 0 || arrowIdx >= words.lastIndex || nums.isNotEmpty()) null
+                    else {
+                        val appName = cleanUnquotedPhrase(words.subList(0, arrowIdx), maxWords = 3)
+                        val query = cleanUnquotedPhrase(words.subList(arrowIdx + 1, words.size), maxWords = 4)
+                        if (appName == null || query == null) null else Cmd(verb, text = appName, word = query, raw = s)
+                    }
+                } else null
             }
             "whatsapp", "sms" -> {
-                val target = quotes.getOrNull(0) ?: words.firstOrNull()?.text ?: nums.firstOrNull()?.toString()
-                val body = quotes.getOrNull(1)
-                if (target.isNullOrBlank()) null else Cmd(verb, text = target, word = body, raw = s)
+                if (quoted != null) {
+                    if (words.isEmpty() && nums.isEmpty() && quoted.isNotEmpty()) Cmd(verb, text = quoted, word = quotes.getOrNull(1), raw = s) else null
+                } else {
+                    if (rest.size == 1 && !hasProseConnector(rest)) Cmd(verb, text = rest[0].text, raw = s) else null
+                }
             }
             "mail" -> {
-                val to = quotes.getOrNull(0) ?: words.firstOrNull()?.text
-                val subj = quotes.getOrNull(1)
-                val body = quotes.getOrNull(2)
-                if (to.isNullOrBlank()) null else Cmd(verb, text = to, word = subj, extra = body, raw = s)
+                if (quotes.isNotEmpty()) {
+                    if (words.isNotEmpty() || nums.isNotEmpty()) null
+                    else {
+                        val to = quotes[0]
+                        val subj = quotes.getOrNull(1)
+                        val body = quotes.getOrNull(2)
+                        if (to.isEmpty() && subj == null && body == null) null else Cmd(verb, text = to, word = subj, extra = body, raw = s)
+                    }
+                } else {
+                    if (rest.size == 1 && rest[0].text.contains("@")) Cmd(verb, text = rest[0].text, raw = s) else null
+                }
             }
             "list_apps" -> {
-                val q = quoted ?: words.joinToString(" ") { it.text }.trim()
-                Cmd(verb, text = q, raw = s)
+                if (quoted != null) {
+                    if (words.isEmpty() && nums.isEmpty()) Cmd(verb, text = quoted, raw = s) else null
+                } else if (rest.isEmpty()) {
+                    Cmd(verb, text = "", raw = s)
+                } else if (nums.isEmpty()) {
+                    cleanUnquotedPhrase(words, maxWords = 3)?.let { Cmd(verb, text = it, raw = s) }
+                } else null
             }
             "answer" -> {
                 val text = quoted ?: rest.filter { !it.text.startsWith("#") }.joinToString(" ") { it.text }.trim()
                 if (text.isEmpty()) null else Cmd(verb, ref = ref, text = text, raw = s)
             }
-            "timer" -> if (nums.isNotEmpty()) Cmd(verb, nums = listOf(nums[0]), text = quoted, raw = s) else null
-            "alarm" -> if (nums.size >= 2) Cmd(verb, nums = nums.take(2), text = quoted, raw = s) else null
-            "wait" -> Cmd(verb, nums = listOf(nums.firstOrNull() ?: 500), raw = s)
-            in bare -> Cmd(verb, raw = s)
+            "timer" -> if (words.isEmpty() && nums.size == 1) Cmd(verb, nums = listOf(nums[0]), text = quoted, raw = s) else null
+            "alarm" -> if (words.isEmpty() && nums.size == 2) Cmd(verb, nums = nums.take(2), text = quoted, raw = s) else null
+            "wait" -> if (words.isEmpty() && quotes.isEmpty() && nums.size <= 1) Cmd(verb, nums = listOf(nums.firstOrNull() ?: 500), raw = s) else null
+            in bare -> if (rest.isEmpty()) Cmd(verb, raw = s) else null
+            in strictSingleTokenVerbs -> {
+                if (quoted != null) {
+                    if (words.isEmpty() && nums.isEmpty() && quoted.isNotEmpty()) Cmd(verb, text = quoted, raw = s) else null
+                } else {
+                    if (rest.size == 1 && !hasProseConnector(rest)) Cmd(verb, text = rest[0].text, raw = s) else null
+                }
+            }
             in stringVerbs -> {
-                val text = quoted ?: rest.joinToString(" ") { it.text }.trim()
-                if (text.isEmpty() && verb != "done") null else Cmd(verb, text = text, raw = s)
+                if (quoted != null) {
+                    if (words.isEmpty() && nums.isEmpty() && (quoted.isNotEmpty() || verb == "done")) Cmd(verb, text = quoted, raw = s) else null
+                } else if (verb in freeTextMetaVerbs) {
+                    val text = rest.joinToString(" ") { it.text }.trim()
+                    if (text.isEmpty() && verb != "done") null else Cmd(verb, text = text, raw = s)
+                } else {
+                    cleanUnquotedPhrase(rest, maxWords = 5)?.let { Cmd(verb, text = it, raw = s) }
+                }
             }
             else -> null
         }

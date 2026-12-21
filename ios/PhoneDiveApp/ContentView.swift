@@ -454,7 +454,7 @@ struct ContentView: View {
         case .openaiRealtime:
             secureField("OpenAI API Key (sk-…)", text: $agent.prefs.openaiKey)
             HStack(spacing: 8) {
-                ForEach(["gpt-realtime", "gpt-realtime-2.1", "gpt-realtime-mini"], id: \.self) { m in
+                ForEach(["gpt-realtime-2.1", "gpt-realtime-2.1-mini", "gpt-realtime-2"], id: \.self) { m in
                     chipButton(m, selected: agent.prefs.openaiRealtimeModel == m) {
                         agent.prefs.openaiRealtimeModel = m
                     }

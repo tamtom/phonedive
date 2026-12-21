@@ -312,7 +312,6 @@ class OpenAIRealtimeClient(
         val req = Request.Builder()
             .url(url)
             .header("Authorization", "Bearer $apiKey")
-            .header("OpenAI-Beta", "realtime=v1")
             .build()
         ws = Http.cloud.newWebSocket(req, Listener(id))
     }
@@ -402,20 +401,27 @@ class OpenAIRealtimeClient(
         if (svc.prefs.languageMode == "ar") transcription.put("language", "ar")
         else if (svc.prefs.languageMode == "en") transcription.put("language", "en")
 
+        val pcmFormat = JSONObject().put("type", "audio/pcm").put("rate", 24000)
+        val audio = JSONObject()
+            .put("input", JSONObject()
+                .put("format", pcmFormat)
+                .put("transcription", transcription)
+                .put("turn_detection", JSONObject()
+                    .put("type", "server_vad")
+                    .put("threshold", 0.55)
+                    .put("prefix_padding_ms", 300)
+                    .put("silence_duration_ms", 550)
+                    .put("create_response", true)
+                    .put("interrupt_response", true)))
+            .put("output", JSONObject()
+                .put("format", JSONObject().put("type", "audio/pcm").put("rate", 24000))
+                .put("voice", voiceName))
+
         val session = JSONObject()
-            .put("modalities", JSONArray().put("audio").put("text"))
+            .put("type", "realtime")
+            .put("output_modalities", JSONArray().put("audio"))
             .put("instructions", sys)
-            .put("voice", voiceName)
-            .put("input_audio_format", "pcm16")
-            .put("output_audio_format", "pcm16")
-            .put("input_audio_transcription", transcription)
-            .put("turn_detection", JSONObject()
-                .put("type", "server_vad")
-                .put("threshold", 0.55)
-                .put("prefix_padding_ms", 300)
-                .put("silence_duration_ms", 550)
-                .put("create_response", true)
-                .put("interrupt_response", true))
+            .put("audio", audio)
             .put("tools", tools)
             .put("tool_choice", "auto")
 
@@ -439,10 +445,13 @@ class OpenAIRealtimeClient(
             val ev = runCatching { JSONObject(raw) }.getOrNull() ?: return
             val now = SystemClock.uptimeMillis()
             when (ev.optString("type")) {
-                "session.created", "session.updated" -> {
+                "session.created" -> {
+                    L.i(TAG, "oai-rt: socket connected ($model), awaiting session.updated")
+                }
+                "session.updated" -> {
                     if (!sessionReady) {
                         failures = 0
-                        L.i(TAG, "oai-rt: connected in ${now - connectStartedAt} ms ($model)")
+                        L.i(TAG, "oai-rt: GA session ready in ${now - connectStartedAt} ms ($model)")
                         initAudioOut()
                         synchronized(pending) {
                             sessionReady = true

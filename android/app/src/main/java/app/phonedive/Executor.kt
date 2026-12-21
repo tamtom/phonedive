@@ -225,8 +225,13 @@ class Executor(private val svc: AgentService) {
      */
     private suspend fun type(cmd: Cmd, obs: Observation): Outcome {
         val text = cmd.text ?: return Outcome(false, "nothing to type")
-        val targetEl = cmd.ref?.let { obs.element(it) }
-            ?: cmd.word?.takeIf { it.isNotBlank() }?.let { findElementByLabel(it, obs) }
+        val targetEl: Element? = when {
+            cmd.ref != null -> obs.element(cmd.ref)
+                ?: return Outcome(false, "target field #${cmd.ref} not found on current screen; nothing was typed. Tap the field first.")
+            !cmd.word.isNullOrBlank() -> findElementByLabel(cmd.word, obs)
+                ?: return Outcome(false, "target field \"${cmd.word}\" not found on current screen; nothing was typed. Tap the field first.")
+            else -> null
+        }
         var node: AccessibilityNodeInfo? = targetEl?.node ?: focusedField()
         if (node != null) {
             node.refresh()
@@ -492,11 +497,38 @@ class Executor(private val svc: AgentService) {
         return Outcome(false, "timed out waiting ${timeoutMs}ms for \"$target\"")
     }
 
-    /** Direct WhatsApp chat by number (wa.me draft) or by contact name (open WhatsApp + deterministic in-app search). */
+    /** Direct WhatsApp chat by number (wa.me draft) or by contact name (open WhatsApp + search + draft without sending). */
     private suspend fun whatsapp(target: String, message: String): Outcome {
         val digits = target.filter { it.isDigit() }
         if (digits.length >= 7) return Teleport.whatsappNumber(svc, digits, message)
-        return appSearch("WhatsApp", target)
+        val searchRes = appSearch("WhatsApp", target)
+        if (!searchRes.ok || message.isBlank()) return searchRes
+        // Do not silently drop `message`: wait for search results, open the matching contact row, and type draft without sending.
+        svc.awaitIdle(quietMs = 200, maxMs = 1100)
+        val resultsObs = svc.screen.tree()
+        val normTarget = Words.norm(target)
+        val contactRow = resultsObs.elements.firstOrNull { el ->
+            !el.editable && resultsObs.gridY(el.bounds.centerY()) in 160..820 && run {
+                val l = Words.norm(el.label)
+                l == normTarget || l.startsWith(normTarget) || (normTarget.length >= 3 && l.contains(normTarget))
+            }
+        }
+        if (contactRow != null) {
+            val tapOut = pointer(Cmd("tap", ref = contactRow.id, raw = "tap #${contactRow.id}"), resultsObs)
+            if (tapOut.ok) {
+                svc.awaitIdle(quietMs = 200, maxMs = 1100)
+                val chatObs = svc.screen.tree()
+                val compose = chatObs.elements.firstOrNull { it.editable }
+                if (compose != null) {
+                    val typed = type(Cmd("type", ref = compose.id, text = message, raw = "type \"$message\" #${compose.id}"), chatObs)
+                    if (typed.ok) {
+                        return Outcome(true, "opened WhatsApp chat with \"${contactRow.label}\" and typed draft \"${message.take(40)}\" (not sent yet)")
+                    }
+                }
+                return Outcome(false, "opened WhatsApp chat with \"${contactRow.label}\", but could not type \"${message.take(40)}\" — tap the message input and call `type`")
+            }
+        }
+        return Outcome(false, "searched WhatsApp for \"$target\", but message \"${message.take(40)}\" was NOT typed yet — tap the matching contact on screen, then run `type`")
     }
 
     private suspend fun open(name: String, thenTapLabel: String? = null): Outcome {

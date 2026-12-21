@@ -89,6 +89,30 @@ enum Grammar {
         let quoted: Bool
     }
 
+    private static let proseConnectors: Set<String> = [
+        "and", "then", "please", "because", "after", "before", "while", "when", "that", "which",
+        "with", "into", "onto", "should", "would", "could", "the", "this", "these", "those",
+        "to", "for", "from", "say", "send", "click", "tap", "open", "type", "write", "delete",
+        "scroll", "search", "message", "msg", "call", "button", "icon"
+    ]
+
+    private static func hasProseConnector(_ tokens: [Token]) -> Bool {
+        for t in tokens {
+            let lower = t.text.lowercased()
+            if proseConnectors.contains(lower) { return true }
+            if t.text.contains(",") || t.text.contains(";") || t.text.contains("?") || t.text.contains("!") {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func cleanUnquotedPhrase(_ tokens: [Token], maxWords: Int) -> String? {
+        guard !tokens.isEmpty, tokens.count <= maxWords, !hasProseConnector(tokens) else { return nil }
+        let joined = tokens.map(\.text).joined(separator: " ").trimmingCharacters(in: .whitespaces)
+        return joined.isEmpty ? nil : joined
+    }
+
     static func parse(_ input: String) -> Cmd? {
         var s = input.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "`")).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !s.isEmpty, !s.hasPrefix("```") else { return nil }
@@ -131,67 +155,167 @@ enum Grammar {
 
         switch verb {
         case "tap", "long", "point", "box":
-            if let ref { return Cmd(verb: verb, ref: ref, text: quoted, raw: s) }
-            if nums.count >= 2 { return Cmd(verb: verb, nums: Array(nums.prefix(2)), text: quoted, raw: s) }
-            if let quoted, !quoted.isEmpty { return Cmd(verb: verb, text: quoted, raw: s) }
-            let labelFallback = words.map(\.text).joined(separator: " ").trimmingCharacters(in: .whitespaces)
-            return labelFallback.isEmpty ? nil : Cmd(verb: verb, text: labelFallback, raw: s)
+            if let ref {
+                guard words.isEmpty && nums.isEmpty else { return nil }
+                return Cmd(verb: verb, ref: ref, text: quoted, raw: s)
+            }
+            if nums.count >= 2 {
+                guard words.isEmpty && nums.count == 2 else { return nil }
+                return Cmd(verb: verb, nums: Array(nums.prefix(2)), text: quoted, raw: s)
+            }
+            if let quoted, !quoted.isEmpty {
+                guard words.isEmpty && nums.isEmpty else { return nil }
+                return Cmd(verb: verb, text: quoted, raw: s)
+            }
+            guard nums.isEmpty, let label = cleanUnquotedPhrase(words, maxWords: 2) else { return nil }
+            return Cmd(verb: verb, text: label, raw: s)
         case "double":
-            if let ref { return Cmd(verb: verb, ref: ref, raw: s) }
-            if nums.count >= 2 { return Cmd(verb: verb, nums: Array(nums.prefix(2)), raw: s) }
-            if let quoted, !quoted.isEmpty { return Cmd(verb: verb, text: quoted, raw: s) }
-            return nil
+            if let ref {
+                guard words.isEmpty && nums.isEmpty && quotes.isEmpty else { return nil }
+                return Cmd(verb: verb, ref: ref, raw: s)
+            }
+            if nums.count >= 2 {
+                guard words.isEmpty && nums.count == 2 && quotes.isEmpty else { return nil }
+                return Cmd(verb: verb, nums: Array(nums.prefix(2)), raw: s)
+            }
+            if let quoted, !quoted.isEmpty {
+                guard words.isEmpty && nums.isEmpty else { return nil }
+                return Cmd(verb: verb, text: quoted, raw: s)
+            }
+            guard nums.isEmpty, let label = cleanUnquotedPhrase(words, maxWords: 2) else { return nil }
+            return Cmd(verb: verb, text: label, raw: s)
         case "drag", "arrow":
-            if let ref, let ref2 { return Cmd(verb: verb, ref: ref, ref2: ref2, text: quoted, raw: s) }
-            if nums.count >= 4 { return Cmd(verb: verb, nums: Array(nums.prefix(4)), text: quoted, raw: s) }
+            if let ref, let ref2 {
+                guard words.isEmpty && nums.isEmpty else { return nil }
+                return Cmd(verb: verb, ref: ref, ref2: ref2, text: quoted, raw: s)
+            }
+            if nums.count >= 4 {
+                guard words.isEmpty && nums.count == 4 else { return nil }
+                return Cmd(verb: verb, nums: Array(nums.prefix(4)), text: quoted, raw: s)
+            }
             return nil
         case "swipe":
-            return nums.count >= 4 ? Cmd(verb: verb, nums: Array(nums.prefix(5)), raw: s) : nil
+            guard words.isEmpty && quotes.isEmpty && (nums.count == 4 || nums.count == 5) else { return nil }
+            return Cmd(verb: verb, nums: Array(nums.prefix(5)), raw: s)
         case "scroll":
+            guard quotes.isEmpty && nums.isEmpty && words.count <= 1 else { return nil }
             let dir = words.first?.text.lowercased() ?? "down"
             return ["down", "up", "left", "right"].contains(dir) ? Cmd(verb: verb, ref: ref, word: dir, raw: s) : nil
         case "scroll_until":
-            let dirWord = words.first(where: { ["down", "up", "left", "right"].contains($0.text.lowercased()) })?.text.lowercased() ?? "down"
-            let target = quoted ?? words.filter { !["down", "up", "left", "right"].contains($0.text.lowercased()) }.map(\.text).joined(separator: " ").trimmingCharacters(in: .whitespaces)
-            return target.isEmpty ? nil : Cmd(verb: verb, text: target, word: dirWord, raw: s)
+            let dirs: Set<String> = ["down", "up", "left", "right"]
+            let dirTokens = words.filter { dirs.contains($0.text.lowercased()) }
+            let nonDirWords = words.filter { !dirs.contains($0.text.lowercased()) }
+            guard dirTokens.count <= 1 && nums.isEmpty else { return nil }
+            let dirWord = dirTokens.first?.text.lowercased() ?? "down"
+            if let quoted, !quoted.isEmpty {
+                guard nonDirWords.isEmpty else { return nil }
+                return Cmd(verb: verb, text: quoted, word: dirWord, raw: s)
+            }
+            guard let target = cleanUnquotedPhrase(nonDirWords, maxWords: 3) else { return nil }
+            return Cmd(verb: verb, text: target, word: dirWord, raw: s)
         case "wait_for":
-            let target = quoted ?? words.map(\.text).joined(separator: " ").trimmingCharacters(in: .whitespaces)
-            return target.isEmpty ? nil : Cmd(verb: verb, nums: nums.first.map { [$0] } ?? [6000], text: target, raw: s)
+            guard nums.count <= 1 else { return nil }
+            if let quoted, !quoted.isEmpty {
+                guard words.isEmpty else { return nil }
+                return Cmd(verb: verb, nums: nums.first.map { [$0] } ?? [6000], text: quoted, raw: s)
+            }
+            guard let target = cleanUnquotedPhrase(words, maxWords: 3) else { return nil }
+            return Cmd(verb: verb, nums: nums.first.map { [$0] } ?? [6000], text: target, raw: s)
         case "type", "replace", "type_enter":
-            let txt = quoted ?? rest.filter { !$0.text.hasPrefix("#") && $0.text != "->" && $0.text.lowercased() != "into" }.map(\.text).joined(separator: " ")
-            let targetField = quotes.count > 1 ? quotes[1] : nil
-            return txt.isEmpty ? nil : Cmd(verb: verb, ref: ref, text: txt, word: targetField, raw: s)
-        case "open", "appsearch":
-            let appName = quoted ?? words.filter { $0.text != "->" }.map(\.text).joined(separator: " ").trimmingCharacters(in: .whitespaces)
-            let second = quotes.count > 1 ? quotes[1] : nil
-            if verb == "appsearch" && (second == nil || second!.isEmpty) { return nil }
-            return appName.isEmpty ? nil : Cmd(verb: verb, text: appName, word: second, raw: s)
+            if let quoted {
+                let extraWords = words.filter { $0.text != "->" }
+                guard extraWords.isEmpty && nums.isEmpty else { return nil }
+                if quotes.count == 1 && words.contains(where: { $0.text == "->" }) { return nil }
+                let targetField = quotes.count > 1 ? quotes[1] : nil
+                return quoted.isEmpty ? nil : Cmd(verb: verb, ref: ref, text: quoted, word: targetField, raw: s)
+            }
+            // Allow bare single-token shorthand only (never swallow prose sentences)
+            let nonRef = rest.filter { !$0.text.hasPrefix("#") }
+            guard nonRef.count == 1, !hasProseConnector(nonRef) else { return nil }
+            return Cmd(verb: verb, ref: ref, text: nonRef[0].text, raw: s)
+        case "open":
+            if let quoted {
+                let extraWords = words.filter { $0.text != "->" }
+                guard extraWords.isEmpty && nums.isEmpty else { return nil }
+                if quotes.count == 1 && words.contains(where: { $0.text == "->" }) { return nil }
+                let second = quotes.count > 1 ? quotes[1] : nil
+                return quoted.isEmpty ? nil : Cmd(verb: verb, text: quoted, word: second, raw: s)
+            }
+            guard nums.isEmpty && !words.contains(where: { $0.text == "->" }),
+                  let appName = cleanUnquotedPhrase(words, maxWords: 3) else { return nil }
+            return Cmd(verb: verb, text: appName, raw: s)
+        case "appsearch":
+            if quotes.count >= 2 {
+                let extraWords = words.filter { $0.text != "->" }
+                guard extraWords.isEmpty && nums.isEmpty && !quotes[0].isEmpty && !quotes[1].isEmpty else { return nil }
+                return Cmd(verb: verb, text: quotes[0], word: quotes[1], raw: s)
+            }
+            guard quotes.isEmpty, let arrowIdx = words.firstIndex(where: { $0.text == "->" }) else { return nil }
+            let lhs = Array(words[..<arrowIdx])
+            let rhs = Array(words[(arrowIdx + 1)...])
+            guard let appName = cleanUnquotedPhrase(lhs, maxWords: 3),
+                  let query = cleanUnquotedPhrase(rhs, maxWords: 4) else { return nil }
+            return Cmd(verb: verb, text: appName, word: query, raw: s)
         case "whatsapp", "sms":
-            let target = quoted ?? words.first?.text ?? ""
-            let body = quotes.count > 1 ? quotes[1] : nil
-            return target.isEmpty ? nil : Cmd(verb: verb, text: target, word: body, raw: s)
+            if let quoted {
+                guard words.isEmpty && nums.isEmpty && !quoted.isEmpty else { return nil }
+                let body = quotes.count > 1 ? quotes[1] : nil
+                return Cmd(verb: verb, text: quoted, word: body, raw: s)
+            }
+            guard rest.count == 1 && !hasProseConnector(rest) else { return nil }
+            return Cmd(verb: verb, text: rest[0].text, raw: s)
         case "mail":
-            let to = quoted ?? words.first?.text ?? ""
-            let subject = quotes.count > 1 ? quotes[1] : nil
-            let body = quotes.count > 2 ? quotes[2] : nil
-            return (to.isEmpty && subject == nil && body == nil) ? nil : Cmd(verb: verb, text: to, word: subject, extra: body, raw: s)
+            if !quotes.isEmpty {
+                guard words.isEmpty && nums.isEmpty else { return nil }
+                let to = quotes[0]
+                let subject = quotes.count > 1 ? quotes[1] : nil
+                let body = quotes.count > 2 ? quotes[2] : nil
+                return (to.isEmpty && subject == nil && body == nil) ? nil : Cmd(verb: verb, text: to, word: subject, extra: body, raw: s)
+            }
+            guard rest.count == 1 && rest[0].text.contains("@") else { return nil }
+            return Cmd(verb: verb, text: rest[0].text, raw: s)
         case "list_apps":
-            let q = quoted ?? words.map(\.text).joined(separator: " ").trimmingCharacters(in: .whitespaces)
+            if let quoted {
+                guard words.isEmpty && nums.isEmpty else { return nil }
+                return Cmd(verb: verb, text: quoted, raw: s)
+            }
+            if rest.isEmpty { return Cmd(verb: verb, text: "", raw: s) }
+            guard nums.isEmpty, let q = cleanUnquotedPhrase(words, maxWords: 3) else { return nil }
             return Cmd(verb: verb, text: q, raw: s)
         case "answer":
             let txt = quoted ?? rest.filter { !$0.text.hasPrefix("#") }.map(\.text).joined(separator: " ").trimmingCharacters(in: .whitespaces)
             return txt.isEmpty ? nil : Cmd(verb: verb, ref: ref, text: txt, raw: s)
         case "timer":
-            return nums.first.map { Cmd(verb: verb, nums: [$0], text: quoted, raw: s) }
+            guard words.isEmpty && nums.count == 1 else { return nil }
+            return Cmd(verb: verb, nums: [nums[0]], text: quoted, raw: s)
         case "alarm":
-            return nums.count >= 2 ? Cmd(verb: verb, nums: Array(nums.prefix(2)), text: quoted, raw: s) : nil
+            guard words.isEmpty && nums.count == 2 else { return nil }
+            return Cmd(verb: verb, nums: Array(nums.prefix(2)), text: quoted, raw: s)
         case "wait":
+            guard words.isEmpty && quotes.isEmpty && nums.count <= 1 else { return nil }
             return Cmd(verb: verb, nums: [nums.first ?? 500], raw: s)
         case let v where bareVerbs.contains(v):
+            guard rest.isEmpty else { return nil }
             return Cmd(verb: v, raw: s)
+        case "url", "settings", "key", "call":
+            if let quoted {
+                guard words.isEmpty && nums.isEmpty && !quoted.isEmpty else { return nil }
+                return Cmd(verb: verb, text: quoted, raw: s)
+            }
+            guard rest.count == 1 && !hasProseConnector(rest) else { return nil }
+            return Cmd(verb: verb, text: rest[0].text, raw: s)
         case let v where stringVerbs.contains(v):
-            let txt = quoted ?? rest.map(\.text).joined(separator: " ").trimmingCharacters(in: .whitespaces)
-            if txt.isEmpty && v != "done" { return nil }
+            if let quoted {
+                guard words.isEmpty && nums.isEmpty else { return nil }
+                if quoted.isEmpty && v != "done" { return nil }
+                return Cmd(verb: v, text: quoted, raw: s)
+            }
+            if v == "ask" || v == "confirm" || v == "done" || v == "note" {
+                let txt = rest.map(\.text).joined(separator: " ").trimmingCharacters(in: .whitespaces)
+                if txt.isEmpty && v != "done" { return nil }
+                return Cmd(verb: v, text: txt, raw: s)
+            }
+            guard let txt = cleanUnquotedPhrase(rest, maxWords: 5) else { return nil }
             return Cmd(verb: v, text: txt, raw: s)
         default:
             return nil

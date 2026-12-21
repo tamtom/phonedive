@@ -345,7 +345,6 @@ final class OpenAIRealtimeClient: LiveSessionClient {
 
         var req = URLRequest(url: url)
         req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
-        req.setValue("realtime=v1", forHTTPHeaderField: "OpenAI-Beta")
 
         let task = URLSession.shared.webSocketTask(with: req)
         ws = task
@@ -478,19 +477,32 @@ final class OpenAIRealtimeClient: LiveSessionClient {
         let payload: [String: Any] = [
             "type": "session.update",
             "session": [
-                "modalities": ["audio", "text"],
+                "type": "realtime",
+                "output_modalities": ["audio"],
                 "instructions": sys,
-                "voice": prefs.openaiVoice,
-                "input_audio_format": "pcm16",
-                "output_audio_format": "pcm16",
-                "input_audio_transcription": transcriptionCfg,
-                "turn_detection": [
-                    "type": "server_vad",
-                    "threshold": 0.55,
-                    "prefix_padding_ms": 300,
-                    "silence_duration_ms": 550,
-                    "create_response": true,
-                    "interrupt_response": true
+                "audio": [
+                    "input": [
+                        "format": [
+                            "type": "audio/pcm",
+                            "rate": 24000
+                        ],
+                        "transcription": transcriptionCfg,
+                        "turn_detection": [
+                            "type": "server_vad",
+                            "threshold": 0.55,
+                            "prefix_padding_ms": 300,
+                            "silence_duration_ms": 550,
+                            "create_response": true,
+                            "interrupt_response": true
+                        ]
+                    ],
+                    "output": [
+                        "format": [
+                            "type": "audio/pcm",
+                            "rate": 24000
+                        ],
+                        "voice": prefs.openaiVoice
+                    ]
                 ],
                 "tools": tools,
                 "tool_choice": "auto"
@@ -542,23 +554,13 @@ final class OpenAIRealtimeClient: LiveSessionClient {
 
         switch type {
         case "session.created":
-            // Wait for session.updated, or mark ready immediately if session.created arrives cleanly.
-            if !sessionReady {
-                failures = 0
-                sessionReady = true
-                onLog?("oai-rt: connected (\(prefs.openaiRealtimeModel))")
-                if let ws {
-                    for pending in pendingMessages { sendRaw(pending, on: ws) }
-                    pendingMessages.removeAll()
-                }
-                pushScreenIfChanged(force: true)
-            }
+            onLog?("oai-rt: socket connected (\(prefs.openaiRealtimeModel)), awaiting session.updated")
 
         case "session.updated":
             failures = 0
             if !sessionReady {
                 sessionReady = true
-                onLog?("oai-rt: session ready (\(prefs.openaiRealtimeModel))")
+                onLog?("oai-rt: GA session ready (\(prefs.openaiRealtimeModel))")
                 if let ws {
                     for pending in pendingMessages { sendRaw(pending, on: ws) }
                     pendingMessages.removeAll()

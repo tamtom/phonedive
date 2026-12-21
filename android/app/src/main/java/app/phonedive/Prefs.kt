@@ -33,7 +33,13 @@ class Prefs(context: Context) {
 
     // ---- Models per provider ----
     var geminiLiveModel: String get() = str("gemini_live_model", "gemini-live-1"); set(v) = put("gemini_live_model", v)
-    var openaiRealtimeModel: String get() = str("openai_realtime_model", "gpt-realtime"); set(v) = put("openai_realtime_model", v)
+    var openaiRealtimeModel: String
+        get() = when (val m = str("openai_realtime_model", "gpt-realtime-2.1")) {
+            "", "gpt-realtime" -> "gpt-realtime-2.1"
+            "gpt-realtime-mini" -> "gpt-realtime-2.1-mini"
+            else -> m
+        }
+        set(v) = put("openai_realtime_model", v)
     var openaiVoice: String get() = str("openai_voice", "alloy"); set(v) = put("openai_voice", v)
     var geminiFlashModel: String get() = str("gemini_flash_model", "gemini-3.8-flash"); set(v) = put("gemini_flash_model", v)
     var geminiTtsModel: String get() = str("gemini_tts_model", "gemini-3.8-flash-tts"); set(v) = put("gemini_tts_model", v)

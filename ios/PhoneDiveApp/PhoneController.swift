@@ -632,18 +632,56 @@ final class PhoneController {
                 let url = msg.isEmpty ? "whatsapp://send?phone=\(digits)" : "whatsapp://send?phone=\(digits)&text=\(enc)"
                 if await Teleport.openURL(url) {
                     activeAppHint = "WhatsApp"
-                    return ActionOutcome(ok: true, note: "opened WhatsApp chat for \(digits)")
+                    return ActionOutcome(ok: true, note: msg.isEmpty ? "opened WhatsApp chat for \(digits)" : "opened WhatsApp chat for \(digits) with prefilled draft (not sent)")
                 }
             }
             // Contact name given: launch WhatsApp and run deterministic in-app search for the contact!
             let openRes = await openApp(named: "WhatsApp")
-            if openRes.ok {
-                let settled = await waitUntilSettled(before: currentViewportSample(), action: .appLaunch)
-                let obs = settled != nil ? await observe(frame: settled!.frame, includeImage: false, annotateSoM: false) : await observe(includeImage: false, annotateSoM: false)
-                let searchRes = await performInAppSearch(query: target, observation: obs)
-                return ActionOutcome(ok: searchRes.ok, note: "WhatsApp -> \(searchRes.note)")
+            guard openRes.ok else { return openRes }
+            let settled = await waitUntilSettled(before: currentViewportSample(), action: .appLaunch)
+            let obs = settled != nil ? await observe(frame: settled!.frame, includeImage: false, annotateSoM: false) : await observe(includeImage: false, annotateSoM: false)
+            let searchRes = await performInAppSearch(query: target, observation: obs)
+            guard searchRes.ok else {
+                return ActionOutcome(ok: false, note: "WhatsApp -> \(searchRes.note)")
             }
-            return openRes
+            guard !msg.isEmpty else {
+                return ActionOutcome(ok: true, note: "WhatsApp -> \(searchRes.note)")
+            }
+            // Do not silently drop `msg`: wait for search results, open the matching contact row, and type draft without sending.
+            let resultsSettled = await waitUntilSettled(before: currentViewportSample(), action: .tapOrGesture)
+            let resultsObs = resultsSettled != nil
+                ? await observe(frame: resultsSettled!.frame, includeImage: false, annotateSoM: false)
+                : await observe(includeImage: false, annotateSoM: false)
+            let normTarget = Words.norm(target)
+            if let resultsObs,
+               let row = resultsObs.elements.first(where: { el in
+                   el.gridY > 190 && el.gridY < 750 && {
+                       let l = Words.norm(el.label)
+                       return l == normTarget || l.hasPrefix(normTarget) || (normTarget.count >= 3 && l.contains(normTarget))
+                   }()
+               }) {
+                let tapOut = await executeUnlocked(Cmd(verb: "tap", nums: [row.gridX, row.gridY], raw: "tap \(row.gridX) \(row.gridY)"), observation: nil)
+                if tapOut.ok {
+                    let chatSettled = await waitUntilSettled(before: currentViewportSample(), action: .tapOrGesture)
+                    let chatObs = chatSettled != nil
+                        ? await observe(frame: chatSettled!.frame, includeImage: false, annotateSoM: false)
+                        : await observe(includeImage: false, annotateSoM: false)
+                    if let chatObs,
+                       let compose = chatObs.elements.first(where: { el in
+                           let l = Words.norm(el.label)
+                           return el.gridY > 750 && (l.contains("message") || l.contains("رساله") || l.contains("اكتب"))
+                       }),
+                       let session, let frame = latestFrame {
+                        let cw = Double(frame.image.width), ch = Double(frame.image.height)
+                        try? await session.command(.tap(TargetPixelPoint(x: Double(compose.gridX) / 1000.0 * cw, y: Double(compose.gridY) / 1000.0 * ch)))
+                        try? await Task.sleep(for: .milliseconds(250))
+                        try? await typeText(session: session, text: msg)
+                        return ActionOutcome(ok: true, note: "opened WhatsApp chat with \"\(row.label)\" and typed draft \"\(msg.prefix(40))\" (not sent yet)")
+                    }
+                    return ActionOutcome(ok: false, note: "opened WhatsApp chat with \"\(row.label)\", but could not find compose box to type \"\(msg.prefix(40))\" — tap the message input and call `type`")
+                }
+            }
+            return ActionOutcome(ok: false, note: "searched WhatsApp for \"\(target)\", but message \"\(msg.prefix(40))\" was NOT typed yet — tap the matching contact on screen, then type the message")
         }
         if cmd.verb == "appsearch", let appName = cmd.text, let query = cmd.word {
             let before = currentViewportSample()
@@ -717,26 +755,48 @@ final class PhoneController {
             let ny = Double(gy.clamped(to: 45...975)) / 1000.0
             return TargetPixelPoint(x: nx * w, y: ny * h)
         }
-        func resolveCoords(label: String? = cmd.text) -> (Int, Int)? {
-            if let ref = cmd.ref, let el = observation?.element(ref) { return (el.gridX, el.gridY) }
+        func resolveCoords(label: String? = cmd.text, obs: ScreenObservation?) -> (Int, Int)? {
+            if let ref = cmd.ref, let el = obs?.element(ref) { return (el.gridX, el.gridY) }
             if cmd.nums.count >= 2 { return (cmd.nums[0], cmd.nums[1]) }
-            if let label, !label.isEmpty, let obs = observation, let el = findElement(named: label, in: obs) {
+            if let label, !label.isEmpty, let obs, let el = findElement(named: label, in: obs) {
                 return (el.gridX, el.gridY)
             }
             return nil
         }
 
+        func missingTargetNote(verb: String, obs: ScreenObservation?) -> String {
+            if let label = cmd.text, !label.isEmpty {
+                let visible = (obs?.elements.prefix(8).map { "\"\($0.label)\"" } ?? []).joined(separator: ", ")
+                let hint = visible.isEmpty ? "" : " Visible text: \(visible)."
+                return "could not find text label \"\(label)\" via OCR (icon-only buttons have no text). Inspect the live screenshot and use `\(verb) X Y` on the 0-1000 grid.\(hint)"
+            }
+            if let ref = cmd.ref {
+                return "element #\(ref) not found on the current screen. Inspect the live screenshot and use a valid #N or `\(verb) X Y`."
+            }
+            return "missing \(verb) target"
+        }
+
         do {
             switch cmd.verb {
             case "tap":
-                guard let (gx, gy) = resolveCoords() else {
-                    return ActionOutcome(ok: false, note: "could not find tap target \(cmd.text ?? "#\(cmd.ref ?? 0)") on screen")
+                let tapObs: ScreenObservation?
+                if let observation { tapObs = observation }
+                else if cmd.ref != nil || (cmd.text != nil && cmd.nums.count < 2) { tapObs = await observe(includeImage: false, annotateSoM: false) }
+                else { tapObs = nil }
+                guard let (gx, gy) = resolveCoords(obs: tapObs) else {
+                    return ActionOutcome(ok: false, note: missingTargetNote(verb: "tap", obs: tapObs))
                 }
                 try await session.command(.tap(pt(gx, gy)))
                 return ActionOutcome(ok: true, note: "tapped \(cmd.text.map { "\"\($0)\" " } ?? "")(\(gx),\(gy))")
 
             case "double":
-                guard let (gx, gy) = resolveCoords() else { return ActionOutcome(ok: false, note: "missing double-tap target") }
+                let dblObs: ScreenObservation?
+                if let observation { dblObs = observation }
+                else if cmd.ref != nil || (cmd.text != nil && cmd.nums.count < 2) { dblObs = await observe(includeImage: false, annotateSoM: false) }
+                else { dblObs = nil }
+                guard let (gx, gy) = resolveCoords(obs: dblObs) else {
+                    return ActionOutcome(ok: false, note: missingTargetNote(verb: "double", obs: dblObs))
+                }
                 let p = pt(gx, gy)
                 try await session.command(.tap(p))
                 try? await Task.sleep(for: .milliseconds(70))
@@ -744,7 +804,13 @@ final class PhoneController {
                 return ActionOutcome(ok: true, note: "double-tapped (\(gx),\(gy))")
 
             case "long":
-                guard let (gx, gy) = resolveCoords() else { return ActionOutcome(ok: false, note: "missing long-press target") }
+                let longObs: ScreenObservation?
+                if let observation { longObs = observation }
+                else if cmd.ref != nil || (cmd.text != nil && cmd.nums.count < 2) { longObs = await observe(includeImage: false, annotateSoM: false) }
+                else { longObs = nil }
+                guard let (gx, gy) = resolveCoords(obs: longObs) else {
+                    return ActionOutcome(ok: false, note: missingTargetNote(verb: "long", obs: longObs))
+                }
                 let p = pt(gx, gy)
                 try await session.command(.touch(TouchCommand(contactID: 0, point: p, phase: .began)))
                 try? await Task.sleep(for: .milliseconds(650))
@@ -790,11 +856,20 @@ final class PhoneController {
 
             case "type", "replace", "type_enter":
                 guard let txt = cmd.text else { return ActionOutcome(ok: false, note: "nothing to type") }
-                if let ref = cmd.ref, let el = observation?.element(ref) {
+                if let ref = cmd.ref {
+                    let refObs: ScreenObservation?
+                    if let observation { refObs = observation } else { refObs = await observe(includeImage: false, annotateSoM: false) }
+                    guard let el = refObs?.element(ref) else {
+                        return ActionOutcome(ok: false, note: "target field #\(ref) not found on current screen; nothing was typed. Tap the field first.")
+                    }
                     try await session.command(.tap(pt(el.gridX, el.gridY)))
                     try? await Task.sleep(for: .milliseconds(180))
-                } else if let fieldLabel = cmd.word, !fieldLabel.isEmpty, let obs = observation,
-                          let el = findElement(named: fieldLabel, in: obs) {
+                } else if let fieldLabel = cmd.word, !fieldLabel.isEmpty {
+                    let fieldObs: ScreenObservation?
+                    if let observation { fieldObs = observation } else { fieldObs = await observe(includeImage: false, annotateSoM: false) }
+                    guard let obs = fieldObs, let el = findElement(named: fieldLabel, in: obs) else {
+                        return ActionOutcome(ok: false, note: "target field \"\(fieldLabel)\" not found on screen via OCR; nothing was typed. Tap the field by `tap X Y` first, then run `\(cmd.verb) \"...\"`.")
+                    }
                     try await session.command(.tap(pt(el.gridX, el.gridY)))
                     try? await Task.sleep(for: .milliseconds(180))
                 }
@@ -916,7 +991,13 @@ final class PhoneController {
     }
 
     func findElement(named query: String, in obs: ScreenObservation) -> ScreenElement? {
-        let q = Words.norm(query)
+        let rawQ = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !rawQ.isEmpty else { return nil }
+        // Raw exact match first so symbol/operator keys ("+", "=", "×", "÷", "-") are not stripped by Words.norm!
+        if let rawExact = obs.elements.first(where: { $0.label.trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare(rawQ) == .orderedSame }) {
+            return rawExact
+        }
+        let q = Words.norm(rawQ)
         guard !q.isEmpty else { return nil }
         if let exact = obs.elements.first(where: { Words.norm($0.label) == q }) { return exact }
         if let starts = obs.elements.first(where: { Words.norm($0.label).hasPrefix(q) }) { return starts }
@@ -941,7 +1022,7 @@ final class PhoneController {
         } else {
             obs = await observe(includeImage: false, annotateSoM: false)
         }
-        let searchHints = ["search", "find", "بحث", "ابحث", "البحث", "ask meta ai", "explore", "استكشف"]
+        let searchHints = ["search", "find", "بحث", "ابحث", "البحث", "ask meta ai", "explore", "استكشف", "where to", "destination", "الى اين", "وجهه"]
         if let obs, let searchEl = obs.elements.first(where: { el in
             let l = Words.norm(el.label)
             return searchHints.contains(where: { l == $0 || l.hasPrefix($0 + " ") || l.contains("search") || l.contains("بحث") })
@@ -969,7 +1050,7 @@ final class PhoneController {
                 return ActionOutcome(ok: false, note: "in-app search failed: \(error.localizedDescription)")
             }
         }
-        return ActionOutcome(ok: false, note: "no Search button or search bar found on current screen; tap the search icon manually first")
+        return ActionOutcome(ok: false, note: "no text-labeled Search bar found on screen (icon-only magnifying-glass buttons are invisible to OCR). Look at the live screenshot, tap the search icon with `tap X Y`, then run `type_enter \"\(query)\"`.")
     }
 
     private func performScrollUntil(target: String, direction: String, initialObs: ScreenObservation?) async -> ActionOutcome {

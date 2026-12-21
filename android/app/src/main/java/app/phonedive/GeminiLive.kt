@@ -108,6 +108,8 @@ class GeminiLiveClient(
     @Volatile private var confirmHeardStart = false
     private var approvedRisk: String? = null
     private var approvedUntil = 0L
+    private val cancelledToolCallIds = java.util.Collections.synchronizedSet(HashSet<String>())
+    @Volatile private var activeToolCallId: String? = null
 
     override fun start() {
         closed = false
@@ -247,6 +249,8 @@ class GeminiLiveClient(
         setupReady = false
         userSpeaking = false
         modelBusy = false
+        cancelledToolCallIds.clear()
+        activeToolCallId = null
         synchronized(pending) { pending.clear() }
         runCatching { ws?.close(1000, "idle") }
         ws = null
@@ -296,10 +300,12 @@ class GeminiLiveClient(
             .put(JSONObject()
                 .put("name", "read_screen")
                 .put("description", LivePrompt.READ_SCREEN_DESC)
+                .put("behavior", "BLOCKING")
                 .put("parameters", JSONObject().put("type", "OBJECT").put("properties", JSONObject())))
             .put(JSONObject()
                 .put("name", "list_apps")
                 .put("description", LivePrompt.LIST_APPS_DESC)
+                .put("behavior", "BLOCKING")
                 .put("parameters", JSONObject()
                     .put("type", "OBJECT")
                     .put("properties", JSONObject()
@@ -307,10 +313,12 @@ class GeminiLiveClient(
             .put(JSONObject()
                 .put("name", "device_info")
                 .put("description", LivePrompt.DEVICE_INFO_DESC)
+                .put("behavior", "BLOCKING")
                 .put("parameters", JSONObject().put("type", "OBJECT").put("properties", JSONObject())))
             .put(JSONObject()
                 .put("name", "run_commands")
                 .put("description", LivePrompt.RUN_COMMANDS_DESC)
+                .put("behavior", "BLOCKING")
                 .put("parameters", JSONObject()
                     .put("type", "OBJECT")
                     .put("properties", JSONObject()
@@ -319,6 +327,7 @@ class GeminiLiveClient(
             .put(JSONObject()
                 .put("name", "phone_brain")
                 .put("description", LivePrompt.PHONE_BRAIN_DESC)
+                .put("behavior", "BLOCKING")
                 .put("parameters", JSONObject()
                     .put("type", "OBJECT")
                     .put("properties", JSONObject()
@@ -408,6 +417,29 @@ class GeminiLiveClient(
                         turnEnded = false
                     }
                 } else if (type == "ACTIVITY_END") userSpeaking = false
+            }
+            msg.optJSONObject("toolCallCancellation")?.let { cancel ->
+                val arr = cancel.optJSONArray("ids") ?: cancel.optJSONArray("functionIds")
+                if (arr != null && arr.length() > 0) {
+                    val ids = ArrayList<String>(arr.length())
+                    for (i in 0 until arr.length()) {
+                        val cid = arr.optString(i)
+                        if (cid.isNotBlank()) {
+                            ids += cid
+                            cancelledToolCallIds.add(cid)
+                        }
+                    }
+                    if (cancelledToolCallIds.size > 200) {
+                        synchronized(cancelledToolCallIds) {
+                            cancelledToolCallIds.clear()
+                            cancelledToolCallIds.addAll(ids)
+                        }
+                    }
+                    L.i(TAG, "live: server cancelled tool calls: ${ids.joinToString(", ")}")
+                    if (activeToolCallId != null && activeToolCallId in cancelledToolCallIds) {
+                        confirmBox?.complete(false)
+                    }
+                }
             }
             msg.optJSONObject("toolCall")?.let { tc ->
                 modelBusy = true
@@ -537,28 +569,41 @@ class GeminiLiveClient(
                     val id = c.optString("id")
                     val name = c.optString("name")
                     val args = c.optJSONObject("args") ?: JSONObject()
-                    L.i(TAG, "live: tool call: $name($args)")
-                    onState(AgentState.ACTING, name)
-                    val resultText = when (name) {
-                        "read_screen" -> {
-                            val obs = svc.screen.tree()
-                            pushScreenNow(force = true)
-                            "App: ${obs.app} (${obs.pkg}), keyboard=${obs.keyboard}\n${obs.describe()}"
+                    if (id.isNotBlank() && id in cancelledToolCallIds) {
+                        L.i(TAG, "live: skipping cancelled tool call $name ($id)")
+                        continue
+                    }
+                    activeToolCallId = id
+                    val resultText = try {
+                        L.i(TAG, "live: tool call: $name($args)")
+                        onState(AgentState.ACTING, name)
+                        when (name) {
+                            "read_screen" -> {
+                                val obs = svc.screen.tree()
+                                pushScreenNow(force = true)
+                                "App: ${obs.app} (${obs.pkg}), keyboard=${obs.keyboard}\n${obs.describe()}"
+                            }
+                            "list_apps" -> {
+                                val q = args.optString("query")
+                                val matches = svc.apps.search(q, limit = 20)
+                                if (matches.isEmpty()) "No installed app matched \"$q\"."
+                                else "Installed apps: ${matches.joinToString(", ")}. Use `open \"ExactName\"`."
+                            }
+                            "device_info" -> LocalTools.deviceSummary(svc, svc.screen.tree().app)
+                            "phone_brain" -> when (args.optString("source")) {
+                                "otp" -> PhoneBrain.latestOtp() ?: "No recent OTP found in notifications."
+                                "clipboard" -> PhoneBrain.readClipboard(svc)
+                                else -> PhoneBrain.formatNotifications(12)
+                            }
+                            "run_commands" -> runCommands(args.optString("commands"), callId = id)
+                            else -> "Unknown tool $name"
                         }
-                        "list_apps" -> {
-                            val q = args.optString("query")
-                            val matches = svc.apps.search(q, limit = 20)
-                            if (matches.isEmpty()) "No installed app matched \"$q\"."
-                            else "Installed apps: ${matches.joinToString(", ")}. Use `open \"ExactName\"`."
-                        }
-                        "device_info" -> LocalTools.deviceSummary(svc, svc.screen.tree().app)
-                        "phone_brain" -> when (args.optString("source")) {
-                            "otp" -> PhoneBrain.latestOtp() ?: "No recent OTP found in notifications."
-                            "clipboard" -> PhoneBrain.readClipboard(svc)
-                            else -> PhoneBrain.formatNotifications(12)
-                        }
-                        "run_commands" -> runCommands(args.optString("commands"))
-                        else -> "Unknown tool $name"
+                    } finally {
+                        if (activeToolCallId == id) activeToolCallId = null
+                    }
+                    if (id.isNotBlank() && id in cancelledToolCallIds) {
+                        L.i(TAG, "live: dropping toolResponse for cancelled call $name ($id)")
+                        continue
                     }
                     L.i(TAG, "live: tool result: ${resultText.lineSequence().take(4).joinToString(" | ").take(260)}")
                     responses.put(JSONObject()
@@ -566,7 +611,7 @@ class GeminiLiveClient(
                         .put("name", name)
                         .put("response", JSONObject().put("result", resultText)))
                 }
-                if (sock == sockId) {
+                if (sock == sockId && responses.length() > 0) {
                     send(JSONObject().put("toolResponse", JSONObject().put("functionResponses", responses)).toString())
                 }
             } finally {
@@ -580,12 +625,16 @@ class GeminiLiveClient(
         }
     }
 
-    private suspend fun runCommands(raw: String): String {
+    private suspend fun runCommands(raw: String, callId: String = ""): String {
         val t0 = SystemClock.uptimeMillis()
         val before = svc.screen.tree()
         val log = ArrayList<String>()
         var ranValid = false
         for (line in raw.lines()) {
+            if (callId.isNotBlank() && callId in cancelledToolCallIds) {
+                log += "stopped: cancelled by user interruption"
+                break
+            }
             val trimmed = line.trim()
             if (trimmed.isEmpty()) continue
             val cmd = Grammar.parse(trimmed)

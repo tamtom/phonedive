@@ -412,7 +412,7 @@ class MainActivity : Activity() {
         providerConfig.addView(divider(), lp(bottom = 10))
         when (prefs.provider) {
             "openai_realtime" -> {
-                val models = listOf("gpt-realtime", "gpt-realtime-2.1", "gpt-realtime-mini")
+                val models = listOf("gpt-realtime-2.1", "gpt-realtime-2.1-mini", "gpt-realtime-2")
                 val bar = segmentedContainer()
                 (models + prefs.openaiRealtimeModel).distinct().forEach { m ->
                     bar.addView(segmentBtn(m.removePrefix("gpt-"), prefs.openaiRealtimeModel == m) {

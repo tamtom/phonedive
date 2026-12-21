@@ -69,6 +69,8 @@ final class GeminiLiveClient: LiveSessionClient {
     private var confirmContinuation: CheckedContinuation<Bool, Never>?
     private var approvedRisk: String?
     private var approvedUntil = Date.distantPast
+    private var cancelledToolCallIDs: Set<String> = []
+    private var activeToolCallID: String?
 
     private static let markVerbs: Set<String> = ["point", "arrow", "box", "clear"]
     private static let silentFramePCM = Data(repeating: 0, count: 3200).base64EncodedString() // 100ms 16kHz silence
@@ -271,6 +273,8 @@ final class GeminiLiveClient: LiveSessionClient {
         modelBusy = false
         pendingMessages.removeAll()
         queuedToolCalls.removeAll()
+        cancelledToolCallIDs.removeAll()
+        activeToolCallID = nil
         receiveTask?.cancel(); receiveTask = nil
         ws?.cancel(with: .normalClosure, reason: nil)
         ws = nil
@@ -343,11 +347,13 @@ final class GeminiLiveClient: LiveSessionClient {
                 [
                     "name": "read_screen",
                     "description": LivePrompt.readScreenDescription,
+                    "behavior": "BLOCKING",
                     "parameters": ["type": "OBJECT", "properties": [:]]
                 ],
                 [
                     "name": "list_apps",
                     "description": LivePrompt.listAppsDescription,
+                    "behavior": "BLOCKING",
                     "parameters": [
                         "type": "OBJECT",
                         "properties": [
@@ -358,11 +364,13 @@ final class GeminiLiveClient: LiveSessionClient {
                 [
                     "name": "device_info",
                     "description": LivePrompt.deviceInfoDescription,
+                    "behavior": "BLOCKING",
                     "parameters": ["type": "OBJECT", "properties": [:]]
                 ],
                 [
                     "name": "run_commands",
                     "description": LivePrompt.runCommandsDescription,
+                    "behavior": "BLOCKING",
                     "parameters": [
                         "type": "OBJECT",
                         "properties": [
@@ -374,6 +382,7 @@ final class GeminiLiveClient: LiveSessionClient {
                 [
                     "name": "phone_brain",
                     "description": LivePrompt.phoneBrainDescription,
+                    "behavior": "BLOCKING",
                     "parameters": [
                         "type": "OBJECT",
                         "properties": [
@@ -509,6 +518,30 @@ final class GeminiLiveClient: LiveSessionClient {
                 }
             } else if type == "ACTIVITY_END" {
                 userSpeaking = false
+            }
+        }
+
+        if let cancel = msg["toolCallCancellation"] as? [String: Any] {
+            let ids = (cancel["ids"] as? [String]) ?? (cancel["functionIds"] as? [String]) ?? []
+            if !ids.isEmpty {
+                for cid in ids { cancelledToolCallIDs.insert(cid) }
+                if cancelledToolCallIDs.count > 200 { cancelledToolCallIDs = Set(ids) }
+                onLog?("live: server cancelled tool calls: \(ids.joined(separator: ", "))")
+                // Drop cancelled calls from pending queue immediately
+                queuedToolCalls = queuedToolCalls.compactMap { entry in
+                    guard let calls = entry.tc["functionCalls"] as? [[String: Any]] else { return nil }
+                    let remaining = calls.filter { cid in
+                        let id = cid["id"] as? String ?? ""
+                        return !cancelledToolCallIDs.contains(id)
+                    }
+                    guard !remaining.isEmpty else { return nil }
+                    var updated = entry.tc
+                    updated["functionCalls"] = remaining
+                    return (updated, entry.sock)
+                }
+                if let active = activeToolCallID, cancelledToolCallIDs.contains(active) {
+                    if awaitingConfirm { resolveConfirm(false) }
+                }
             }
         }
 
@@ -657,6 +690,12 @@ final class GeminiLiveClient: LiveSessionClient {
                 let id = c["id"] as? String ?? ""
                 let name = c["name"] as? String ?? ""
                 let args = c["args"] as? [String: Any] ?? [:]
+                if !id.isEmpty && cancelledToolCallIDs.contains(id) {
+                    onLog?("live: skipping cancelled tool call \(name) (\(id))")
+                    continue
+                }
+                activeToolCallID = id
+                defer { if activeToolCallID == id { activeToolCallID = nil } }
                 onLog?("live: tool call: \(name)(\(String(describing: args).prefix(200)))")
                 onPhase?(.acting, name == "run_commands" ? "Acting…" : "Reading screen…")
 
@@ -699,10 +738,14 @@ final class GeminiLiveClient: LiveSessionClient {
                         : PhoneBrain.readClipboard()
                 case "run_commands":
                     resultText = await Self.withTimeout(45, "Timed out: the phone did not finish this command in 45 s. Read the screen and decide the next step.") {
-                        await self.runLiveCommands(args["commands"] as? String ?? "")
+                        await self.runLiveCommands(args["commands"] as? String ?? "", callID: id)
                     }
                 default:
                     resultText = "Unknown tool \(name)"
+                }
+                if !id.isEmpty && cancelledToolCallIDs.contains(id) {
+                    onLog?("live: dropping toolResponse for cancelled call \(name) (\(id))")
+                    continue
                 }
                 onLog?("live: tool result: \(resultText.replacingOccurrences(of: "\n", with: " | ").prefix(260))")
                 responses.append([
@@ -713,7 +756,7 @@ final class GeminiLiveClient: LiveSessionClient {
             }
             toolsRunning -= 1
             lastActivityAt = Date()
-            if item.sock == sockID {
+            if item.sock == sockID && !responses.isEmpty {
                 _ = await sendJSONAwait(["toolResponse": ["functionResponses": responses]])
             }
         }
@@ -738,7 +781,7 @@ final class GeminiLiveClient: LiveSessionClient {
         return .typeOrKey
     }
 
-    private func runLiveCommands(_ raw: String) async -> String {
+    private func runLiveCommands(_ raw: String, callID: String = "") async -> String {
         let tTotal0 = CFAbsoluteTimeGetCurrent()
         let lines = raw.split(separator: "\n").map(String.init)
         var parsedCmds: [Cmd] = []
@@ -802,6 +845,10 @@ final class GeminiLiveClient: LiveSessionClient {
         var currentObs = beforeObs
 
         for (idx, cmd) in parsedCmds.enumerated() {
+            if !callID.isEmpty && cancelledToolCallIDs.contains(callID) {
+                logs.append("stopped: cancelled by user interruption")
+                break
+            }
             if let risk = SafetyGuard.risk(for: cmd, observation: currentObs) {
                 let ok = await requestConfirmation(risk: risk)
                 if !ok {

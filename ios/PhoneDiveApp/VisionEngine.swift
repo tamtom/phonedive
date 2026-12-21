@@ -119,21 +119,16 @@ enum VisionEngine {
     }
 
     private static func recognizeElements(in cgImage: CGImage) -> [ScreenElement] {
-        let request = VNRecognizeTextRequest()
-        request.recognitionLevel = .fast
-        request.usesLanguageCorrection = false
-        request.recognitionLanguages = ["en-US", "ar-SA"]
-        // 0.005 captures small iOS bottom tab-bar labels (e.g. Clock tabs) while keeping .fast OCR ~35-55 ms.
-        request.minimumTextHeight = 0.005
-
-        let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
-        do {
-            try handler.perform([request])
-        } catch {
-            return []
+        let fast = runOCR(in: cgImage, level: .fast, minHeight: 0.005)
+        // Sparse / keypad screens (e.g. Calculator single digits, PIN pads) are often missed by .fast OCR;
+        // fall back to .accurate only when .fast finds fewer than 8 labels.
+        let observations: [VNRecognizedTextObservation]
+        if fast.count < 8 {
+            let accurate = runOCR(in: cgImage, level: .accurate, minHeight: 0.008)
+            observations = accurate.count > fast.count ? accurate : fast
+        } else {
+            observations = fast
         }
-
-        guard let observations = request.results else { return [] }
         // Convert Vision bottom-left coords to top-left normalized coords, sort top-to-bottom then left-to-right.
         let raw: [(String, CGRect)] = observations.compactMap { obs in
             guard let text = obs.topCandidates(1).first?.string.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -156,6 +151,22 @@ enum VisionEngine {
                 gridY: Int(round(item.1.midY * 1000.0)).clamped(to: 0...1000),
                 box: item.1
             )
+        }
+    }
+
+    private static func runOCR(in cgImage: CGImage, level: VNRequestTextRecognitionLevel, minHeight: Float) -> [VNRecognizedTextObservation] {
+        let request = VNRecognizeTextRequest()
+        request.recognitionLevel = level
+        request.usesLanguageCorrection = false
+        request.recognitionLanguages = ["en-US", "ar-SA"]
+        request.minimumTextHeight = minHeight
+
+        let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
+        do {
+            try handler.perform([request])
+            return request.results ?? []
+        } catch {
+            return []
         }
     }
 

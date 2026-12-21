@@ -297,7 +297,15 @@ final class PhoneDivePrefs {
         self.geminiFlashModel = d.string(forKey: "gemini_flash_model") ?? "gemini-3.8-flash"
         self.geminiTtsModel = d.string(forKey: "gemini_tts_model") ?? "gemini-3.8-flash-tts"
         self.geminiVoice = d.string(forKey: "gemini_voice") ?? "Kore"
-        self.openaiRealtimeModel = d.string(forKey: "openai_realtime_model") ?? "gpt-realtime"
+        let savedOaiRT = d.string(forKey: "openai_realtime_model")
+        switch savedOaiRT {
+        case nil, "", "gpt-realtime":
+            self.openaiRealtimeModel = "gpt-realtime-2.1"
+        case "gpt-realtime-mini":
+            self.openaiRealtimeModel = "gpt-realtime-2.1-mini"
+        case let m?:
+            self.openaiRealtimeModel = m
+        }
         self.openaiVoice = d.string(forKey: "openai_voice") ?? "alloy"
         self.screenshotsMode = d.string(forKey: "screenshots_mode") ?? "auto"
         // "gpt-5.4" was the old default, and it is not in the ChatGPT model list.
