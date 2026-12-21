@@ -31,7 +31,14 @@ class VoiceService : Service() {
             .addAction(Notification.Action.Builder(null, "End", end).build())
             .setOngoing(true)
             .build()
-        startForeground(1, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+        // Without the microphone permission, Android refuses a microphone service and the app crashed.
+        if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            L.i("PhoneDive", "voice service not started: the microphone permission is off")
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        runCatching { startForeground(1, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE) }
+            .onFailure { L.i("PhoneDive", "voice service not started: ${it.message}"); stopSelf() }
         return START_NOT_STICKY
     }
 

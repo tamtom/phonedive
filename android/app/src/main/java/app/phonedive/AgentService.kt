@@ -292,7 +292,9 @@ class AgentService : AccessibilityService(), Voice.Listener {
         val start = SystemClock.uptimeMillis()
         delay(60)
         while (SystemClock.uptimeMillis() - start < maxMs) {
-            if (SystemClock.uptimeMillis() - lastEventAt >= quietMs) return
+            // Count the quiet time from the action, not from an old event: an old event made this
+            // return after 60 ms, before the new screen showed.
+            if (SystemClock.uptimeMillis() - maxOf(lastEventAt, start) >= quietMs) return
             delay(35)
         }
     }

@@ -15,12 +15,14 @@ import android.util.Base64
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Request
 import okhttp3.Response
@@ -166,14 +168,23 @@ class GeminiLiveClient(
         if (!force && now - lastFrameAt < 1100) return
         lastFrameAt = now
         // The capture hides the overlay for a moment, so it must run on the main thread.
-        scope.launch(Dispatchers.Main) {
-            val obs = svc.screen.tree()
-            if (!force && obs.fingerprint == lastFrameFingerprint) return@launch
-            lastFrameFingerprint = obs.fingerprint
-            val b64 = svc.screen.captureClean(maxDim = 720, quality = 68, somFor = if (obs.labelled < 6) obs else null)
-            if (b64 != null) {
-                send("{\"realtimeInput\":{\"video\":{\"mimeType\":\"image/jpeg\",\"data\":\"$b64\"}}}")
-            }
+        scope.launch(Dispatchers.Main) { pushScreenNow(force) }
+    }
+
+    /**
+     * Captures and sends one frame, and returns after the send. A tool result must come after the
+     * frame of the new screen: when the frame came later, the model read the old screen and retried.
+     * 768 px at quality 75 gave the best tap accuracy in the iPhone vision test.
+     */
+    private suspend fun pushScreenNow(force: Boolean) = withContext(Dispatchers.Main) {
+        if (!setupReady || closed) return@withContext
+        val obs = svc.screen.tree()
+        if (!force && obs.fingerprint == lastFrameFingerprint) return@withContext
+        lastFrameFingerprint = obs.fingerprint
+        lastFrameAt = SystemClock.uptimeMillis()
+        val b64 = svc.screen.captureClean(maxDim = 768, quality = 75, somFor = if (obs.labelled < 6) obs else null)
+        if (b64 != null) {
+            send("{\"realtimeInput\":{\"video\":{\"mimeType\":\"image/jpeg\",\"data\":\"$b64\"}}}")
         }
     }
 
@@ -501,11 +512,15 @@ ${actionRule()}
         return false
     }
 
+    private val toolLock = Mutex()
+
     private fun handleToolCalls(tc: JSONObject) {
         val calls = tc.optJSONArray("functionCalls") ?: return
         val sock = sockId
         tools.incrementAndGet()
         scope.launch(Dispatchers.Main) {
+            // One tool call at a time: two calls that ran together sent colliding gestures.
+            try { toolLock.lock() } catch (e: kotlinx.coroutines.CancellationException) { tools.decrementAndGet(); throw e }
             try {
                 val responses = JSONArray()
                 for (i in 0 until calls.length()) {
@@ -538,6 +553,7 @@ ${actionRule()}
                     send(JSONObject().put("toolResponse", JSONObject().put("functionResponses", responses)).toString())
                 }
             } finally {
+                toolLock.unlock()
                 tools.decrementAndGet()
                 lastActivityAt = SystemClock.uptimeMillis()
                 if (toolsRunning == 0) {
@@ -581,7 +597,7 @@ ${actionRule()}
         }
         svc.awaitIdle(quietMs = 200, maxMs = 1100)
         val after = svc.screen.tree()
-        pushScreenIfChanged(force = true)
+        pushScreenNow(force = true)
         return "Executed:\n${log.joinToString("\n")}\nScreen diff: ${Observation.diff(before, after)}\n" +
             "Current app: ${after.app}\n${after.describe().take(2400)}"
     }
