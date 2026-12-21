@@ -79,6 +79,30 @@ public enum TtsMode: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
+public enum LanguageMode: String, CaseIterable, Identifiable, Sendable {
+    case arabic = "ar"
+    case english = "en"
+    case auto = "auto"
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .arabic: return "العربية"
+        case .english: return "English"
+        case .auto: return "Auto"
+        }
+    }
+
+    public var hint: String {
+        switch self {
+        case .arabic: return "Arabic only — never switches to English even when you say English app names like WhatsApp or Almosafer."
+        case .english: return "English only — never switches to Arabic."
+        case .auto: return "Matches each sentence cleanly without mixing languages in one reply."
+        }
+    }
+}
+
 public enum SttEngine: String, CaseIterable, Identifiable, Sendable {
     case gemini = "gemini"
     case apple = "apple"
@@ -177,6 +201,10 @@ final class PhoneDivePrefs {
     }
     var languages: String {
         didSet { defaults.set(languages, forKey: "languages") }
+    }
+    /// Strict spoken/reply language mode: `.arabic` (default for Arabic demos), `.english`, or `.auto` (no mixing).
+    var languageMode: LanguageMode {
+        didSet { defaults.set(languageMode.rawValue, forKey: "language_mode") }
     }
     var sttEngine: SttEngine {
         didSet { defaults.set(sttEngine.rawValue, forKey: "stt_engine") }
@@ -288,6 +316,7 @@ final class PhoneDivePrefs {
         self.micMode = MicMode(rawValue: d.string(forKey: "mic_mode") ?? "smart") ?? .smart
         self.followUpSeconds = d.object(forKey: "follow_up_sec") as? Int ?? 8
         self.languages = d.string(forKey: "languages") ?? "ar-JO,en-US"
+        self.languageMode = LanguageMode(rawValue: d.string(forKey: "language_mode") ?? "ar") ?? .arabic
         self.sttEngine = SttEngine(rawValue: d.string(forKey: "stt_engine") ?? "gemini") ?? .gemini
         self.sttModel = d.string(forKey: "stt_model") ?? "gemini-transcribe-live-1"
         self.pauseMs = d.object(forKey: "pause_ms") as? Int ?? 1200

@@ -241,6 +241,13 @@ class Executor(private val svc: AgentService) {
             val conn = if (ime != null && ime.currentInputStarted) ime.currentInputConnection else null
             if (conn != null) {
                 when (k) {
+                    "clear", "clear_all" -> {
+                        conn.performContextMenuAction(android.R.id.selectAll)
+                        val now = SystemClock.uptimeMillis()
+                        conn.sendKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DEL, 0))
+                        conn.sendKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_DEL, 0))
+                        return Outcome(true, "cleared field")
+                    }
                     "select_all", "ctrl+a" -> { conn.performContextMenuAction(android.R.id.selectAll); return Outcome(true, "selected all") }
                     "copy", "ctrl+c" -> { conn.performContextMenuAction(android.R.id.copy); return Outcome(true, "copied") }
                     "paste", "ctrl+v" -> { conn.performContextMenuAction(android.R.id.paste); return Outcome(true, "pasted") }
@@ -275,6 +282,13 @@ class Executor(private val svc: AgentService) {
                     conn.sendKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_UP, keyCode, 0))
                     return Outcome(true, "pressed $k")
                 }
+            }
+        }
+        if (k == "clear" || k == "clear_all") {
+            val node = focusedField()
+            if (node != null) {
+                val args = Bundle().apply { putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, "") }
+                if (node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) return Outcome(true, "cleared field")
             }
         }
         if (k == "enter" || k == "search" || k == "go") return enter()
@@ -337,7 +351,13 @@ class Executor(private val svc: AgentService) {
      * and taps the matching visible tab/button locally without burning a second LLM turn!
      */
     private suspend fun open(name: String, thenTapLabel: String? = null): Outcome {
-        val component = svc.apps.find(name) ?: return Outcome(false, "no installed app is called \"$name\"")
+        val component = svc.apps.find(name) ?: run {
+            val suggestions = svc.apps.search(name, limit = 6)
+            val hint = if (suggestions.isNotEmpty())
+                " Closest installed apps: ${suggestions.joinToString(", ")}. Call open with one of those exact names or use list_apps."
+            else " Use list_apps to see installed app names."
+            return Outcome(false, "no installed app matched \"$name\".$hint")
+        }
         if (!svc.apps.launch(component)) return Outcome(false, "could not open \"$name\"")
         if (thenTapLabel.isNullOrBlank()) return Outcome(true, "opened ${component.packageName}")
 

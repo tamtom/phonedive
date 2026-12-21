@@ -48,6 +48,8 @@ class MainActivity : Activity() {
     private lateinit var providerConfig: LinearLayout
     private lateinit var micBar: LinearLayout
     private lateinit var micHint: TextView
+    private lateinit var langBar: LinearLayout
+    private lateinit var langHint: TextView
     private lateinit var pauseBar: LinearLayout
     private lateinit var pauseHint: TextView
     private lateinit var ttsBar: LinearLayout
@@ -189,6 +191,12 @@ class MainActivity : Activity() {
         voiceCard.addView(micBar, lp(bottom = 6))
         micHint = mutedText("")
         voiceCard.addView(micHint, lp(bottom = 14))
+
+        voiceCard.addView(rowLabel("Language"), lp(bottom = 6))
+        langBar = segmentedContainer()
+        voiceCard.addView(langBar, lp(bottom = 6))
+        langHint = mutedText("")
+        voiceCard.addView(langHint, lp(bottom = 14))
 
         voiceCard.addView(rowLabel("Pause that ends your sentence"), lp(bottom = 6))
         pauseBar = segmentedContainer()
@@ -512,6 +520,20 @@ class MainActivity : Activity() {
             "live" -> "Always listening with noise gate"
             "type" -> "Mic muted · tap orb to type"
             else -> "Mic off at rest · tap orb or hold Vol−"
+        }
+
+        langBar.removeAllViews()
+        listOf("ar" to "العربية", "en" to "English", "auto" to "Auto").forEach { (id, label) ->
+            langBar.addView(segmentBtn(label, prefs.languageMode == id) {
+                prefs.languageMode = id
+                AgentService.instance?.applySettings()
+                renderVoiceControls()
+            })
+        }
+        langHint.text = when (prefs.languageMode) {
+            "ar" -> "Arabic only · never switches to English even when you say English app names"
+            "en" -> "English only · never switches to Arabic"
+            else -> "Matches each sentence cleanly without mixing languages in one reply"
         }
 
         pauseBar.removeAllViews()

@@ -67,6 +67,12 @@ class TtsEngine(private val context: Context, private val prefs: Prefs) {
     fun installedEngines(): List<Pair<String, String>> =
         runCatching { sysTts?.engines?.map { it.name to it.label }.orEmpty() }.getOrDefault(emptyList())
 
+    /** Speaks a brief offline system voice cue (0ms, no network) for safety confirmation prompts. */
+    fun speakCue(text: String) {
+        if (text.isBlank()) return
+        main.post { speakSystem(text) }
+    }
+
     fun speak(text: String, force: Boolean = false, after: (() -> Unit)? = null) {
         val mode = prefs.ttsMode
         if ((!force && mode == "off") || text.isBlank()) {

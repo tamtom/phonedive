@@ -336,7 +336,7 @@ final class GeminiLiveClient: LiveSessionClient {
     }
 
     private func buildSetupFrame() -> String {
-        let sys = LivePrompt.systemInstruction(quietAfterActions: prefs.quietAfterActions)
+        let sys = LivePrompt.systemInstruction(quietAfterActions: prefs.quietAfterActions, languageMode: prefs.languageMode)
 
         let tools: [[String: Any]] = [[
             "functionDeclarations": [
@@ -344,6 +344,16 @@ final class GeminiLiveClient: LiveSessionClient {
                     "name": "read_screen",
                     "description": LivePrompt.readScreenDescription,
                     "parameters": ["type": "OBJECT", "properties": [:]]
+                ],
+                [
+                    "name": "list_apps",
+                    "description": LivePrompt.listAppsDescription,
+                    "parameters": [
+                        "type": "OBJECT",
+                        "properties": [
+                            "query": ["type": "STRING", "description": "Optional app name or Arabic alias to search (e.g. 'المسافر' or 'Almusafer')."]
+                        ]
+                    ]
                 ],
                 [
                     "name": "run_commands",
@@ -666,6 +676,13 @@ final class GeminiLiveClient: LiveSessionClient {
                     } else {
                         resultText = "Screen not available (connect Phone Control first)."
                     }
+                case "list_apps":
+                    let q = args["query"] as? String ?? ""
+                    let matches = AppCatalog.searchNames(query: q, limit: 15)
+                    let canon = q.isEmpty ? "" : AppCatalog.canonicalSearchName(for: q)
+                    resultText = matches.isEmpty
+                        ? "No catalog match for \"\(q)\". Try calling `open \"\(canon.isEmpty ? q : canon)\"` directly."
+                        : "Matching canonical app names: \(matches.joined(separator: ", ")). Use `open \"ExactName\"`."
                 case "phone_brain":
                     let src = args["source"] as? String ?? "clipboard"
                     resultText = src == "otp"
@@ -875,8 +892,9 @@ final class GeminiLiveClient: LiveSessionClient {
     }
 
     private func requestConfirmation(risk: String) async -> Bool {
-        if risk == approvedRisk && Date() < approvedUntil { return true }
-        let arabic = Words.hasArabic(userTurn)
+        let riskCategory = SafetyGuard.category(for: risk)
+        if riskCategory == approvedRisk && Date() < approvedUntil { return true }
+        let arabic = prefs.languageMode == .arabic || (prefs.languageMode == .auto && Words.hasArabic(userTurn))
         let question = risk.hasPrefix("!")
             ? Prompt.confirmQuestion(arabic: arabic, what: String(risk.dropFirst()))
             : Prompt.riskyTap(arabic: arabic, label: risk)
@@ -894,8 +912,8 @@ final class GeminiLiveClient: LiveSessionClient {
         awaitingConfirm = false
         lastActivityAt = Date()
         if approved {
-            approvedRisk = risk
-            approvedUntil = Date().addingTimeInterval(20)
+            approvedRisk = riskCategory
+            approvedUntil = Date().addingTimeInterval(25)
         }
         return approved
     }

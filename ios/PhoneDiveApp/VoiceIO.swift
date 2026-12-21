@@ -331,6 +331,7 @@ final class SpeechTranscriber {
         ws.resume()
 
         // Manual activity detection so PhoneDive enforces the user's exact pauseMs (default 1.2s)!
+        let vocab = Array(Set(AppCatalog.entries.map(\.canonical) + AppCatalog.searchAliases.map(\.canonical))).sorted()
         let setup: [String: Any] = [
             "setup": [
                 "model": "models/\(model)",
@@ -338,7 +339,9 @@ final class SpeechTranscriber {
                 "realtimeInputConfig": [
                     "automaticActivityDetection": ["disabled": true]
                 ],
-                "inputAudioTranscription": [:]
+                "inputAudioTranscription": [
+                    "customVocabulary": vocab
+                ]
             ]
         ]
         sendRaw(setup, on: ws)
@@ -444,7 +447,11 @@ final class SpeechTranscriber {
     // MARK: - Apple On-Device Speech Fallback (`SFSpeechRecognizer`)
 
     private func startAppleSpeech() {
-        let localeId = prefs.languageList.first ?? "ar-SA"
+        let localeId: String = switch prefs.languageMode {
+        case .arabic: "ar-SA"
+        case .english: "en-US"
+        case .auto: prefs.languageList.first ?? "ar-SA"
+        }
         guard let recognizer = SFSpeechRecognizer(locale: Locale(identifier: localeId)) ?? SFSpeechRecognizer(locale: Locale(identifier: "en-US")),
               recognizer.isAvailable else {
             onError?("Speech recognizer unavailable")
@@ -603,6 +610,14 @@ final class SpeechSpeaker: NSObject, AVSpeechSynthesizerDelegate {
         self.prefs = prefs
         super.init()
         synth.delegate = self
+    }
+
+    /// Speaks a brief local system cue (0ms offline, never touches AVAudioSession category so Live mic stays uninterrupted).
+    func speakCue(_ text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if synth.isSpeaking { synth.stopSpeaking(at: .immediate) }
+        speakSystem(trimmed)
     }
 
     func speak(_ text: String, force: Bool = false) {

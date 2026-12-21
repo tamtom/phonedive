@@ -216,7 +216,11 @@ class Agent(private val svc: AgentService) {
 
     /** Main entry point for spoken, typed, assistant, widget, and text-selection requests. */
     fun handle(text: String) {
-        userArabic = Words.hasArabic(text)
+        userArabic = when (prefs.languageMode) {
+            "ar" -> true
+            "en" -> false
+            else -> Words.hasArabic(text)
+        }
         val trimmed = text.trim()
         if (trimmed.isEmpty()) return
         svc.overlay.hideAnswer()
@@ -375,7 +379,7 @@ class Agent(private val svc: AgentService) {
 
     fun warm() {
         planner = makePlanner()
-        scope.launch(Dispatchers.IO) { planner?.warm(Prompt.SYSTEM) }
+        scope.launch(Dispatchers.IO) { planner?.warm(Prompt.systemPrompt(prefs.languageMode)) }
     }
 
     private fun restState(): AgentState = when {
@@ -643,7 +647,7 @@ class Agent(private val svc: AgentService) {
         val producer = launch(Dispatchers.IO) {
             val splitter = LineSplitter()
             try {
-                p.stream(Turn(task.id, Prompt.SYSTEM, Prompt.turn(task, obs, n, appNote), obs.image)) { chunk ->
+                p.stream(Turn(task.id, Prompt.systemPrompt(prefs.languageMode), Prompt.turn(task, obs, n, appNote), obs.image)) { chunk ->
                     if (tFirstText == 0L) tFirstText = SystemClock.uptimeMillis()
                     splitter.feed(chunk).forEach { lines.trySend(it) }
                 }
@@ -928,6 +932,19 @@ object Safety {
         "com.google.android.gm", "com.instagram.android", "com.facebook.orca", "com.twitter.android",
         "com.snapchat.android", "com.linkedin.android", "com.microsoft.teams", "com.slack"
     )
+
+    fun category(risk: String): String {
+        val n = Words.norm(risk)
+        return when {
+            listOf("delete", "remove", "erase", "uninstall", "حذف", "احذف", "امسح", "مسح").any { it in n } -> "delete"
+            listOf("send", "ارسال", "ارسل", "ابعث", "ابعت").any { it in n } -> "send"
+            listOf("pay", "buy", "purchase", "checkout", "order", "transfer", "دفع", "ادفع", "شراء", "اشتري", "تحويل", "طلب").any { it in n } -> "pay"
+            listOf("post", "publish", "share", "نشر", "انشر", "مشاركه", "شارك").any { it in n } -> "post"
+            listOf("install", "download", "تثبيت", "تنزيل", "نزل").any { it in n } -> "install"
+            listOf("call", "اتصل").any { it in n } -> "call"
+            else -> n
+        }
+    }
 
     fun risk(cmd: Cmd, obs: Observation, svc: AgentService): String? {
         if (obs.sensitiveSystemDialog) return if (svc.agent.userArabic) "!التحكم بنافذة صلاحيات النظام" else "!Interact with system permission dialog"

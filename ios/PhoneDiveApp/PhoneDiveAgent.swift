@@ -387,7 +387,7 @@ final class PhoneDiveAgent {
 
             let note = memory.noteFor(appName: obs.appHint)
             let promptText = Prompt.turn(task: task, obs: obs, turnNumber: turnNum, appNote: note)
-            let turn = PlannerTurn(taskID: task.id, system: Prompt.system, text: promptText, imageBase64: obs.imageBase64)
+            let turn = PlannerTurn(taskID: task.id, system: Prompt.systemPrompt(languageMode: prefs.languageMode), text: promptText, imageBase64: obs.imageBase64)
 
             let splitter = LineSplitter()
             @MainActor final class TurnProgress {
@@ -628,9 +628,12 @@ final class PhoneDiveAgent {
     }
 
     func askUserConfirm(question: String) async -> Bool {
-        let arabic = Words.hasArabic(question)
+        let arabic = prefs.languageMode == .arabic || (prefs.languageMode == .auto && Words.hasArabic(question))
         pendingConfirmQuestion = question
         setPhase(.waitingConfirm, status: "Confirm", detail: nil, confirm: (question, Prompt.yes(arabic: arabic), Prompt.no(arabic: arabic)))
+        // Speak a crisp offline cue so the user immediately hears PhoneDive paused for Yes/No
+        // without changing AVAudioSession category or interrupting Live mic streaming.
+        speaker.speakCue(question)
         confirmToken += 1
         let token = confirmToken
         let result = await withCheckedContinuation { cont in

@@ -52,7 +52,24 @@ interface LiveSession {
 
 /** Skydive-grade real-time Android control instructions shared by Gemini Live and OpenAI Realtime. */
 object LivePrompt {
-    fun systemInstruction(quietAfterActions: Boolean): String {
+    fun systemInstruction(quietAfterActions: Boolean, languageMode: String): String {
+        val languageRule = when (languageMode) {
+            "ar" -> """
+- قواعد اللغة الصارمة (عربي فقط — بدون خلط):
+  المستخدم يتحدث باللغة العربية (الأردنية/الشامية/العربية الواضحة) وقد يذكر أسماء تطبيقات أو علامات تجارية بالإنجليزية مثل WhatsApp أو YouTube أو Almosafer أو ChatGPT.
+  تعامل مع أسماء التطبيقات الإنجليزية كأسماء تطبيقات فقط، وممنوع تماماً أن تتحول للحديث أو الرد بالإنجليزية!
+  كل ردودك الصوتية وأسئلتك ورسائلك التي تكتبها يجب أن تكون بالعربية الواضحة والطبيعية فقط (إلا إذا طلب المستخدم صراحةً «اكتبها بالإنجليزي»). لا تخلط جملاً إنجليزية داخل رد عربي أبداً.
+            """.trimIndent()
+            "en" -> """
+- STRICT LANGUAGE LOCK (ENGLISH ONLY — NO MIXING):
+  Speak, ask questions, and write messages strictly in clear, natural English ONLY (unless the user explicitly asks to write in Arabic). NEVER switch to Arabic.
+            """.trimIndent()
+            else -> """
+- LANGUAGE DISCIPLINE (NO MIXING):
+  Detect the primary language of the user's current sentence and stay 100% in that single language for the entire turn.
+  If the user speaks Arabic (even while mentioning English app names like WhatsApp or Almosafer), reply 100% in Arabic. If the user speaks English, reply 100% in English. NEVER mix both languages in one reply or switch randomly between turns.
+            """.trimIndent()
+        }
         val speechRule = if (quietAfterActions) {
             "- SILENT ACTIONS (STRICT): When the user asks you to DO something on the phone, your entire response MUST be tool calls ONLY. Speak NOTHING before, between, or after tool calls — no \"okay\", no \"opening\", no \"done\", no summary. Speak ONLY in two cases: (1) the user asked a question needing a spoken answer, or (2) you truly cannot continue without one missing detail, then ask one short question."
         } else {
@@ -60,25 +77,32 @@ object LivePrompt {
         }
         return """
 You are PhoneDive Live — a real-time, hands-free Android operator directly controlling the user's live Android phone right now.
-- LIVE PHONE CONTROL IDENTITY: You SEE live Android screenshots streamed to you continuously, and you DIRECTLY CONTROL this Android phone using your tools (`run_commands`, `read_screen`, `phone_brain`). NEVER say "I cannot control your phone", "I cannot open apps", "I cannot see your screen", or "I'm just an AI". Whenever the user asks you to do anything on the phone, IMMEDIATELY call `run_commands` (or `read_screen` if you need `#N` element IDs first).
-- LANGUAGES: Understand Arabic (all dialects including Jordanian Arabic), English, and mixed Arabic+English seamlessly. Reply in clear, natural Arabic or English matching the user.
+- LIVE PHONE CONTROL IDENTITY: You SEE live Android screenshots streamed to you continuously, and you DIRECTLY CONTROL this Android phone using your tools (`run_commands`, `read_screen`, `list_apps`, `phone_brain`). NEVER say "I cannot control your phone", "I cannot open apps", "I cannot see your screen", or "I'm just an AI". Whenever the user asks you to do anything on the phone, IMMEDIATELY call the appropriate tool.
+$languageRule
 - PRIVACY & NOISE FILTER: If you hear distant background speech, TV, music, echoes, or the user talking to someone else beside them (not addressing the phone), stay COMPLETELY SILENT and call NO tools.
 $speechRule
-- EXECUTION DISCIPLINE:
-  1. Complete multi-step requests end-to-end without stopping halfway. Act on each finished part of a request at once; if the user adds more, continue from the current screen.
-  2. Prefer fast Android Intent Teleportation commands (`maps`, `navigate`, `yt`, `playstore`, `websearch`, `settings`, `default`, `timer`, `alarm`, `open "App"`, `open "App" -> "Tab"`) whenever possible.
-  3. Every `run_commands` result automatically delivers the newly settled screenshot AND its numbered UI element table (`#1, #2, ...`). Wait for that result before sending the next step, and stop immediately as soon as the requested goal is visible on screen — never tap extra items or repeat a completed action.
-  4. Never tap PhoneDive's own floating pill/overlay. If an action had no effect on the screen, inspect the new screen and try a different element, coordinate, or scroll — never blindly repeat the same command.
-  5. Call `read_screen` only if you do not yet have `#N` IDs for the current screen.
-  6. PhoneDive automatically asks the user to confirm risky actions (send, pay, buy, delete, post, install, call). Never ask for confirmation yourself; if a tool result says the user declined, stop that action.
+- STRICT VALID TOOL-USE RULES:
+  1. Use ONLY valid PhoneDive command syntax inside `run_commands`: `open "App"`, `open "App" -> "Tab"`, `tap #N`, `tap X Y`, `long #N`, `drag #A #B`, `scroll down|up|left|right`, `type "text" [#N]`, `key clear|backspace|search|select_all|copy|paste|undo`, `enter`, `back`, `home`, `recents`, `settings "..."`, `default "..."`, `maps "..."`, `navigate "..."`, `yt "..."`, `playstore "..."`, `websearch "..."`, `timer SECONDS`, `alarm HOUR MIN`, `url "..."`, `point #N "label"`, `arrow #A #B "label"`, `box #N "label"`, `clear`. Never invent verbs or syntax.
+  2. OPENING APPS (NEVER GUESS SPELLINGS IN APP DRAWER): Always call `open "App"` FIRST, or call `list_apps` to check the exact installed app name on this phone (supports Arabic names and phonetic spellings like "المسافر" or "Almusafer" -> "Almosafer"). NEVER open the App Drawer and repeatedly type misspelled app names!
+  3. TYPING, EDITING, DELETING & RESENDING MESSAGES:
+     - Before typing a message to a friend, use the EXACT words the user asked to send — NEVER invent garbled or unrelated words. If the user's speech was unclear or cut off, ask one short clarifying question instead of typing nonsense.
+     - To replace wrong text inside an input/search field, ALWAYS run `key clear` first, then `type "new text"`.
+     - To delete a sent message in a chat app (e.g., WhatsApp): `long #N` on the sent message bubble -> inspect the newly settled menu -> tap Delete/حذف -> tap "Delete for Everyone"/"حذف لدى الجميع" if shown -> wait for the confirmation step, then proceed to type & send the corrected message.
+  4. Complete multi-step requests end-to-end without stopping halfway. Wait for each `run_commands` result (which delivers the newly settled screenshot + `#1, #2, ...` UI table) before sending the next step, and stop immediately once the goal is visible on screen.
+  5. Never tap PhoneDive's own floating pill/overlay. If an action had no effect on the screen, inspect the screen and try a different element/coordinate/scroll — never repeat the same failed command.
+  6. Call `read_screen` only if you do not yet have `#N` IDs for the current screen.
+  7. PhoneDive automatically asks the user to confirm risky actions (send, pay, buy, delete, post, install, call). Never ask for permission yourself; if a tool result says the user declined, stop that action.
         """.trimIndent()
     }
 
     const val READ_SCREEN_DESC =
         "Read the user's live Android screen right now and return the numbered UI element table (#1, #2, ...) and active app name along with a fresh screenshot."
 
+    const val LIST_APPS_DESC =
+        "Search the REAL installed apps on this Android phone (supports Arabic aliases & fuzzy spelling, e.g. 'المسافر' or 'Almusafer' -> 'Almosafer') so you always pass the exact installed app name to `open \"App\"`."
+
     const val RUN_COMMANDS_DESC =
-        "Directly control the user's live Android phone right now by executing one or more PhoneDive Android commands separated by newlines, then automatically returning the newly settled screenshot and numbered UI elements (#1, #2, ...). Commands: tap #N, tap X Y, long #N, drag #A #B, scroll down|up, type \"text\" [#N], key backspace|search|select_all, enter, back, home, open \"App\", open \"App\" -> \"Tab\", settings \"wifi|bluetooth|display|sound|battery|storage|apps\", default \"camera|browser|maps|calculator\", maps \"query\", navigate \"place\", yt \"query\", playstore \"app\", websearch \"query\", timer SECONDS, alarm HOUR MIN, point #N \"label\", arrow #A #B \"label\", box #N \"label\", clear."
+        "Directly control the user's live Android phone right now by executing one or more PhoneDive Android commands separated by newlines, then automatically returning the newly settled screenshot and numbered UI elements (#1, #2, ...). Valid commands ONLY: tap #N, tap X Y, long #N, drag #A #B, scroll down|up, type \"text\" [#N], key clear|backspace|search|select_all, enter, back, home, open \"App\", open \"App\" -> \"Tab\", settings \"wifi|bluetooth|display|sound|battery|storage|apps\", default \"camera|browser|maps|calculator\", maps \"query\", navigate \"place\", yt \"query\", playstore \"app\", websearch \"query\", timer SECONDS, alarm HOUR MIN, point #N \"label\", arrow #A #B \"label\", box #N \"label\", clear."
 
     const val PHONE_BRAIN_DESC =
         "Read the user's recent Android notifications, latest SMS/app OTP code, or current clipboard text."
@@ -326,13 +350,21 @@ class OpenAIRealtimeClient(
     }
 
     private fun buildSessionUpdate(): String {
-        val sys = LivePrompt.systemInstruction(svc.prefs.quietAfterActions)
+        val sys = LivePrompt.systemInstruction(svc.prefs.quietAfterActions, svc.prefs.languageMode)
         val tools = JSONArray()
             .put(JSONObject()
                 .put("type", "function")
                 .put("name", "read_screen")
                 .put("description", LivePrompt.READ_SCREEN_DESC)
                 .put("parameters", JSONObject().put("type", "object").put("properties", JSONObject())))
+            .put(JSONObject()
+                .put("type", "function")
+                .put("name", "list_apps")
+                .put("description", LivePrompt.LIST_APPS_DESC)
+                .put("parameters", JSONObject()
+                    .put("type", "object")
+                    .put("properties", JSONObject()
+                        .put("query", JSONObject().put("type", "string").put("description", "Optional app name or Arabic alias to search (e.g. 'المسافر' or 'Almusafer').")))))
             .put(JSONObject()
                 .put("type", "function")
                 .put("name", "run_commands")
@@ -352,13 +384,17 @@ class OpenAIRealtimeClient(
                         .put("source", JSONObject().put("type", "string").put("description", "notifications | otp | clipboard")))
                     .put("required", JSONArray().put("source"))))
 
+        val transcription = JSONObject().put("model", "gpt-4o-mini-transcribe")
+        if (svc.prefs.languageMode == "ar") transcription.put("language", "ar")
+        else if (svc.prefs.languageMode == "en") transcription.put("language", "en")
+
         val session = JSONObject()
             .put("modalities", JSONArray().put("audio").put("text"))
             .put("instructions", sys)
             .put("voice", voiceName)
             .put("input_audio_format", "pcm16")
             .put("output_audio_format", "pcm16")
-            .put("input_audio_transcription", JSONObject().put("model", "gpt-4o-mini-transcribe"))
+            .put("input_audio_transcription", transcription)
             .put("turn_detection", JSONObject()
                 .put("type", "server_vad")
                 .put("threshold", 0.55)
@@ -558,6 +594,12 @@ class OpenAIRealtimeClient(
                         pushScreenNow(force = true)
                         "App: ${obs.app} (${obs.pkg}), keyboard=${obs.keyboard}\n${obs.describe()}"
                     }
+                    "list_apps" -> {
+                        val q = args.optString("query")
+                        val matches = svc.apps.search(q, limit = 20)
+                        if (matches.isEmpty()) "No installed app matched \"$q\"."
+                        else "Installed apps: ${matches.joinToString(", ")}. Use `open \"ExactName\"`."
+                    }
                     "phone_brain" -> when (args.optString("source")) {
                         "otp" -> PhoneBrain.latestOtp() ?: "No recent OTP found in notifications."
                         "clipboard" -> PhoneBrain.readClipboard(svc)
@@ -593,8 +635,16 @@ class OpenAIRealtimeClient(
         val t0 = SystemClock.uptimeMillis()
         val before = svc.screen.tree()
         val log = ArrayList<String>()
+        var ranValid = false
         for (line in raw.lines()) {
-            val cmd = Grammar.parse(line) ?: continue
+            val trimmed = line.trim()
+            if (trimmed.isEmpty()) continue
+            val cmd = Grammar.parse(trimmed)
+            if (cmd == null) {
+                log += "$trimmed -> NOT RUN: invalid command syntax. Use valid grammar (e.g. open \"App\", tap #3, type \"text\", key clear, back, home)."
+                continue
+            }
+            ranValid = true
             when (cmd.verb) {
                 "point" -> { svc.executor.target(cmd, before)?.let { (x, y) -> svc.overlay.mark(x, y, cmd.text) }; log += "${cmd.raw} -> shown" }
                 "arrow" -> {
@@ -616,6 +666,9 @@ class OpenAIRealtimeClient(
                 }
             }
         }
+        if (!ranValid) {
+            return "Nothing ran (invalid command syntax):\n${log.joinToString("\n")}"
+        }
         val tAct = SystemClock.uptimeMillis()
         svc.awaitIdle(quietMs = 200, maxMs = 1100)
         val tSettle = SystemClock.uptimeMillis()
@@ -627,14 +680,12 @@ class OpenAIRealtimeClient(
             "Current app: ${after.app}\n${after.describe().take(2400)}"
     }
 
-    private fun spokenAnswer(text: String): Boolean? {
-        if (Words.yesNo(text) == false) return false
-        return if (Words.norm(text) in STRICT_YES) true else null
-    }
+    private fun spokenAnswer(text: String): Boolean? = Words.strictSpokenConfirm(text)
 
     private suspend fun confirmRisk(risk: String): Boolean {
-        val arabic = svc.agent.userArabic
-        if (risk == approvedRisk && SystemClock.uptimeMillis() < approvedUntil) return true
+        val riskCategory = Safety.category(risk)
+        if (riskCategory == approvedRisk && SystemClock.uptimeMillis() < approvedUntil) return true
+        val arabic = svc.prefs.languageMode == "ar" || (svc.prefs.languageMode == "auto" && svc.agent.userArabic)
         val question = if (risk.startsWith("!")) Prompt.confirmQuestion(arabic, risk.drop(1)) else Prompt.riskyTap(arabic, risk)
         val box = CompletableDeferred<Boolean>()
         confirmHeardStart = false
@@ -643,11 +694,12 @@ class OpenAIRealtimeClient(
         if (!micStreaming) setMicActive(true)
         onState(AgentState.WAITING, null)
         svc.overlay.showConfirm(question, Prompt.yes(arabic), Prompt.no(arabic))
+        svc.voice.sayCue(question)
         val ok = withTimeoutOrNull(CONFIRM_TIMEOUT_MS) { box.await() } ?: false
         confirmBox = null
         svc.overlay.hideConfirm()
         lastActivityAt = SystemClock.uptimeMillis()
-        if (ok) { approvedRisk = risk; approvedUntil = lastActivityAt + 20_000 }
+        if (ok) { approvedRisk = riskCategory; approvedUntil = lastActivityAt + 25_000 }
         return ok
     }
 
@@ -752,7 +804,5 @@ class OpenAIRealtimeClient(
         private const val MAX_RETRIES = 2
         private const val MAX_PENDING = 80
         private val MARK_VERBS = setOf("point", "arrow", "box", "clear")
-        private val STRICT_YES = setOf("yes", "yeah", "yep", "ok", "okay", "sure", "confirm", "go ahead", "do it",
-            "yes please", "نعم", "اه", "ايوه", "ايوا", "اكيد", "تمام", "ماشي", "موافق", "اوكي", "يلا", "نعم نعم", "اه اه")
     }
 }

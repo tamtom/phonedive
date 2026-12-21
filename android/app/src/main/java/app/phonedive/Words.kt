@@ -37,6 +37,25 @@ object Words {
         return null
     }
 
+    private val strictYes = setOf(
+        "yes", "yeah", "yep", "ok", "okay", "sure", "confirm", "go ahead", "do it",
+        "yes please", "send", "send it", "delete", "delete it", "proceed",
+        "نعم", "اه", "ايوه", "ايوا", "اكيد", "تمام", "ماشي", "موافق", "اوكي", "يلا",
+        "نعم نعم", "اه اه", "ابعث", "ابعت", "ابعثها", "ابعتها", "ارسل", "ارسلها",
+        "احذف", "احذفها", "امسح", "امسحها", "حذف", "ارسال", "كمل"
+    )
+
+    /** Strict spoken confirmation for Live mode (negative always wins; accepts short natural confirmations like "اه احذفها" or "yes send it"). */
+    fun strictSpokenConfirm(text: String): Boolean? {
+        val t = norm(text)
+        if (t.isEmpty()) return null
+        if (yesNo(t) == false) return false
+        if (t in strictYes) return true
+        val parts = t.split(' ')
+        if (parts.size <= 4 && parts.firstOrNull() in strictYes) return true
+        return null
+    }
+
     private val resume = setOf("continue", "go on", "resume", "كمل", "كملي", "كمل كمل", "يلا كمل")
     fun isResume(text: String) = norm(text) in resume
 }

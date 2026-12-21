@@ -79,20 +79,163 @@ enum AppCatalog {
         Entry(canonical: "Zoom", bundleID: "us.zoom.videomeetings", aliases: ["zoom", "زوم"])
     ]
 
+    /// Popular regional (MENA/Jordan/Gulf) & global app names mapped from Arabic/phonetic spellings
+    /// to their exact canonical App Store/Spotlight spelling (without guessing unverified bundle IDs).
+    static let searchAliases: [(canonical: String, aliases: [String])] = [
+        ("Almosafer", ["almosafer", "al mosafer", "almusafer", "al musafer", "almosafir", "almusafir", "mosafer", "musafer", "المسافر", "مسافر", "ال مسافر"]),
+        ("Booking", ["booking", "booking.com", "بوكينج", "بوكينق", "بوكنج"]),
+        ("Airbnb", ["airbnb", "air bnb", "اير بي ان بي", "ايربي ان بي"]),
+        ("Noon", ["noon", "نون"]),
+        ("HungerStation", ["hungerstation", "hunger station", "هنقرستيشن", "هنجرستيشن", "هنقر ستيشن"]),
+        ("Jahez", ["jahez", "jahiz", "جاهز"]),
+        ("Tamara", ["tamara", "تمارا"]),
+        ("Tabby", ["tabby", "تابي"]),
+        ("inDrive", ["indrive", "in drive", "ان درايف", "اندرايف"]),
+        ("Waze", ["waze", "ويز"]),
+        ("Emirates", ["emirates", "fly emirates", "طيران الامارات", "الامارات"]),
+        ("Royal Jordanian", ["royal jordanian", "الملكيه", "الملكيه الاردنيه"]),
+        ("flynas", ["flynas", "fly nas", "طيران ناس", "فلاي ناس"]),
+        ("Saudia", ["saudia", "الخطوط السعوديه", "السعوديه"]),
+        ("Aramex", ["aramex", "ارامكس"]),
+        ("Zain", ["zain", "زين"]),
+        ("Orange", ["orange", "اورانج", "اورنج"]),
+        ("Umniah", ["umniah", "امنيه"]),
+        ("Arab Bank", ["arab bank", "البنك العربي", "العربي"]),
+        ("Bank al Etihad", ["bank al etihad", "etihad", "بنك الاتحاد", "الاتحاد"]),
+        ("AlRajhi", ["alrajhi", "al rajhi", "الراجحي", "مصرف الراجحي"]),
+        ("stc pay", ["stc pay", "stcpay", "اس تي سي باي"]),
+        ("Tawakkalna", ["tawakkalna", "توكلنا"]),
+        ("Absher", ["absher", "ابشر"]),
+        ("Sanad", ["sanad", "سند"]),
+        ("OpenSooq", ["opensooq", "open sooq", "السوق المفتوح", "اوبن سوق"]),
+        ("Talabat", ["talabat", "talbat", "طلبات"]),
+        ("Careem", ["careem", "karim", "كريم"]),
+        ("Uber", ["uber", "اوبر"])
+    ]
+
+    /// Phonetic skeleton normalizing Arabic-to-English transliteration differences (`o/u`, `i/e`, `k/c/q`, `ph/f`, spaces).
+    static func phoneticKey(_ raw: String) -> String {
+        let s = Words.norm(raw)
+            .replacingOccurrences(of: "ph", with: "f")
+            .replacingOccurrences(of: " ", with: "")
+            .replacingOccurrences(of: "-", with: "")
+            .replacingOccurrences(of: "_", with: "")
+        var out = ""
+        out.reserveCapacity(s.count)
+        var prev: Character? = nil
+        for ch in s {
+            let mapped: Character
+            switch ch {
+            case "u": mapped = "o"
+            case "e", "y": mapped = "i"
+            case "c", "q": mapped = "k"
+            case "z": mapped = "s"
+            default: mapped = ch
+            }
+            if mapped != prev {
+                out.append(mapped)
+                prev = mapped
+            }
+        }
+        return out
+    }
+
+    static func editDistance(_ a: String, _ b: String) -> Int {
+        let s = Array(a), t = Array(b)
+        if s.isEmpty { return t.count }
+        if t.isEmpty { return s.count }
+        var prev = Array(0...t.count)
+        var curr = Array(repeating: 0, count: t.count + 1)
+        for i in 1...s.count {
+            curr[0] = i
+            for j in 1...t.count {
+                let cost = s[i - 1] == t[j - 1] ? 0 : 1
+                curr[j] = min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost)
+            }
+            swap(&prev, &curr)
+        }
+        return prev[t.count]
+    }
+
+    private static func fuzzyMatches(_ query: String, _ target: String) -> Bool {
+        let nq = Words.norm(query)
+        let nt = Words.norm(target)
+        guard !nq.isEmpty, !nt.isEmpty else { return false }
+        if nq == nt { return true }
+        let pq = phoneticKey(nq), pt = phoneticKey(nt)
+        if pq == pt { return true }
+        if pq.count >= 4 && pt.count >= 4 {
+            let dist = editDistance(pq, pt)
+            let maxDist = pq.count >= 7 ? 2 : 1
+            if dist <= maxDist { return true }
+        }
+        return false
+    }
+
     static func resolveBundleID(for spokenName: String) -> String? {
         let trimmed = spokenName.trimmingCharacters(in: .whitespacesAndNewlines)
         // Allow direct bundle IDs like "com.apple.Maps"
         if trimmed.contains(".") && !trimmed.contains(" ") { return trimmed }
         let norm = Words.norm(trimmed)
+        guard !norm.isEmpty else { return nil }
         if let exact = entries.first(where: { Words.norm($0.canonical) == norm || $0.aliases.contains(norm) }) {
             return exact.bundleID
         }
-        if let partial = entries.first(where: {
-            Words.norm($0.canonical).contains(norm) || $0.aliases.contains(where: { $0.contains(norm) || norm.contains($0) })
+        if let fuzzy = entries.first(where: {
+            fuzzyMatches(norm, $0.canonical) || $0.aliases.contains(where: { fuzzyMatches(norm, $0) })
+        }) {
+            return fuzzy.bundleID
+        }
+        if norm.count >= 3, let partial = entries.first(where: {
+            Words.norm($0.canonical).contains(norm) || $0.aliases.contains(where: { $0.count >= 3 && ($0.contains(norm) || norm.contains($0)) })
         }) {
             return partial.bundleID
         }
         return nil
+    }
+
+    /// Maps Arabic or phonetically misspelled app names (e.g. "المسافر", "Almusafer", "Al Mosafer")
+    /// to their canonical App Store / Spotlight spelling ("Almosafer") before typing into Spotlight.
+    static func canonicalSearchName(for spokenName: String) -> String {
+        let trimmed = spokenName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let norm = Words.norm(trimmed)
+        guard !norm.isEmpty else { return trimmed }
+        if let entry = entries.first(where: {
+            Words.norm($0.canonical) == norm || $0.aliases.contains(norm)
+                || fuzzyMatches(norm, $0.canonical) || $0.aliases.contains(where: { fuzzyMatches(norm, $0) })
+        }) {
+            return entry.canonical
+        }
+        if let alias = searchAliases.first(where: {
+            Words.norm($0.canonical) == norm || $0.aliases.contains(norm)
+                || fuzzyMatches(norm, $0.canonical) || $0.aliases.contains(where: { fuzzyMatches(norm, $0) })
+        }) {
+            return alias.canonical
+        }
+        return trimmed
+    }
+
+    /// Searches known iOS apps & regional spellings for the `list_apps` tool.
+    static func searchNames(query: String, limit: Int = 15) -> [String] {
+        let allNames = Array(Set(entries.map(\.canonical) + searchAliases.map(\.canonical))).sorted()
+        let q = Words.norm(query)
+        guard !q.isEmpty else { return Array(allNames.prefix(limit)) }
+        let canon = canonicalSearchName(for: query)
+        var scored: [(Int, String)] = []
+        for name in allNames {
+            let nn = Words.norm(name)
+            if name.caseInsensitiveCompare(canon) == .orderedSame {
+                scored.append((0, name))
+            } else if nn.hasPrefix(q) || nn.contains(q) {
+                scored.append((1, name))
+            } else if fuzzyMatches(q, name) {
+                scored.append((2, name))
+            } else {
+                let d = editDistance(phoneticKey(q), phoneticKey(name))
+                if d <= 3 { scored.append((3 + d, name)) }
+            }
+        }
+        return scored.sorted { $0.0 < $1.0 || ($0.0 == $1.0 && $0.1 < $1.1) }.prefix(limit).map(\.1)
     }
 }
 

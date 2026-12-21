@@ -290,13 +290,20 @@ class GeminiLiveClient(
     }
 
     private fun buildSetupFrame(): String {
-        val sys = LivePrompt.systemInstruction(svc.prefs.quietAfterActions)
+        val sys = LivePrompt.systemInstruction(svc.prefs.quietAfterActions, svc.prefs.languageMode)
 
         val tools = JSONArray().put(JSONObject().put("functionDeclarations", JSONArray()
             .put(JSONObject()
                 .put("name", "read_screen")
                 .put("description", LivePrompt.READ_SCREEN_DESC)
                 .put("parameters", JSONObject().put("type", "OBJECT").put("properties", JSONObject())))
+            .put(JSONObject()
+                .put("name", "list_apps")
+                .put("description", LivePrompt.LIST_APPS_DESC)
+                .put("parameters", JSONObject()
+                    .put("type", "OBJECT")
+                    .put("properties", JSONObject()
+                        .put("query", JSONObject().put("type", "STRING").put("description", "Optional app name or Arabic alias to search (e.g. 'المسافر' or 'Almusafer').")))))
             .put(JSONObject()
                 .put("name", "run_commands")
                 .put("description", LivePrompt.RUN_COMMANDS_DESC)
@@ -531,7 +538,14 @@ class GeminiLiveClient(
                     val resultText = when (name) {
                         "read_screen" -> {
                             val obs = svc.screen.tree()
+                            pushScreenNow(force = true)
                             "App: ${obs.app} (${obs.pkg}), keyboard=${obs.keyboard}\n${obs.describe()}"
+                        }
+                        "list_apps" -> {
+                            val q = args.optString("query")
+                            val matches = svc.apps.search(q, limit = 20)
+                            if (matches.isEmpty()) "No installed app matched \"$q\"."
+                            else "Installed apps: ${matches.joinToString(", ")}. Use `open \"ExactName\"`."
                         }
                         "phone_brain" -> when (args.optString("source")) {
                             "otp" -> PhoneBrain.latestOtp() ?: "No recent OTP found in notifications."
@@ -565,8 +579,16 @@ class GeminiLiveClient(
         val t0 = SystemClock.uptimeMillis()
         val before = svc.screen.tree()
         val log = ArrayList<String>()
+        var ranValid = false
         for (line in raw.lines()) {
-            val cmd = Grammar.parse(line) ?: continue
+            val trimmed = line.trim()
+            if (trimmed.isEmpty()) continue
+            val cmd = Grammar.parse(trimmed)
+            if (cmd == null) {
+                log += "$trimmed -> NOT RUN: invalid command syntax. Use valid grammar (e.g. open \"App\", tap #3, type \"text\", key clear, back, home)."
+                continue
+            }
+            ranValid = true
             when (cmd.verb) {
                 "point" -> {
                     svc.executor.target(cmd, before)?.let { (x, y) -> svc.overlay.mark(x, y, cmd.text) }
@@ -594,6 +616,9 @@ class GeminiLiveClient(
                 }
             }
         }
+        if (!ranValid) {
+            return "Nothing ran (invalid command syntax):\n${log.joinToString("\n")}"
+        }
         val tAct = SystemClock.uptimeMillis()
         svc.awaitIdle(quietMs = 200, maxMs = 1100)
         val tSettle = SystemClock.uptimeMillis()
@@ -609,16 +634,14 @@ class GeminiLiveClient(
      * A spoken "no" in any form declines. A spoken "yes" must be the full utterance and a clear yes word.
      * Words such as "install" or "send" do not count, because they are also in the request.
      */
-    private fun spokenAnswer(text: String): Boolean? {
-        if (Words.yesNo(text) == false) return false
-        return if (Words.norm(text) in STRICT_YES) true else null
-    }
+    private fun spokenAnswer(text: String): Boolean? = Words.strictSpokenConfirm(text)
 
     /** The phone asks the user. The answer is a tap on the card or a spoken yes or no. No answer means no. */
     private suspend fun confirmRisk(risk: String): Boolean {
-        val arabic = svc.agent.userArabic
-        // The model can send the same action again after the user said yes. Do not ask two times.
-        if (risk == approvedRisk && SystemClock.uptimeMillis() < approvedUntil) return true
+        val riskCategory = Safety.category(risk)
+        val arabic = svc.prefs.languageMode == "ar" || (svc.prefs.languageMode == "auto" && svc.agent.userArabic)
+        // Multi-step delete/send confirmation dialogs share one 25-second category approval so it doesn't stall 3x in a row.
+        if (riskCategory == approvedRisk && SystemClock.uptimeMillis() < approvedUntil) return true
         val question = if (risk.startsWith("!")) Prompt.confirmQuestion(arabic, risk.drop(1)) else Prompt.riskyTap(arabic, risk)
         L.i(TAG, "live: waiting for user: $question")
         val box = CompletableDeferred<Boolean>()
@@ -628,11 +651,12 @@ class GeminiLiveClient(
         if (!micStreaming) setMicActive(true)
         onState(AgentState.WAITING, null)
         svc.overlay.showConfirm(question, Prompt.yes(arabic), Prompt.no(arabic))
+        svc.voice.sayCue(question)
         val ok = withTimeoutOrNull(CONFIRM_TIMEOUT_MS) { box.await() } ?: false
         confirmBox = null
         svc.overlay.hideConfirm()
         lastActivityAt = SystemClock.uptimeMillis()
-        if (ok) { approvedRisk = risk; approvedUntil = lastActivityAt + 20_000 }
+        if (ok) { approvedRisk = riskCategory; approvedUntil = lastActivityAt + 25_000 }
         L.i(TAG, "live: user answered: ${if (ok) "yes" else "no"}")
         return ok
     }
@@ -756,7 +780,5 @@ class GeminiLiveClient(
         private const val MAX_PENDING = 80
         private val SILENT_FRAME_PCM = Base64.encodeToString(ByteArray(3200), Base64.NO_WRAP)
         private val MARK_VERBS = setOf("point", "arrow", "box", "clear")
-        private val STRICT_YES = setOf("yes", "yeah", "yep", "ok", "okay", "sure", "confirm", "go ahead", "do it",
-            "yes please", "نعم", "اه", "ايوه", "ايوا", "اكيد", "تمام", "ماشي", "موافق", "اوكي", "يلا", "نعم نعم", "اه اه")
     }
 }

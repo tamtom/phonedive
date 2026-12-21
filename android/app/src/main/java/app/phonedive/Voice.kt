@@ -153,6 +153,11 @@ class Voice(private val context: Context, private val prefs: Prefs, private val 
         }
     }
 
+    /** Plays a short offline confirmation cue without closing Live's active microphone. */
+    fun sayCue(text: String) {
+        onMain { tts.speakCue(text) }
+    }
+
     fun quiet() { onMain { tts.stop() } }
 
     private fun create() {
@@ -165,18 +170,26 @@ class Voice(private val context: Context, private val prefs: Prefs, private val 
 
     private fun intent() = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
         putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-        putExtra(RecognizerIntent.EXTRA_LANGUAGE, prefs.language)
+        val primaryLang = when (prefs.languageMode) {
+            "ar" -> prefs.languageList.firstOrNull { it.startsWith("ar", ignoreCase = true) } ?: "ar-JO"
+            "en" -> prefs.languageList.firstOrNull { it.startsWith("en", ignoreCase = true) } ?: "en-US"
+            else -> prefs.language
+        }
+        putExtra(RecognizerIntent.EXTRA_LANGUAGE, primaryLang)
         putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
         putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
         putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, onDevice)
         putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, context.packageName)
-        val langs = ArrayList(prefs.languageList)
-        putExtra("android.speech.extra.EXTRA_ADDITIONAL_LANGUAGES", langs.drop(1).toTypedArray())
-        if (Build.VERSION.SDK_INT >= 34 && langs.size > 1) {
-            putExtra(RecognizerIntent.EXTRA_ENABLE_LANGUAGE_DETECTION, true)
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE_DETECTION_ALLOWED_LANGUAGES, langs)
-            putExtra(RecognizerIntent.EXTRA_ENABLE_LANGUAGE_SWITCH, RecognizerIntent.LANGUAGE_SWITCH_QUICK_RESPONSE)
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE_SWITCH_ALLOWED_LANGUAGES, langs)
+        // Only enable multi-language switching in Auto mode; Arabic/English locks prevent random language flips!
+        if (prefs.languageMode == "auto") {
+            val langs = ArrayList(prefs.languageList)
+            putExtra("android.speech.extra.EXTRA_ADDITIONAL_LANGUAGES", langs.drop(1).toTypedArray())
+            if (Build.VERSION.SDK_INT >= 34 && langs.size > 1) {
+                putExtra(RecognizerIntent.EXTRA_ENABLE_LANGUAGE_DETECTION, true)
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE_DETECTION_ALLOWED_LANGUAGES, langs)
+                putExtra(RecognizerIntent.EXTRA_ENABLE_LANGUAGE_SWITCH, RecognizerIntent.LANGUAGE_SWITCH_QUICK_RESPONSE)
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE_SWITCH_ALLOWED_LANGUAGES, langs)
+            }
         }
     }
 

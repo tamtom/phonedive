@@ -553,6 +553,19 @@ struct ContentView: View {
 
                 Divider().overlay(strokeSubtle)
 
+                Text("Language").font(.caption.weight(.semibold)).foregroundStyle(textPrimary)
+                HStack(spacing: 8) {
+                    ForEach(LanguageMode.allCases) { mode in
+                        chipButton(mode.title, selected: agent.prefs.languageMode == mode) {
+                            agent.prefs.languageMode = mode
+                            agent.applySettingsIfActive()
+                        }
+                    }
+                }
+                Text(agent.prefs.languageMode.hint).font(.caption2).foregroundStyle(textMuted)
+
+                Divider().overlay(strokeSubtle)
+
                 Text("Pause That Ends Your Sentence").font(.caption.weight(.semibold)).foregroundStyle(textPrimary)
                 HStack(spacing: 8) {
                     ForEach([800, 1200, 1800, 2500], id: \.self) { ms in

@@ -319,9 +319,10 @@ class AgentService : AccessibilityService(), Voice.Listener {
 
     private val debug = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
-            val relisten = intent.hasExtra("provider") || intent.hasExtra("mic_mode") || intent.hasExtra("live_model") || intent.hasExtra("openai_realtime_model")
+            val relisten = intent.hasExtra("provider") || intent.hasExtra("mic_mode") || intent.hasExtra("live_model") || intent.hasExtra("openai_realtime_model") || intent.hasExtra("language_mode")
             intent.getStringExtra("provider")?.let { prefs.provider = it }
             intent.getStringExtra("mic_mode")?.let { prefs.micMode = it }
+            intent.getStringExtra("language_mode")?.let { prefs.languageMode = it }
             intent.getStringExtra("live_model")?.let { prefs.geminiLiveModel = it }
             intent.getStringExtra("openai_realtime_model")?.let { prefs.openaiRealtimeModel = it }
             intent.getStringExtra("chatgpt_effort")?.let { prefs.setChatGptEffort(prefs.chatGptModel, it) }

@@ -817,16 +817,19 @@ final class PhoneController {
     }
 
     func openApp(named appName: String) async -> ActionOutcome {
-        if let bundle = AppCatalog.resolveBundleID(for: appName), launcher.isAvailable {
+        let searchName = AppCatalog.canonicalSearchName(for: appName)
+        if let bundle = AppCatalog.resolveBundleID(for: appName) ?? AppCatalog.resolveBundleID(for: searchName),
+           launcher.isAvailable {
             let res = await launcher.launch(bundleID: bundle)
             if res.ok {
-                activeAppHint = appName
+                activeAppHint = searchName
                 return ActionOutcome(ok: true, note: res.note)
             }
         }
-        // Fallback: Spotlight search via Home + Swipe down + type + Return
+        // Smart Spotlight search: clear old text, type canonical spelling, verify Spotlight results via OCR
+        // before launching so a typo never opens Safari Web Search or loops repeatedly!
         guard let session, let frame = latestFrame else {
-            return ActionOutcome(ok: false, note: "Could not open \(appName) — connect phone control first")
+            return ActionOutcome(ok: false, note: "Could not open \(searchName) — connect phone control first")
         }
         do {
             try await session.command(.buttonTap(.home))
@@ -840,11 +843,69 @@ final class PhoneController {
                 durationMs: 220
             )
             try? await Task.sleep(for: .milliseconds(380))
-            try await typeText(session: session, text: appName)
-            try? await Task.sleep(for: .milliseconds(250))
+            // Always clear any leftover Spotlight query before typing!
+            try await sendSpecialKey(session: session, name: "clear")
+            try? await Task.sleep(for: .milliseconds(80))
+            try await typeText(session: session, text: searchName)
+            try? await Task.sleep(for: .milliseconds(550))
+
+            if let obs = await observe(includeImage: false, annotateSoM: false) {
+                let normTarget = Words.norm(searchName)
+                let pkTarget = AppCatalog.phoneticKey(searchName)
+                // Look for an actual app result in the upper half of Spotlight (below search bar y~70..140, above keyboard y~600)
+                let resultCandidates = obs.elements.filter { el in
+                    el.gridY >= 145 && el.gridY <= 560 && !el.label.trimmingCharacters(in: .whitespaces).isEmpty
+                }
+                let isWebOnly = { (lbl: String) -> Bool in
+                    let l = lbl.lowercased()
+                    return l.contains("search web") || l.contains("search app store") || l.contains("بحث في الويب") || l.contains("siri")
+                }
+                if let hit = resultCandidates.first(where: { el in
+                    guard !isWebOnly(el.label) else { return false }
+                    let nl = Words.norm(el.label)
+                    return nl == normTarget || nl.contains(normTarget) || normTarget.contains(nl)
+                        || AppCatalog.phoneticKey(el.label) == pkTarget
+                        || (pkTarget.count >= 4 && AppCatalog.editDistance(AppCatalog.phoneticKey(el.label), pkTarget) <= 2)
+                }) {
+                    try await session.command(.tap(TargetPixelPoint(
+                        x: Double(hit.gridX.clamped(to: 10...990)) / 1000.0 * w,
+                        y: Double(hit.gridY.clamped(to: 50...950)) / 1000.0 * h
+                    )))
+                    activeAppHint = hit.label
+                    return ActionOutcome(ok: true, note: "opened \"\(hit.label)\" via Spotlight")
+                }
+
+                // If the full name had no matching result (possible spelling drift), retry ONCE with a 4-char prefix!
+                if searchName.count >= 5 {
+                    let prefix = String(searchName.prefix(4))
+                    try await sendSpecialKey(session: session, name: "clear")
+                    try? await Task.sleep(for: .milliseconds(80))
+                    try await typeText(session: session, text: prefix)
+                    try? await Task.sleep(for: .milliseconds(500))
+                    if let obs2 = await observe(includeImage: false, annotateSoM: false),
+                       let hit2 = obs2.elements.first(where: { el in
+                           el.gridY >= 145 && el.gridY <= 560 && !isWebOnly(el.label) &&
+                           (AppCatalog.editDistance(AppCatalog.phoneticKey(el.label), pkTarget) <= 2
+                               || Words.norm(el.label).hasPrefix(Words.norm(prefix)))
+                       }) {
+                        try await session.command(.tap(TargetPixelPoint(
+                            x: Double(hit2.gridX.clamped(to: 10...990)) / 1000.0 * w,
+                            y: Double(hit2.gridY.clamped(to: 50...950)) / 1000.0 * h
+                        )))
+                        activeAppHint = hit2.label
+                        return ActionOutcome(ok: true, note: "opened \"\(hit2.label)\" via Spotlight prefix \"\(prefix)\"")
+                    }
+                    return ActionOutcome(
+                        ok: false,
+                        note: "Spotlight found no exact app for \"\(searchName)\" (also tried prefix \"\(prefix)\"). Inspect the Spotlight screen below and tap the app directly if visible, or try another spelling."
+                    )
+                }
+            }
+
+            // Last resort when OCR unavailable: press Return on Spotlight Top Hit
             try await session.command(.keyTap(.return, modifiers: []))
-            activeAppHint = appName
-            return ActionOutcome(ok: true, note: "opened \(appName) via Spotlight")
+            activeAppHint = searchName
+            return ActionOutcome(ok: true, note: "submitted \"\(searchName)\" in Spotlight")
         } catch {
             return ActionOutcome(ok: false, note: "Spotlight open failed: \(error.localizedDescription)")
         }
@@ -866,12 +927,36 @@ final class PhoneController {
             UIPasteboard.general.string = text
             try? await Task.sleep(for: .milliseconds(60))
             try await session.command(.keyTap(.character("v"), modifiers: [.command]))
+            // iOS may show "would like to paste from PhoneDive" — auto-tap "Allow Paste" if it appears!
+            try? await Task.sleep(for: .milliseconds(240))
+            if let obs = await observe(includeImage: false, annotateSoM: false),
+               obs.elements.contains(where: {
+                   let t = $0.label.lowercased()
+                   return t.contains("would like to paste") || t.contains("يريد اللصق") || t.contains("اللصق من")
+               }),
+               let allowBtn = obs.elements.first(where: {
+                   let t = $0.label.trimmingCharacters(in: .whitespaces).lowercased()
+                   return ["allow paste", "allow", "السماح باللصق", "سماح"].contains(t)
+               }),
+               let frame = latestFrame {
+                let w = Double(frame.image.width)
+                let h = Double(frame.image.height)
+                try await session.command(.tap(TargetPixelPoint(
+                    x: Double(allowBtn.gridX.clamped(to: 5...995)) / 1000.0 * w,
+                    y: Double(allowBtn.gridY.clamped(to: 45...975)) / 1000.0 * h
+                )))
+                try? await Task.sleep(for: .milliseconds(160))
+            }
         }
     }
 
     private func sendSpecialKey(session: DeviceSession, name: String) async throws {
         switch name {
         case "backspace", "delete": try await session.command(.keyTap(.delete, modifiers: []))
+        case "clear", "clear_all":
+            try await session.command(.keyTap(.character("a"), modifiers: [.command]))
+            try? await Task.sleep(for: .milliseconds(45))
+            try await session.command(.keyTap(.delete, modifiers: []))
         case "enter", "return", "search", "go": try await session.command(.keyTap(.return, modifiers: []))
         case "tab": try await session.command(.keyTap(.tab, modifiers: []))
         case "escape", "esc": try await session.command(.keyTap(.escape, modifiers: []))

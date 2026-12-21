@@ -47,7 +47,10 @@ enum Words {
 
     static let strictYesWords: Set<String> = [
         "yes", "yeah", "yep", "ok", "okay", "sure", "confirm", "go ahead", "do it",
-        "yes please", "نعم", "اه", "ايوه", "ايوا", "اكيد", "تمام", "ماشي", "موافق", "اوكي", "يلا", "نعم نعم", "اه اه"
+        "yes please", "send", "send it", "delete", "delete it", "proceed",
+        "نعم", "اه", "ايوه", "ايوا", "اكيد", "تمام", "ماشي", "موافق", "اوكي", "يلا",
+        "نعم نعم", "اه اه", "ابعث", "ابعت", "ابعثها", "ابعتها", "ارسل", "ارسلها",
+        "احذف", "احذفها", "امسح", "امسحها", "حذف", "ارسال", "كمل"
     ]
 
     private static let noWords: Set<String> = [
@@ -68,10 +71,18 @@ enum Words {
         return nil
     }
 
-    /// Strict spoken confirmation for Live mode (negative wins; positive must be an explicit yes phrase).
+    /// Strict spoken confirmation for Live mode (negative always wins; accepts short natural confirmations
+    /// like "اه احذفها", "نعم ابعثها", "yes delete it" once the confirmation card is already shown).
     static func strictSpokenConfirm(_ text: String) -> Bool? {
-        if yesNo(text) == false { return false }
-        return strictYesWords.contains(norm(text)) ? true : nil
+        let t = norm(text)
+        guard !t.isEmpty else { return nil }
+        if yesNo(t) == false { return false }
+        if strictYesWords.contains(t) { return true }
+        let parts = t.split(separator: " ").map(String.init)
+        if parts.count <= 4, let first = parts.first, strictYesWords.contains(first) {
+            return true
+        }
+        return nil
     }
 
     private static let resumeWords: Set<String> = ["continue", "go on", "resume", "كمل", "كملي", "كمل كمل", "يلا كمل"]

@@ -75,6 +75,8 @@ class Prefs(context: Context) {
     var followUpSeconds: Int get() = int("follow_up_sec", 8); set(v) = put("follow_up_sec", v.coerceIn(0, 30))
     var volumePtt: Boolean get() = bool("volume_ptt", true); set(v) = put("volume_ptt", v)
     var languages: String get() = str("languages", "ar-JO,en-US"); set(v) = put("languages", v)
+    /** Strict language mode: "ar" (Arabic only, default for Arabic demos), "en" (English only), or "auto" (no mixing). */
+    var languageMode: String get() = str("language_mode", "ar"); set(v) = put("language_mode", v)
     val language get() = languageList.first()
     val languageList get() = languages.split(',').map { it.trim() }.filter { it.isNotEmpty() }.ifEmpty { listOf("ar-JO", "en-US") }
     var onDeviceSpeech: Boolean get() = bool("on_device_speech", true); set(v) = put("on_device_speech", v)

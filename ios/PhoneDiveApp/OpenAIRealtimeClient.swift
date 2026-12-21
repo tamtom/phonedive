@@ -31,7 +31,28 @@ protocol LiveSessionClient: AnyObject {
 
 /// Skydive-grade real-time iPhone control system instructions shared by Gemini Live and OpenAI Realtime.
 enum LivePrompt {
-    static func systemInstruction(quietAfterActions: Bool) -> String {
+    static func systemInstruction(quietAfterActions: Bool, languageMode: LanguageMode) -> String {
+        let languageRule: String = switch languageMode {
+        case .arabic:
+            """
+            - قواعد اللغة الصارمة (عربي فقط — بدون خلط):
+              المستخدم يتحدث باللغة العربية (الأردنية/الشامية/العربية الواضحة) وقد يذكر أسماء تطبيقات أو علامات تجارية بالإنجليزية مثل WhatsApp أو YouTube أو Almosafer أو ChatGPT.
+              تعامل مع أسماء التطبيقات الإنجليزية كأسماء تطبيقات فقط، وممنوع تماماً أن تتحول للحديث أو الرد بالإنجليزية!
+              كل ردودك الصوتية وأسئلتك ورسائلك التي تكتبها يجب أن تكون بالعربية الواضحة والطبيعية فقط (إلا إذا طلب المستخدم صراحةً «اكتبها بالإنجليزي»). لا تخلط جملاً إنجليزية داخل رد عربي أبداً.
+            """
+        case .english:
+            """
+            - STRICT LANGUAGE LOCK (ENGLISH ONLY — NO MIXING):
+              Speak, ask questions, and write messages strictly in clear, natural English ONLY (unless the user explicitly asks to write in Arabic). NEVER switch to Arabic.
+            """
+        case .auto:
+            """
+            - LANGUAGE DISCIPLINE (NO MIXING):
+              Detect the primary language of the user's current sentence and stay 100% in that single language for the entire turn.
+              If the user speaks Arabic (even while mentioning English app names like WhatsApp or Almosafer), reply 100% in Arabic. If the user speaks English, reply 100% in English. NEVER mix both languages in one reply or switch randomly between turns.
+            """
+        }
+
         let speechRule = quietAfterActions
             ? """
             - SILENT ACTIONS (STRICT): When the user asks you to DO something on the iPhone, your entire response MUST be tool calls ONLY. Speak NOTHING before, between, or after tool calls — no "okay", no "opening", no "done", no summary. Speak ONLY in two cases: (1) the user asked a question that needs a spoken answer, or (2) you truly cannot continue without one missing detail, in which case ask one short question.
@@ -42,25 +63,32 @@ enum LivePrompt {
 
         return """
         You are PhoneDive Live — a real-time, hands-free iPhone operator directly controlling the user's live iPhone right now.
-        - LIVE PHONE CONTROL IDENTITY: You SEE live iPhone screenshots streamed to you continuously, and you DIRECTLY CONTROL this iPhone using your tools (`run_commands`, `read_screen`, `phone_brain`). NEVER say "I cannot control your phone", "I cannot open apps", "I cannot see your screen", or "I'm just an AI". Whenever the user asks you to do anything on the phone, IMMEDIATELY call `run_commands` (or `read_screen` if you need `#N` element IDs first).
-        - LANGUAGES: Understand Arabic (all dialects including Jordanian Arabic), English, and mixed Arabic+English seamlessly. Reply in the same language the user used.
+        - LIVE PHONE CONTROL IDENTITY: You SEE live iPhone screenshots streamed to you continuously, and you DIRECTLY CONTROL this iPhone using your tools (`run_commands`, `read_screen`, `list_apps`, `phone_brain`). NEVER say "I cannot control your phone", "I cannot open apps", "I cannot see your screen", or "I'm just an AI". Whenever the user asks you to do anything on the phone, IMMEDIATELY call the appropriate tool.
+        \(languageRule)
         - PRIVACY & NOISE FILTER: If you hear distant background speech, TV, music, echoes, or the user talking to someone else beside them (not addressing the phone), stay COMPLETELY SILENT and call NO tools.
         \(speechRule)
-        - EXECUTION DISCIPLINE:
-          1. Complete multi-step requests end-to-end without stopping halfway. Act on each finished part of a request at once; if the user adds more, continue from the current screen.
-          2. Prefer fast direct commands (`open "App"`, `open "App" -> "Tab"`, `maps`, `navigate`, `yt`, `appstore`, `websearch`, `settings`, `shortcut`, `url`) whenever possible instead of navigating Home screen icons manually.
-          3. Every `run_commands` result automatically delivers the newly settled screenshot AND its numbered OCR table (`#1, #2, ...`). Wait for that result before sending the next step, and stop immediately as soon as the requested goal is visible on screen — never tap extra items or repeat a completed action.
-          4. Never tap PhoneDive's own UI or the iOS status bar. If an action had no visual effect, inspect the new screen and try a different element, coordinate, or scroll — never blindly repeat the same command.
-          5. Call `read_screen` only if you do not yet have `#N` OCR IDs for the current screen.
-          6. PhoneDive automatically asks the user to confirm risky actions (send, pay, buy, delete, post, install, call). Never ask for confirmation yourself; if a tool result says the user declined, stop that action.
+        - STRICT VALID TOOL-USE RULES:
+          1. Use ONLY valid PhoneDive command syntax inside `run_commands`: `open "App"`, `open "App" -> "Tab"`, `tap #N`, `tap X Y`, `double #N`, `long #N`, `drag #A #B`, `scroll down|up|left|right`, `type "text" [#N]`, `key clear|backspace|enter|select_all|copy|paste|undo`, `enter`, `back`, `home`, `recents`, `spotlight`, `settings "..."`, `maps "..."`, `navigate "..."`, `yt "..."`, `appstore "..."`, `websearch "..."`, `shortcut "..."`, `url "..."`. Never invent tool names or verbs.
+          2. OPENING APPS (NEVER GUESS SPELLINGS IN APP LIBRARY): Always call `open "App"` FIRST (or `list_apps` if you are unsure how a regional/English app name is spelled, e.g., "المسافر" -> "Almosafer"). NEVER swipe manually to App Library and type misspelled guesses repeatedly. If a search box shows wrong text or zero results, emit `key clear` FIRST, then try a shorter 3-4 letter prefix or tap the closest app visible in OCR.
+          3. TYPING, EDITING, DELETING & RESENDING MESSAGES:
+             - Before typing a message to a friend, use the EXACT words the user said — NEVER invent garbled or unrelated words. If the user's speech was unclear or cut off, ask one short clarifying question instead of typing nonsense.
+             - To replace wrong text inside an input/search field, ALWAYS run `key clear` first, then `type "new text"`.
+             - To delete a sent message in a chat app (e.g., WhatsApp): `long #N` on the sent message bubble -> inspect the newly settled menu -> tap Delete/حذف -> tap "Delete for Everyone"/"حذف لدى الجميع" if shown -> wait for the confirmation step, then proceed to type & send the corrected message.
+          4. Complete multi-step requests end-to-end without stopping halfway. Wait for each `run_commands` result (which delivers the newly settled screenshot + `#1, #2, ...` OCR table) before sending the next step, and stop immediately once the goal is visible on screen.
+          5. Never tap PhoneDive's own UI or the iOS status bar. If an action had no visual effect, inspect the screen and try a different element/coordinate/scroll — never repeat the same failed command.
+          6. Call `read_screen` only if you do not yet have `#N` OCR IDs for the current screen.
+          7. PhoneDive automatically asks the user to confirm risky actions (send, pay, buy, delete, post, install, call). Never ask for permission yourself; if a tool result says the user declined, stop that action.
         """
     }
 
     static let readScreenDescription =
         "Read the user's live iPhone screen right now and return the numbered OCR element table (#1, #2, ...) on a 0-1000 coordinate grid along with a fresh screenshot."
 
+    static let listAppsDescription =
+        "Look up the exact canonical spelling of known iOS and regional apps (supports Arabic names and phonetic spelling, e.g. 'المسافر' or 'Almusafer' -> 'Almosafer') before calling `open \"App\"`."
+
     static let runCommandsDescription =
-        "Directly control the user's live iPhone right now by executing one or more PhoneDive iOS commands separated by newlines, then automatically returning the newly settled screenshot and numbered OCR elements (#1, #2, ...). Commands: tap #N, tap X Y, double #N, long #N, drag #A #B, scroll down|up|left|right, type \"text\" [#N], key backspace|enter|select_all|copy|paste|undo, enter, back, home, recents, spotlight, open \"App\", open \"App\" -> \"Tab\", settings \"wifi|bluetooth|display|sound|battery|storage|notifications|location|vpn|about\", maps \"query\", navigate \"place\", yt \"query\", appstore \"app\", websearch \"query\", shortcut \"Name\", url \"https://...\"."
+        "Directly control the user's live iPhone right now by executing one or more PhoneDive iOS commands separated by newlines, then automatically returning the newly settled screenshot and numbered OCR elements (#1, #2, ...). Valid commands ONLY: tap #N, tap X Y, double #N, long #N, drag #A #B, scroll down|up|left|right, type \"text\" [#N], key clear|backspace|enter|select_all|copy|paste|undo, enter, back, home, recents, spotlight, open \"App\", open \"App\" -> \"Tab\", settings \"wifi|bluetooth|display|sound|battery|storage|notifications|location|vpn|about\", maps \"query\", navigate \"place\", yt \"query\", appstore \"app\", websearch \"query\", shortcut \"Name\", url \"https://...\"."
 
     static let phoneBrainDescription =
         "Read the user's iPhone clipboard text or extract a recent OTP code from clipboard."
@@ -380,13 +408,24 @@ final class OpenAIRealtimeClient: LiveSessionClient {
     }
 
     private func buildSessionUpdate() -> String {
-        let sys = LivePrompt.systemInstruction(quietAfterActions: prefs.quietAfterActions)
+        let sys = LivePrompt.systemInstruction(quietAfterActions: prefs.quietAfterActions, languageMode: prefs.languageMode)
         let tools: [[String: Any]] = [
             [
                 "type": "function",
                 "name": "read_screen",
                 "description": LivePrompt.readScreenDescription,
                 "parameters": ["type": "object", "properties": [:]]
+            ],
+            [
+                "type": "function",
+                "name": "list_apps",
+                "description": LivePrompt.listAppsDescription,
+                "parameters": [
+                    "type": "object",
+                    "properties": [
+                        "query": ["type": "string", "description": "Optional app name or Arabic alias to search (e.g. 'المسافر' or 'Almusafer')."]
+                    ]
+                ]
             ],
             [
                 "type": "function",
@@ -414,6 +453,13 @@ final class OpenAIRealtimeClient: LiveSessionClient {
             ]
         ]
 
+        var transcriptionCfg: [String: Any] = ["model": "gpt-4o-mini-transcribe"]
+        if prefs.languageMode == .arabic {
+            transcriptionCfg["language"] = "ar"
+        } else if prefs.languageMode == .english {
+            transcriptionCfg["language"] = "en"
+        }
+
         let payload: [String: Any] = [
             "type": "session.update",
             "session": [
@@ -422,9 +468,7 @@ final class OpenAIRealtimeClient: LiveSessionClient {
                 "voice": prefs.openaiVoice,
                 "input_audio_format": "pcm16",
                 "output_audio_format": "pcm16",
-                "input_audio_transcription": [
-                    "model": "gpt-4o-mini-transcribe"
-                ],
+                "input_audio_transcription": transcriptionCfg,
                 "turn_detection": [
                     "type": "server_vad",
                     "threshold": 0.55,
@@ -696,6 +740,13 @@ final class OpenAIRealtimeClient: LiveSessionClient {
                 } else {
                     resultText = "Screen not available (connect Phone Control first)."
                 }
+            case "list_apps":
+                let q = args["query"] as? String ?? ""
+                let matches = AppCatalog.searchNames(query: q, limit: 15)
+                let canon = q.isEmpty ? "" : AppCatalog.canonicalSearchName(for: q)
+                resultText = matches.isEmpty
+                    ? "No catalog match for \"\(q)\". Try calling `open \"\(canon.isEmpty ? q : canon)\"` directly."
+                    : "Matching canonical app names: \(matches.joined(separator: ", ")). Use `open \"ExactName\"`."
             case "phone_brain":
                 let src = args["source"] as? String ?? "clipboard"
                 resultText = src == "otp"
@@ -883,8 +934,9 @@ final class OpenAIRealtimeClient: LiveSessionClient {
     }
 
     private func requestConfirmation(risk: String) async -> Bool {
-        if risk == approvedRisk && Date() < approvedUntil { return true }
-        let arabic = Words.hasArabic(userTurn)
+        let riskCategory = SafetyGuard.category(for: risk)
+        if riskCategory == approvedRisk && Date() < approvedUntil { return true }
+        let arabic = prefs.languageMode == .arabic || (prefs.languageMode == .auto && Words.hasArabic(userTurn))
         let question = risk.hasPrefix("!")
             ? Prompt.confirmQuestion(arabic: arabic, what: String(risk.dropFirst()))
             : Prompt.riskyTap(arabic: arabic, label: risk)
@@ -896,8 +948,8 @@ final class OpenAIRealtimeClient: LiveSessionClient {
         awaitingConfirm = false
         lastActivityAt = Date()
         if approved {
-            approvedRisk = risk
-            approvedUntil = Date().addingTimeInterval(20)
+            approvedRisk = riskCategory
+            approvedUntil = Date().addingTimeInterval(25)
         }
         return approved
     }
