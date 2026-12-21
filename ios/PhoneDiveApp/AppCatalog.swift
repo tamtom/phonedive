@@ -177,13 +177,307 @@ enum AppCatalog {
         let bundleID: String
     }
 
+    /// General Arabic <-> English consonant-skeleton + concept-word + token-overlap matcher
+    /// (e.g. "بن العميد" -> "Al Ameed Coffee", "قهوة ديمتريز" -> "Dimitri's Coffee", "المسافر" -> "Almosafer").
+    struct BilingualScore {
+        let totalPoints: Int
+        let distinctiveMatches: Int
+        let distinctiveTotal: Int
+        let matchedQueryTokens: Int
+        let totalQueryTokens: Int
+        let appTokenCount: Int
+
+        var isConfident: Bool {
+            guard totalQueryTokens > 0, distinctiveTotal > 0, distinctiveMatches > 0 else { return false }
+            let ratio = Double(distinctiveMatches) / Double(distinctiveTotal)
+            return ratio >= 0.65 && totalPoints >= 3
+        }
+    }
+
+    private static let wrapperPrefixes = ["تطبيق ", "برنامج ", "ابلكيشن ", "اب ", "the ", "app ", "application "]
+    private static let wrapperSuffixes = [" تطبيق", " برنامج", " app", " application"]
+    private static let stopTokens: Set<String> = ["of", "the", "for", "and", "in", "by", "my", "on", "to", "في", "من", "على"]
+
+    private static let categorySynonyms: [String: Set<String>] = [
+        "بن": ["coffee", "cafe", "roastery", "beans"],
+        "قهوه": ["coffee", "cafe", "roastery"],
+        "كوفي": ["coffee", "cafe"],
+        "كافيه": ["cafe", "coffee"],
+        "بنك": ["bank", "banking"],
+        "مصرف": ["bank", "banking"],
+        "طيران": ["airlines", "airways", "air", "fly", "flights"],
+        "خطوط": ["airlines", "airways", "air"],
+        "توصيل": ["delivery", "express"],
+        "مطعم": ["restaurant", "food", "eat"],
+        "مطاعم": ["restaurant", "food", "eat"],
+        "صيدليه": ["pharmacy", "med", "pharma"],
+        "سوق": ["market", "store", "shop", "sooq", "souq", "mall"],
+        "متجر": ["store", "shop", "market", "mall"],
+        "كاش": ["cash", "pay", "wallet"],
+        "باي": ["pay", "wallet"],
+        "محفظه": ["wallet", "pay"],
+        "دفع": ["pay", "payment"],
+        "موبايل": ["mobile"],
+        "جوال": ["mobile"],
+        "بزنس": ["business"],
+        "اعمال": ["business"],
+        "سفر": ["travel", "flights", "trip"],
+        "رحلات": ["flights", "travel", "trip"],
+        "اخبار": ["news"],
+        "طقس": ["weather"],
+        "رياضه": ["sports", "sport"],
+        "كوره": ["football", "soccer", "sport"],
+        "سياره": ["car", "ride", "drive"],
+        "تاكسي": ["taxi", "ride", "cab"],
+        "صحه": ["health", "medical"],
+        "طبي": ["medical", "clinic", "health"],
+        "بيت": ["house", "home", "beit"],
+        "البيت": ["house", "home", "beit"],
+        "ماء": ["water"],
+        "مياه": ["water"],
+        "قران": ["quran"],
+        "القران": ["quran"],
+        "صلاه": ["prayer", "salat"],
+        "اذان": ["athan", "azan", "prayer"],
+        "coffee": ["coffee", "cafe"],
+        "cafe": ["cafe", "coffee"],
+        "bank": ["bank", "banking"],
+        "airlines": ["airlines", "airways", "air", "fly"],
+        "pharmacy": ["pharmacy", "pharma"],
+        "store": ["store", "shop", "market"],
+        "delivery": ["delivery", "express"],
+        "mobile": ["mobile"],
+        "business": ["business"]
+    ]
+
+    private static let distinctiveSynonyms: [String: Set<String>] = [
+        "اردن": ["jordan", "jordanian", "jo"],
+        "الاردن": ["jordan", "jordanian", "jo"],
+        "اردني": ["jordanian", "jordan"],
+        "الاردني": ["jordanian", "jordan"],
+        "اردنيه": ["jordanian", "jordan"],
+        "الاردنيه": ["jordanian", "jordan"],
+        "سعودي": ["saudi", "saudia", "ksa"],
+        "السعودي": ["saudi", "saudia", "ksa"],
+        "السعوديه": ["saudia", "saudi", "ksa"],
+        "امارات": ["emirates", "uae"],
+        "الامارات": ["emirates", "uae"],
+        "عربي": ["arab", "arabi", "arabic"],
+        "العربي": ["arab", "arabi", "arabic"],
+        "العربيه": ["arab", "arabic", "arabi"],
+        "اسلامي": ["islamic"],
+        "الاسلامي": ["islamic"],
+        "الاسلاميه": ["islamic"],
+        "ملكي": ["royal"],
+        "الملكيه": ["royal"],
+        "وطني": ["national", "watani"],
+        "الوطني": ["national", "watani"],
+        "تجاري": ["commercial", "tijari"],
+        "التجاري": ["commercial", "tijari"],
+        "اسكان": ["housing", "iskan"],
+        "الاسكان": ["housing", "iskan"],
+        "اتحاد": ["etihad", "union"],
+        "الاتحاد": ["etihad", "union"],
+        "مفتوح": ["open"],
+        "المفتوح": ["open"],
+        "السوق": ["sooq", "souq", "market"]
+    ]
+
+    static func stripWrappers(_ norm: String) -> String {
+        var s = norm.trimmingCharacters(in: .whitespacesAndNewlines)
+        var changed = true
+        while changed {
+            changed = false
+            for p in wrapperPrefixes where s.hasPrefix(p) {
+                s = String(s.dropFirst(p.count)).trimmingCharacters(in: .whitespaces)
+                changed = true
+            }
+            for suf in wrapperSuffixes where s.hasSuffix(suf) {
+                s = String(s.dropLast(suf.count)).trimmingCharacters(in: .whitespaces)
+                changed = true
+            }
+        }
+        return s
+    }
+
+    static func consonantSkeleton(_ rawWord: String) -> String {
+        let w = Words.norm(rawWord).replacingOccurrences(of: " ", with: "")
+        guard !w.isEmpty else { return "" }
+        let pre: String
+        if Words.hasArabic(w) {
+            pre = w
+        } else {
+            pre = w
+                .replacingOccurrences(of: "tion", with: "xn")
+                .replacingOccurrences(of: "sion", with: "xn")
+                .replacingOccurrences(of: "sh", with: "x")
+                .replacingOccurrences(of: "ch", with: "x")
+                .replacingOccurrences(of: "kh", with: "k")
+                .replacingOccurrences(of: "gh", with: "j")
+                .replacingOccurrences(of: "ph", with: "f")
+                .replacingOccurrences(of: "th", with: "t")
+                .replacingOccurrences(of: "ck", with: "k")
+                .replacingOccurrences(of: "qu", with: "k")
+                .replacingOccurrences(of: "wh", with: "w")
+        }
+        var dedup: [Character] = []
+        dedup.reserveCapacity(pre.count)
+        for ch in pre where dedup.last != ch { dedup.append(ch) }
+        guard let first = dedup.first else { return "" }
+        var out = ""
+        out.reserveCapacity(dedup.count)
+        if "aeiouاع".contains(first) { out.append("A") }
+        for (i, ch) in dedup.enumerated() {
+            if i == dedup.count - 1 && dedup.count >= 3 && (ch == "h" || ch == "ه") { continue }
+            switch ch {
+            case "ب", "b", "p": out.append("b")
+            case "ت", "ط", "ث", "t": out.append("t")
+            case "ج", "غ", "g", "j": out.append("j")
+            case "ح", "ه", "h": out.append("h")
+            case "خ", "ك", "ق", "c", "k", "q": out.append("k")
+            case "د", "ذ", "ض", "ظ", "d": out.append("d")
+            case "ر", "r": out.append("r")
+            case "ز", "س", "ص", "s", "z": out.append("s")
+            case "ش", "x": out.append("x")
+            case "ف", "f", "v": out.append("f")
+            case "ل", "l": out.append("l")
+            case "م", "m": out.append("m")
+            case "ن", "n": out.append("n")
+            case "0"..."9": out.append(ch)
+            default: break
+            }
+        }
+        return out
+    }
+
+    private struct TokenRepr {
+        let raw: String
+        let isGeneric: Bool
+        let words: Set<String>
+        let skeletons: Set<String>
+    }
+
+    private static func tokenizeBilingual(_ text: String) -> [TokenRepr] {
+        let rawParts = stripWrappers(Words.norm(text)).split(separator: " ").map(String.init)
+        guard !rawParts.isEmpty else { return [] }
+        var merged: [String] = []
+        for p in rawParts {
+            if p == "s", let last = merged.last, !Words.hasArabic(last) {
+                merged[merged.count - 1] = last + "s"
+            } else {
+                merged.append(p)
+            }
+        }
+        var out: [TokenRepr] = []
+        var i = 0
+        while i < merged.count {
+            let cur = merged[i]
+            if stopTokens.contains(cur) { i += 1; continue }
+            if (cur == "al" || cur == "el" || cur == "ال") && i + 1 < merged.count {
+                let next = merged[i + 1]
+                out.append(buildTokenRepr(raw: cur + next, bare: next, hasArticle: true))
+                i += 2
+                continue
+            }
+            let arArticle = Words.hasArabic(cur) && cur.hasPrefix("ال") && cur.count >= 4
+            let enArticle = !Words.hasArabic(cur) && (cur.hasPrefix("al") || cur.hasPrefix("el")) && cur.count >= 5
+            let bare = (arArticle || enArticle) ? String(cur.dropFirst(2)) : nil
+            out.append(buildTokenRepr(raw: cur, bare: bare, hasArticle: arArticle || enArticle))
+            i += 1
+        }
+        return out
+    }
+
+    private static func buildTokenRepr(raw: String, bare: String?, hasArticle: Bool) -> TokenRepr {
+        let isGeneric = categorySynonyms[raw] != nil || (bare != nil && categorySynonyms[bare!] != nil)
+        var words: Set<String> = [raw]
+        if let bare { words.insert(bare) }
+        if let s = categorySynonyms[raw] { words.formUnion(s) }
+        if let bare, let s = categorySynonyms[bare] { words.formUnion(s) }
+        if let s = distinctiveSynonyms[raw] { words.formUnion(s) }
+        if let bare, let s = distinctiveSynonyms[bare] { words.formUnion(s) }
+
+        var skels: Set<String> = []
+        if hasArticle, let bare {
+            let bs = consonantSkeleton(bare)
+            if !bs.isEmpty { skels.insert(bs); skels.insert("l" + bs) }
+        } else {
+            let sk = consonantSkeleton(raw)
+            if !sk.isEmpty { skels.insert(sk) }
+        }
+        return TokenRepr(raw: raw, isGeneric: isGeneric, words: words, skeletons: skels)
+    }
+
+    private static func tokenSimilarity(_ q: TokenRepr, _ a: TokenRepr) -> Int {
+        if !q.words.isDisjoint(with: a.words) { return q.isGeneric ? 1 : 3 }
+        for qs in q.skeletons where qs.count >= 3 {
+            for as_ in a.skeletons where as_.count >= 3 {
+                if qs == as_ { return q.isGeneric ? 1 : 3 }
+                let minLen = min(qs.count, as_.count)
+                if minLen >= 4 && (qs.hasPrefix(as_) || as_.hasPrefix(qs)) { return q.isGeneric ? 1 : 2 }
+                if minLen >= 5 {
+                    let maxD = minLen >= 7 ? 2 : 1
+                    if editDistance(qs, as_) <= maxD { return q.isGeneric ? 1 : 2 }
+                }
+            }
+        }
+        return 0
+    }
+
+    static func scoreBilingual(query: String, appLabel: String) -> BilingualScore {
+        let qTokens = tokenizeBilingual(query)
+        let aTokens = tokenizeBilingual(appLabel)
+        guard !qTokens.isEmpty, !aTokens.isEmpty else {
+            return BilingualScore(totalPoints: 0, distinctiveMatches: 0, distinctiveTotal: 0, matchedQueryTokens: 0, totalQueryTokens: qTokens.count, appTokenCount: aTokens.count)
+        }
+        let fullQ = consonantSkeleton(stripWrappers(Words.norm(query)).replacingOccurrences(of: " ", with: ""))
+        let fullA = consonantSkeleton(stripWrappers(Words.norm(appLabel)).replacingOccurrences(of: " ", with: ""))
+        var totalPoints = 0
+        var distinctiveMatches = 0
+        var distinctiveTotal = 0
+        var matchedQueryTokens = 0
+        for qt in qTokens {
+            if !qt.isGeneric { distinctiveTotal += 1 }
+            var best = 0
+            for at in aTokens {
+                let s = tokenSimilarity(qt, at)
+                if s > best { best = s }
+            }
+            if best > 0 {
+                totalPoints += best
+                matchedQueryTokens += 1
+                if !qt.isGeneric { distinctiveMatches += 1 }
+            }
+        }
+        if fullQ.count >= 4 && fullA.count >= 4 {
+            let maxD = min(fullQ.count, fullA.count) >= 7 ? 2 : 1
+            if fullQ == fullA {
+                totalPoints += 4
+                if distinctiveMatches == 0 && distinctiveTotal > 0 { distinctiveMatches = distinctiveTotal }
+                if matchedQueryTokens == 0 { matchedQueryTokens = qTokens.count }
+            } else if editDistance(fullQ, fullA) <= maxD {
+                totalPoints += 3
+                if distinctiveMatches == 0 && distinctiveTotal > 0 { distinctiveMatches = distinctiveTotal }
+                if matchedQueryTokens == 0 { matchedQueryTokens = qTokens.count }
+            }
+        }
+        return BilingualScore(
+            totalPoints: totalPoints,
+            distinctiveMatches: distinctiveMatches,
+            distinctiveTotal: distinctiveTotal,
+            matchedQueryTokens: matchedQueryTokens,
+            totalQueryTokens: qTokens.count,
+            appTokenCount: aTokens.count
+        )
+    }
+
     static func resolveBundleID(for spokenName: String, installedApps: [InstalledApp] = []) -> String? {
         let trimmed = spokenName.trimmingCharacters(in: .whitespacesAndNewlines)
         // Allow direct bundle IDs like "com.apple.Maps"
         if trimmed.contains(".") && !trimmed.contains(" ") { return trimmed }
-        let canon = canonicalSearchName(for: trimmed)
-        let normRaw = Words.norm(trimmed)
-        let normCanon = Words.norm(canon)
+        let normRaw = stripWrappers(Words.norm(trimmed))
+        let canon = canonicalSearchName(for: normRaw)
+        let normCanon = stripWrappers(Words.norm(canon))
         guard !normRaw.isEmpty else { return nil }
 
         // 1. Prefer REAL installed apps queried directly from this iPhone via CoreDevice AppServiceClient!
@@ -210,6 +504,21 @@ enum AppCatalog {
             }) {
                 return partial.bundleID
             }
+            // General Arabic <-> English consonant-skeleton + concept-word match against REAL installed apps!
+            var bestApp: (BilingualScore, InstalledApp)? = nil
+            for app in installedApps {
+                for q in candidates {
+                    let sc = scoreBilingual(query: q, appLabel: app.name)
+                    guard sc.isConfident else { continue }
+                    let better = bestApp == nil
+                        || sc.distinctiveMatches > bestApp!.0.distinctiveMatches
+                        || (sc.distinctiveMatches == bestApp!.0.distinctiveMatches && sc.totalPoints > bestApp!.0.totalPoints)
+                        || (sc.distinctiveMatches == bestApp!.0.distinctiveMatches && sc.totalPoints == bestApp!.0.totalPoints && sc.appTokenCount < bestApp!.0.appTokenCount)
+                        || (sc.distinctiveMatches == bestApp!.0.distinctiveMatches && sc.totalPoints == bestApp!.0.totalPoints && sc.appTokenCount == bestApp!.0.appTokenCount && app.name.count < bestApp!.1.name.count)
+                    if better { bestApp = (sc, app) }
+                }
+            }
+            if let bestApp { return bestApp.1.bundleID }
         }
 
         // 2. Built-in known Apple + popular 3rd-party bundle ID catalog
@@ -255,26 +564,47 @@ enum AppCatalog {
         let sourceNames: [String] = !installedApps.isEmpty
             ? Array(Set(installedApps.map(\.name))).sorted()
             : Array(Set(entries.map(\.canonical) + searchAliases.map(\.canonical))).sorted()
-        let q = Words.norm(query)
+        let q = stripWrappers(Words.norm(query))
         guard !q.isEmpty else { return Array(sourceNames.prefix(limit)) }
-        let canon = canonicalSearchName(for: query)
-        let normCanon = Words.norm(canon)
+        let canon = canonicalSearchName(for: q)
+        let normCanon = stripWrappers(Words.norm(canon))
         let pkQ = phoneticKey(normCanon.isEmpty ? q : normCanon)
         var scored: [(Int, String)] = []
         for name in sourceNames {
             let nn = Words.norm(name)
+            let bi = scoreBilingual(query: q, appLabel: name)
             if name.caseInsensitiveCompare(canon) == .orderedSame || nn == q || nn == normCanon {
                 scored.append((0, name))
             } else if nn.hasPrefix(q) || nn.contains(q) || (!normCanon.isEmpty && nn.contains(normCanon)) {
                 scored.append((1, name))
+            } else if bi.isConfident {
+                scored.append((2 - min(1, bi.distinctiveMatches / 2), name))
             } else if fuzzyMatches(q, name) || (!normCanon.isEmpty && fuzzyMatches(normCanon, name)) {
                 scored.append((2, name))
+            } else if bi.totalPoints >= 2 {
+                scored.append((3, name))
             } else {
                 let d = editDistance(pkQ, phoneticKey(name))
-                if d <= 3 { scored.append((3 + d, name)) }
+                if d <= 3 { scored.append((4 + d, name)) }
+                else if bi.totalPoints >= 1 { scored.append((8, name)) }
             }
         }
         return scored.sorted { $0.0 < $1.0 || ($0.0 == $1.0 && $0.1 < $1.1) }.prefix(limit).map(\.1)
+    }
+
+    /// Formats a rich `list_apps` tool response, falling back to ALL installed iPhone apps when query has 0 direct hits.
+    static func formatListResponse(query: String, installedApps: [InstalledApp], limit: Int = 25) -> String {
+        let matches = searchNames(query: query, installedApps: installedApps, limit: limit)
+        let srcLabel = installedApps.isEmpty ? "Known apps" : "Installed apps on this iPhone (\(installedApps.count) total)"
+        if !matches.isEmpty {
+            return "\(srcLabel): \(matches.joined(separator: ", ")). Use `open \"ExactName\"`."
+        }
+        if !installedApps.isEmpty {
+            let all = Array(Set(installedApps.map(\.name))).sorted().prefix(80)
+            return "No direct match for \"\(query)\". All installed apps on this iPhone (\(installedApps.count) total): \(all.joined(separator: ", ")). Pick the matching app and call `open \"ExactName\"`."
+        }
+        let canon = query.isEmpty ? "" : canonicalSearchName(for: query)
+        return "No match for \"\(query)\" in \(srcLabel). Try calling `open \"\(canon.isEmpty ? query : canon)\"` directly."
     }
 }
 
@@ -395,7 +725,7 @@ enum Teleport {
         "\"\(s.replacingOccurrences(of: "\"", with: "\\\""))\""
     }
 
-    static func matchInstant(_ rawText: String) -> Match? {
+    static func matchInstant(_ rawText: String, installedApps: [AppCatalog.InstalledApp] = []) -> Match? {
         let norm = Words.norm(LocalTools.arabicDigitsToLatin(rawText))
         let hasExtra = trailingExtra.firstMatch(in: norm, range: NSRange(norm.startIndex..., in: norm)) != nil
 
@@ -414,10 +744,10 @@ enum Teleport {
         guard !hasExtra else { return nil }
 
         // Direct "open <App>" with zero extra steps
-        for prefix in ["open ", "launch ", "افتح ", "شغل "] {
+        for prefix in ["open ", "launch ", "افتح ", "افتحلي ", "افتح لي ", "شغل ", "شغللي "] {
             if norm.hasPrefix(prefix) {
-                let candidate = String(norm.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces)
-                if !candidate.contains(" and ") && !candidate.contains(" و") && AppCatalog.resolveBundleID(for: candidate) != nil {
+                let candidate = AppCatalog.stripWrappers(String(norm.dropFirst(prefix.count)))
+                if !candidate.contains(" and ") && !candidate.contains(" و") && AppCatalog.resolveBundleID(for: candidate, installedApps: installedApps) != nil {
                     return Match(cmdLine: "open \(quote(candidate))", completesTask: true)
                 }
             }
@@ -467,15 +797,15 @@ enum Teleport {
     }
 
     /// Detect early "Open X and ..." while the user is still speaking (mirrors Android early-open).
-    static func matchEarlyOpen(_ partial: String) -> String? {
+    static func matchEarlyOpen(_ partial: String, installedApps: [AppCatalog.InstalledApp] = []) -> String? {
         let norm = Words.norm(partial)
-        for prefix in ["open ", "launch ", "افتح ", "شغل "] {
+        for prefix in ["open ", "launch ", "افتح ", "افتحلي ", "شغل "] {
             guard norm.hasPrefix(prefix) else { continue }
             let rest = String(norm.dropFirst(prefix.count))
             for sep in [" and ", " then ", " و", " وبعدين "] {
                 if let r = rest.range(of: sep) {
-                    let appName = String(rest[..<r.lowerBound]).trimmingCharacters(in: .whitespaces)
-                    if let bundle = AppCatalog.resolveBundleID(for: appName) { return bundle }
+                    let appName = AppCatalog.stripWrappers(String(rest[..<r.lowerBound]))
+                    if let bundle = AppCatalog.resolveBundleID(for: appName, installedApps: installedApps) { return bundle }
                 }
             }
         }

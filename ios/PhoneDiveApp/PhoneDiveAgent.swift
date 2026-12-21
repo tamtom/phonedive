@@ -65,7 +65,7 @@ final class PhoneDiveAgent {
             self.islandUserText = text
             self.updateLiveActivity()
             // Early-open: "Open YouTube and ..." opens YouTube while the user is still speaking!
-            if self.earlyOpenedBundle == nil, let bundle = Teleport.matchEarlyOpen(text), self.controller.launcher.isAvailable {
+            if self.earlyOpenedBundle == nil, let bundle = Teleport.matchEarlyOpen(text, installedApps: self.controller.launcher.installedApps()), self.controller.launcher.isAvailable {
                 self.earlyOpenedBundle = bundle
                 self.appendLog("early-open: \(bundle)")
                 Task { _ = await self.controller.launcher.launch(bundleID: bundle) }
@@ -317,7 +317,7 @@ final class PhoneDiveAgent {
         let arabic = Words.hasArabic(text)
 
         // 3a. Instant bilingual Teleportation (0 LLM calls!)
-        if prefs.teleportEnabled, let match = Teleport.matchInstant(text), let cmd = Grammar.parse(match.cmdLine) {
+        if prefs.teleportEnabled, let match = Teleport.matchInstant(text, installedApps: controller.launcher.installedApps()), let cmd = Grammar.parse(match.cmdLine) {
             setPhase(.acting, status: "Teleporting…", detail: match.cmdLine)
             let out = await controller.execute(cmd, observation: nil)
             appendLog("teleport: \(cmd.raw) -> \(out.note)")
@@ -512,11 +512,7 @@ final class PhoneDiveAgent {
 
         case "list_apps":
             let q = cmd.text ?? ""
-            let installed = controller.launcher.installedApps()
-            let matches = AppCatalog.searchNames(query: q, installedApps: installed, limit: 25)
-            task.extraContext = matches.isEmpty
-                ? "No installed apps matched \"\(q)\"."
-                : "Installed apps: \(matches.joined(separator: ", "))"
+            task.extraContext = AppCatalog.formatListResponse(query: q, installedApps: controller.launcher.installedApps(), limit: 25)
             return (false, true, false, nil)
 
         case "device_info":

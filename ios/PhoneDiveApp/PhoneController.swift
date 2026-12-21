@@ -703,13 +703,7 @@ final class PhoneController {
         }
         if cmd.verb == "list_apps" {
             let q = cmd.text ?? ""
-            let installed = launcher.installedApps()
-            let matches = AppCatalog.searchNames(query: q, installedApps: installed, limit: 20)
-            let src = installed.isEmpty ? "Known apps" : "Installed apps (\(installed.count) total)"
-            return ActionOutcome(
-                ok: true,
-                note: matches.isEmpty ? "No match for \"\(q)\" in \(src)." : "\(src): \(matches.joined(separator: ", "))"
-            )
+            return ActionOutcome(ok: true, note: AppCatalog.formatListResponse(query: q, installedApps: launcher.installedApps(), limit: 25))
         }
 
         // 2. Direct app open (+ optional compound `open "App" -> "Tab"`)

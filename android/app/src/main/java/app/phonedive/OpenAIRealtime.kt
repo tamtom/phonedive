@@ -617,12 +617,7 @@ class OpenAIRealtimeClient(
                         pushScreenNow(force = true)
                         "App: ${obs.app} (${obs.pkg}), keyboard=${obs.keyboard}\n${obs.describe()}"
                     }
-                    "list_apps" -> {
-                        val q = args.optString("query")
-                        val matches = svc.apps.search(q, limit = 20)
-                        if (matches.isEmpty()) "No installed app matched \"$q\"."
-                        else "Installed apps: ${matches.joinToString(", ")}. Use `open \"ExactName\"`."
-                    }
+                    "list_apps" -> svc.apps.formatListResponse(args.optString("query"), limit = 25)
                     "device_info" -> LocalTools.deviceSummary(svc, svc.screen.tree().app)
                     "phone_brain" -> when (args.optString("source")) {
                         "otp" -> PhoneBrain.latestOtp() ?: "No recent OTP found in notifications."

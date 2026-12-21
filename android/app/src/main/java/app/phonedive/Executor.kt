@@ -79,11 +79,7 @@ class Executor(private val svc: AgentService) {
         "set_clip" -> setClipboard(cmd.text ?: "")
         "volume" -> Teleport.adjustVolume(svc, cmd.text ?: cmd.word ?: "")
         "device_info" -> Outcome(true, LocalTools.deviceSummary(svc, obs.app))
-        "list_apps" -> {
-            val q = cmd.text.orEmpty()
-            val matches = svc.apps.search(q, limit = 20)
-            Outcome(true, if (matches.isEmpty()) "No installed app matched \"$q\"." else "Installed apps: ${matches.joinToString(", ")}")
-        }
+        "list_apps" -> Outcome(true, svc.apps.formatListResponse(cmd.text.orEmpty(), limit = 25))
         "timer" -> Teleport.setTimer(svc, cmd.nums.firstOrNull() ?: 60, cmd.text)
         "alarm" -> Teleport.setAlarm(svc, cmd.nums.getOrNull(0) ?: 7, cmd.nums.getOrNull(1) ?: 0, cmd.text)
         "url" -> runCatching {

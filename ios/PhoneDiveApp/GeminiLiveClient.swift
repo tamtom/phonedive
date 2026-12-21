@@ -722,13 +722,7 @@ final class GeminiLiveClient: LiveSessionClient {
                     }
                 case "list_apps":
                     let q = args["query"] as? String ?? ""
-                    let installed = controller.launcher.installedApps()
-                    let matches = AppCatalog.searchNames(query: q, installedApps: installed, limit: 20)
-                    let canon = q.isEmpty ? "" : AppCatalog.canonicalSearchName(for: q)
-                    let srcLabel = installed.isEmpty ? "Known apps" : "Installed apps on this iPhone (\(installed.count) total)"
-                    resultText = matches.isEmpty
-                        ? "No match for \"\(q)\" in \(srcLabel). Try calling `open \"\(canon.isEmpty ? q : canon)\"` directly."
-                        : "\(srcLabel): \(matches.joined(separator: ", ")). Use `open \"ExactName\"`."
+                    resultText = AppCatalog.formatListResponse(query: q, installedApps: controller.launcher.installedApps(), limit: 25)
                 case "device_info":
                     resultText = LocalTools.deviceSummary(activeApp: controller.activeAppHint)
                 case "phone_brain":

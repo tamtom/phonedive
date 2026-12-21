@@ -746,9 +746,8 @@ class Agent(private val svc: AgentService) {
             }
             "list_apps" -> {
                 val q = cmd.text.orEmpty()
-                val matches = svc.apps.search(q, limit = 25)
-                task.extraContext = if (matches.isEmpty()) "No installed app matched \"$q\"." else "Installed apps: ${matches.joinToString(", ")}"
-                task.log += "list_apps -> ${matches.size} matches"
+                task.extraContext = svc.apps.formatListResponse(q, limit = 25)
+                task.log += "list_apps -> loaded"
                 return End.CONTINUE
             }
             "device_info" -> {
