@@ -2,6 +2,7 @@
 import Foundation
 import Observation
 import OSLog
+import PhoneProbeCore
 import UIKit
 
 /// Master PhoneDive iOS coordinator uniting all 5 AI providers, voice I/O, on-device vision/HID,
@@ -310,11 +311,14 @@ final class PhoneDiveAgent {
         }
 
         let task = AgentTask(text: text)
+        var loopGuard = LoopProgressGuard(maxNoOpRepeats: 2)
+        var turnNum = 0
         appendLog("task [\(planner.name)]: \(text)")
 
-        for turnNum in 1...18 {
-            if Task.isCancelled { return }
+        while !Task.isCancelled {
+            turnNum += 1
             setPhase(.thinking, status: "Thinking (\(turnNum))…")
+            let beforeSample = controller.currentViewportSample()
             let obs = await controller.observe(
                 includeImage: true,
                 maxDim: 960,
@@ -331,6 +335,8 @@ final class PhoneDiveAgent {
                 var finished = false
                 var shouldBreakTurn = false
                 var turnChangedScreen = false
+                var lastCommand = ""
+                var actionKind: ScreenSettleTracker.ActionKind = .tapOrGesture
             }
             let progress = TurnProgress()
 
@@ -343,14 +349,22 @@ final class PhoneDiveAgent {
                         let res = await self.processStreamedLine(line, task: task, obs: obs, arabic: arabic)
                         if res.done { progress.finished = true }
                         if res.stopTurn { progress.shouldBreakTurn = true }
-                        if res.mutated { progress.turnChangedScreen = true }
+                        if res.mutated {
+                            progress.turnChangedScreen = true
+                            progress.lastCommand = line
+                            if let kind = res.actionKind { progress.actionKind = kind }
+                        }
                     }
                 }
                 if !progress.finished && !progress.shouldBreakTurn && !Task.isCancelled {
                     for line in splitter.flush() {
                         let res = await processStreamedLine(line, task: task, obs: obs, arabic: arabic)
                         if res.done { progress.finished = true; break }
-                        if res.mutated { progress.turnChangedScreen = true }
+                        if res.mutated {
+                            progress.turnChangedScreen = true
+                            progress.lastCommand = line
+                            if let kind = res.actionKind { progress.actionKind = kind }
+                        }
                     }
                 }
             } catch {
@@ -369,35 +383,56 @@ final class PhoneDiveAgent {
             }
 
             if progress.turnChangedScreen {
-                await controller.waitForFreshFrame(timeoutMs: 1100)
-                if let after = await controller.observe(includeImage: false, annotateSoM: false) {
-                    task.stuck = (after.fingerprint == obs.fingerprint) ? task.stuck + 1 : 0
+                let settle = await controller.waitUntilSettled(before: beforeSample, action: progress.actionKind)
+                let didChange = settle?.didChange ?? true
+                task.stuck = didChange ? 0 : task.stuck + 1
+                if let beforeHash = beforeSample?.visualHash, let afterHash = settle?.sample.visualHash {
+                    let verdict = loopGuard.recordAfter(
+                        command: progress.lastCommand,
+                        beforeHash: beforeHash,
+                        afterHash: afterHash,
+                        visuallyChanged: didChange
+                    )
+                    if verdict != .allow {
+                        appendLog("turn-loop guard triggered: \(verdict)")
+                        task.stuck = max(task.stuck, 2)
+                        if case .oscillating = verdict {
+                            await planner.end(taskID: task.id)
+                            setPhase(.idle, status: "Stopped (oscillating)")
+                            return
+                        }
+                        if task.stuck >= 3 {
+                            await planner.end(taskID: task.id)
+                            setPhase(.idle, status: "Stopped (no progress)")
+                            return
+                        }
+                    }
                 }
             }
         }
 
         await planner.end(taskID: task.id)
-        setPhase(.idle, status: "Stopped (max turns)")
+        setPhase(.idle, status: "Stopped")
     }
 
-    private func processStreamedLine(_ line: String, task: AgentTask, obs: ScreenObservation, arabic: Bool) async -> (done: Bool, stopTurn: Bool, mutated: Bool) {
-        guard let cmd = Grammar.parse(line) else { return (false, false, false) }
+    private func processStreamedLine(_ line: String, task: AgentTask, obs: ScreenObservation, arabic: Bool) async -> (done: Bool, stopTurn: Bool, mutated: Bool, actionKind: ScreenSettleTracker.ActionKind?) {
+        guard let cmd = Grammar.parse(line) else { return (false, false, false, nil) }
         appendLog("cmd: \(cmd.raw)")
 
         switch cmd.verb {
         case "ignore":
             setPhase(.idle, status: "Ignored")
-            return (true, true, false)
+            return (true, true, false, nil)
 
         case "done":
             if phase != .answering {
                 setPhase(.idle, status: "Done")
             }
-            return (true, true, false)
+            return (true, true, false, nil)
 
         case "answer":
             if let txt = cmd.text { presentAnswer(txt) }
-            return (false, false, false)
+            return (false, false, false, nil)
 
         case "ask":
             if let q = cmd.text {
@@ -406,29 +441,21 @@ final class PhoneDiveAgent {
                 speaker.speak(q)
                 scheduleFollowUpIfNeeded(forceListen: true)
             }
-            return (true, true, false)
+            return (true, true, false, nil)
 
         case "look":
             task.lookNext = true
-            return (false, true, false)
+            return (false, true, false, nil)
 
         case "read_clip", "read_notifs":
             task.extraContext = prefs.phoneBrainEnabled ? PhoneBrain.readClipboard() : "Phone Brain is disabled."
-            return (false, true, false)
+            return (false, true, false, nil)
 
         case "note":
             if let n = cmd.text { task.notes.append(n) }
-            return (false, false, false)
+            return (false, false, false, nil)
 
         default:
-            // Loop breaker
-            let dedupKey = "\(obs.fingerprint)|\(cmd.raw)"
-            if cmd.mutating && task.attempted.contains(dedupKey) {
-                task.log.append("\(cmd.raw) -> skipped (already tried on this screen)")
-                return (false, true, false)
-            }
-            if cmd.mutating { task.attempted.insert(dedupKey) }
-
             // Safety confirmation gate
             if !task.approved, let risk = SafetyGuard.risk(for: cmd, observation: obs) {
                 let question = risk.hasPrefix("!")
@@ -437,7 +464,7 @@ final class PhoneDiveAgent {
                 let ok = await askUserConfirm(question: question)
                 if !ok {
                     setPhase(.idle, status: Prompt.declined(arabic: arabic))
-                    return (true, true, false)
+                    return (true, true, false, nil)
                 }
                 task.approved = true
             }
@@ -449,7 +476,15 @@ final class PhoneDiveAgent {
             if out.ok {
                 recordTraceStep(cmd: cmd, obs: obs, task: task)
             }
-            return (false, cmd.screenChanging, cmd.mutating)
+            let kind: ScreenSettleTracker.ActionKind = switch cmd.verb {
+            case "open", "settings", "maps", "navigate", "yt", "appstore", "playstore", "websearch", "shortcut", "url", "home":
+                .appLaunch
+            case "type", "key", "enter":
+                .typeOrKey
+            default:
+                .tapOrGesture
+            }
+            return (false, cmd.screenChanging, cmd.mutating, kind)
         }
     }
 
@@ -490,9 +525,11 @@ final class PhoneDiveAgent {
             default:
                 cmd = Cmd(verb: step.verb, raw: step.verb)
             }
+            let beforeSample = controller.currentViewportSample()
             let out = await controller.execute(cmd, observation: nil)
             if !out.ok { return false }
-            await controller.waitForFreshFrame(timeoutMs: 800)
+            let kind: ScreenSettleTracker.ActionKind = (cmd.verb == "open" ? .appLaunch : (cmd.verb == "type" ? .typeOrKey : .tapOrGesture))
+            _ = await controller.waitUntilSettled(before: beforeSample, action: kind)
         }
         return true
     }

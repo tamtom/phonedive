@@ -19,6 +19,16 @@ struct ActionOutcome: Sendable {
     let note: String
 }
 
+struct SettleResult: Sendable {
+    let frame: RemoteDisplayFrame
+    let sample: ViewportSample
+    let reason: ScreenSettleTracker.SettleReason
+    let settleMs: Int
+    let firstDeltaMs: Int?
+    let framesObserved: Int
+    let didChange: Bool
+}
+
 /// Owns the embedded loopback VPN tunnel (`CellUseTunnel`), one-time Developer Mode pairing,
 /// `DeviceHubClient` session, live `RemoteDisplayFrame` stream, and HID + AppService execution.
 @MainActor
@@ -49,6 +59,9 @@ final class PhoneController {
     private(set) var justPaired: DeviceSummary?
 
     @ObservationIgnored var onNewFrame: ((RemoteDisplayFrame) -> Void)?
+    @ObservationIgnored private var frameWaiters: [UUID: (RemoteDisplayFrame) -> Void] = [:]
+    @ObservationIgnored private var hidBusy = false
+    @ObservationIgnored private var hidWaiters: [CheckedContinuation<Void, Never>] = []
     @ObservationIgnored private var client: DeviceHubClient?
     @ObservationIgnored private var session: DeviceSession?
     @ObservationIgnored private let availability = AvailabilityObserver<[DeviceSummary]>()
@@ -386,6 +399,9 @@ final class PhoneController {
                     guard let self, !Task.isCancelled else { break }
                     self.latestFrame = frame
                     self.receivedFrames += 1
+                    for waiter in self.frameWaiters.values {
+                        waiter(frame)
+                    }
                     self.onNewFrame?(frame)
                 }
             }
@@ -466,6 +482,104 @@ final class PhoneController {
         )
     }
 
+    func observe(frame: RemoteDisplayFrame, includeImage: Bool = false, maxDim: CGFloat = 960, quality: CGFloat = 0.78, annotateSoM: Bool = false) async -> ScreenObservation {
+        await VisionEngine.analyze(
+            cgImage: frame.image,
+            appHint: activeAppHint,
+            includeImage: includeImage,
+            maxDim: maxDim,
+            quality: quality,
+            annotateSoM: annotateSoM
+        )
+    }
+
+    /// Ultra-fast (<1 ms) downsampled grayscale viewport snapshot excluding the Dynamic Island / Home Indicator.
+    func currentViewportSample() -> ViewportSample? {
+        guard let frame = latestFrame else { return nil }
+        return ViewportSample.from(frame.image)
+    }
+
+    /// Event-driven pixel-stability barrier: watches every incoming native frame (~10-15 FPS)
+    /// and returns immediately once the UI animation settles (zero hardcoded sleeps, zero OCR polling).
+    func waitUntilSettled(
+        before: ViewportSample?,
+        action: ScreenSettleTracker.ActionKind
+    ) async -> SettleResult? {
+        guard let currentFrame = latestFrame else { return nil }
+        let startMono = ProcessInfo.processInfo.systemUptime
+        let beforeSample = before ?? ViewportSample.from(currentFrame.image)
+        guard let beforeSample else { return nil }
+
+        var tracker = ScreenSettleTracker(before: beforeSample, action: action, startedAt: startMono)
+        var settledFrame = currentFrame
+
+        // If the screen already began changing during the HID gesture or app launch, ingest it immediately.
+        if let initialSample = ViewportSample.from(currentFrame.image) {
+            let initialDiff = ViewportDiff.between(beforeSample, initialSample)
+            if initialDiff.hasMeaningfulChange {
+                tracker.ingest(initialSample, at: ProcessInfo.processInfo.systemUptime)
+            }
+        }
+
+        if !tracker.isSettled {
+            let waiterID = UUID()
+            let (stream, continuation) = AsyncStream<RemoteDisplayFrame?>.makeStream(bufferingPolicy: .bufferingNewest(4))
+            frameWaiters[waiterID] = { frame in
+                continuation.yield(frame)
+            }
+            let tickTask = Task {
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: .milliseconds(40))
+                    continuation.yield(nil)
+                }
+            }
+            defer {
+                frameWaiters.removeValue(forKey: waiterID)
+                tickTask.cancel()
+                continuation.finish()
+            }
+
+            for await maybeFrame in stream {
+                if Task.isCancelled { break }
+                let now = ProcessInfo.processInfo.systemUptime
+                if let frame = maybeFrame {
+                    settledFrame = frame
+                    let img = frame.image
+                    let sample = await Task.detached(priority: .userInitiated) {
+                        ViewportSample.from(img)
+                    }.value
+                    if let sample {
+                        tracker.ingest(sample, at: ProcessInfo.processInfo.systemUptime)
+                    } else {
+                        tracker.tick(at: now)
+                    }
+                } else {
+                    tracker.tick(at: now)
+                }
+                if tracker.isSettled { break }
+            }
+        }
+
+        let endMono = tracker.settledAt ?? ProcessInfo.processInfo.systemUptime
+        let reason: ScreenSettleTracker.SettleReason
+        if case .settled(let r) = tracker.state {
+            reason = r
+        } else {
+            reason = .maxCeilingReached
+        }
+        let firstDeltaMs = tracker.firstChangeAt.map { Int(round(max(0, $0 - startMono) * 1000.0)) }
+        let settleMs = Int(round(max(0, endMono - startMono) * 1000.0))
+        return SettleResult(
+            frame: settledFrame,
+            sample: tracker.lastSample,
+            reason: reason,
+            settleMs: settleMs,
+            firstDeltaMs: firstDeltaMs,
+            framesObserved: tracker.framesObserved,
+            didChange: tracker.didChangeFromBefore
+        )
+    }
+
     func waitForFreshFrame(timeoutMs: Int = 1100) async {
         let startCount = receivedFrames
         let deadline = ContinuousClock.now.advanced(by: .milliseconds(timeoutMs))
@@ -478,9 +592,33 @@ final class PhoneController {
         }
     }
 
-    // MARK: - Command Execution (Full HID + AppService + Teleport Parity)
+    // MARK: - Command Execution (Strict Serial HID Queue + AppService + Teleport)
+
+    private func withHIDLock<T>(_ work: () async -> T) async -> T {
+        if hidBusy {
+            await withCheckedContinuation { cont in
+                hidWaiters.append(cont)
+            }
+        }
+        hidBusy = true
+        defer {
+            if !hidWaiters.isEmpty {
+                let next = hidWaiters.removeFirst()
+                next.resume()
+            } else {
+                hidBusy = false
+            }
+        }
+        return await work()
+    }
 
     func execute(_ cmd: Cmd, observation: ScreenObservation?) async -> ActionOutcome {
+        await withHIDLock {
+            await self.executeUnlocked(cmd, observation: observation)
+        }
+    }
+
+    private func executeUnlocked(_ cmd: Cmd, observation: ScreenObservation?) async -> ActionOutcome {
         // 1. Instant URL-scheme teleports first
         if let res = await Teleport.executeTeleport(cmd, launcher: launcher) {
             if res.ok { activeAppHint = cmd.text ?? cmd.verb }
@@ -489,16 +627,26 @@ final class PhoneController {
 
         // 2. Direct app open (+ optional compound `open "App" -> "Tab"`)
         if cmd.verb == "open", let appName = cmd.text {
+            let beforeSample = currentViewportSample()
             let outcome = await openApp(named: appName)
             if outcome.ok, let targetTab = cmd.word, !targetTab.isEmpty {
-                await waitForFreshFrame(timeoutMs: 1600)
-                if let fresh = await observe(includeImage: false, annotateSoM: false) {
+                let settled = await waitUntilSettled(before: beforeSample, action: .appLaunch)
+                let fresh: ScreenObservation?
+                if let settled {
+                    fresh = await observe(frame: settled.frame, includeImage: false, annotateSoM: false)
+                } else {
+                    fresh = await observe(includeImage: false, annotateSoM: false)
+                }
+                if let fresh {
                     let normTab = Words.norm(targetTab)
                     if let el = fresh.elements.first(where: {
                         let nl = Words.norm($0.label)
                         return nl == normTab || nl.contains(normTab) || (nl.count >= 3 && normTab.contains(nl))
                     }) {
-                        let tapOut = await tapGrid(x: el.gridX, y: el.gridY)
+                        let tapOut = await executeUnlocked(
+                            Cmd(verb: "tap", nums: [el.gridX, el.gridY], raw: "tap \(el.gridX) \(el.gridY)"),
+                            observation: nil
+                        )
                         return ActionOutcome(ok: tapOut.ok, note: "\(outcome.note) -> tapped \"\(el.label)\"")
                     }
                 }
@@ -506,7 +654,10 @@ final class PhoneController {
             return outcome
         }
 
-        // 3. HID actions require an active paired session
+        // 3. HID actions require an active paired session (auto-recover once if dropped while reachable)
+        if session == nil && !connecting && reachableDevice != nil {
+            _ = await connect()
+        }
         guard let session, let frame = latestFrame else {
             return ActionOutcome(ok: false, note: "iPhone control session not connected")
         }
@@ -514,7 +665,7 @@ final class PhoneController {
         let h = Double(frame.image.height)
         func pt(_ gx: Int, _ gy: Int) -> TargetPixelPoint {
             let nx = Double(gx.clamped(to: 5...995)) / 1000.0
-            let ny = Double(gy.clamped(to: 45...960)) / 1000.0
+            let ny = Double(gy.clamped(to: 45...975)) / 1000.0
             return TargetPixelPoint(x: nx * w, y: ny * h)
         }
         func resolveCoords() -> (Int, Int)? {

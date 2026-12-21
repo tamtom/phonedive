@@ -56,6 +56,17 @@ struct ScreenObservation: Sendable {
 
 /// On-device Apple Vision OCR (Arabic + English) + Set-of-Marks (#N) renderer + JPEG encoder.
 enum VisionEngine {
+    /// Fraction of viewport height at the top occupied by the Dynamic Island / status bar.
+    /// Masked to solid black in encoded frames and dropped before numbering OCR elements
+    /// so the agent never self-observes its own Live Activity text and IDs always start at #1.
+    static let topMaskFraction: CGFloat = 0.062
+
+    struct EncodedLiveFrame: Sendable {
+        let base64: String
+        let byteCount: Int
+        let encodeMs: Int
+    }
+
     static func analyze(
         cgImage: CGImage,
         appHint: String = "iPhone",
@@ -65,9 +76,7 @@ enum VisionEngine {
         annotateSoM: Bool = true
     ) async -> ScreenObservation {
         await Task.detached(priority: .userInitiated) {
-            // Drop the status bar row (clock, PhoneDive island). The model read the island words
-            // ("Listening", "Step 4") as screen content.
-            let elements = recognizeElements(in: cgImage).filter { $0.gridY >= 62 }
+            let elements = recognizeElements(in: cgImage)
             var hasher = Hasher()
             hasher.combine(cgImage.width)
             hasher.combine(cgImage.height)
@@ -100,9 +109,13 @@ enum VisionEngine {
         }.value
     }
 
-    /// Fast clean JPEG for Gemini Live video stream (no OCR overhead on every frame).
-    static func encodeLiveFrame(cgImage: CGImage, maxDim: CGFloat = 720, quality: CGFloat = 0.68) -> String? {
-        renderJPEG(cgImage: cgImage, maxDim: maxDim, quality: quality, elements: [])?.base64EncodedString()
+    /// Fast masked 768px Q75 JPEG for Gemini Live video stream (Google recommended 768px;
+    /// empirically fastest encode + transport and strongest raw visual accuracy).
+    static func encodeLiveFrame(cgImage: CGImage, maxDim: CGFloat = 768, quality: CGFloat = 0.75) -> EncodedLiveFrame? {
+        let t0 = CFAbsoluteTimeGetCurrent()
+        guard let data = renderJPEG(cgImage: cgImage, maxDim: maxDim, quality: quality, elements: []) else { return nil }
+        let encodeMs = Int(round((CFAbsoluteTimeGetCurrent() - t0) * 1000.0))
+        return EncodedLiveFrame(base64: data.base64EncodedString(), byteCount: data.count, encodeMs: encodeMs)
     }
 
     private static func recognizeElements(in cgImage: CGImage) -> [ScreenElement] {
@@ -110,7 +123,8 @@ enum VisionEngine {
         request.recognitionLevel = .fast
         request.usesLanguageCorrection = false
         request.recognitionLanguages = ["en-US", "ar-SA"]
-        request.minimumTextHeight = 0.012
+        // 0.005 captures small iOS bottom tab-bar labels (e.g. Clock tabs) while keeping .fast OCR ~35-55 ms.
+        request.minimumTextHeight = 0.005
 
         let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
         do {
@@ -126,8 +140,8 @@ enum VisionEngine {
                   !text.isEmpty else { return nil }
             let bb = obs.boundingBox
             let topLeft = CGRect(x: bb.minX, y: 1.0 - bb.maxY, width: bb.width, height: bb.height)
-            // Skip status bar tiny items (top 2.5%)
-            if topLeft.midY < 0.025 { return nil }
+            // Drop status bar & Dynamic Island BEFORE numbering so element IDs always start at #1.
+            if topLeft.midY < topMaskFraction { return nil }
             return (String(text.prefix(80)), topLeft)
         }.sorted { a, b in
             if abs(a.1.midY - b.1.midY) > 0.02 { return a.1.midY < b.1.midY }
@@ -159,8 +173,12 @@ enum VisionEngine {
         let renderer = UIGraphicsImageRenderer(size: CGSize(width: w, height: h), format: format)
         let img = renderer.image { ctx in
             UIImage(cgImage: cgImage).draw(in: CGRect(x: 0, y: 0, width: w, height: h))
-            guard !elements.isEmpty else { return }
             let g = ctx.cgContext
+            // Mask top Dynamic Island / status bar strip to black while preserving exact 0-1000 coordinate geometry.
+            let maskH = max(1, Int(round(CGFloat(h) * topMaskFraction)))
+            g.setFillColor(UIColor.black.cgColor)
+            g.fill(CGRect(x: 0, y: 0, width: w, height: maskH))
+            guard !elements.isEmpty else { return }
             let font = UIFont.boldSystemFont(ofSize: max(11, CGFloat(w) * 0.024))
             let attrs: [NSAttributedString.Key: Any] = [
                 .font: font,

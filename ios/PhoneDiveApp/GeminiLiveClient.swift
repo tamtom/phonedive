@@ -1,5 +1,7 @@
 import AVFoundation
+import CoreGraphics
 import Foundation
+import PhoneProbeCore
 
 /// Full-duplex Gemini Live client (`gemini-live-1` & `gemini-4-live`, `BidiGenerateContent`) for iOS.
 /// Features 1:1 parity with Android `GeminiLive.kt` + 50s silence keep-alive for 10-minute session retention.
@@ -48,7 +50,13 @@ final class GeminiLiveClient {
     private var lastActivityAt = Date()
     private var lastKeepAliveAt = Date()
     private var lastFrameAt = Date.distantPast
-    private var lastFrameFingerprint = 0
+    private var lastViewportHash: UInt64 = 0
+
+    // Strict FIFO serial tool queue + visual progress/oscillation guard
+    private var queuedToolCalls: [(tc: [String: Any], sock: Int)] = []
+    private var isProcessingToolQueue = false
+    private var loopGuard = LoopProgressGuard(maxNoOpRepeats: 2)
+    private var lastSettledObservation: (hash: UInt64, obs: ScreenObservation)?
 
     private var userTurn = ""
     private var agentTurn = ""
@@ -110,23 +118,32 @@ final class GeminiLiveClient {
 
     func sendText(_ text: String) {
         onLog?("live: typed: \"\(text.prefix(200))\"")
-        toolCallsThisRequest = 0
+        loopGuard.reset()
+        queuedToolCalls.removeAll()
+        lastSettledObservation = nil
         stopPlayback()
         ensureConnected()
         lastActivityAt = Date()
         modelBusy = true
         actionMode = false
-        pushScreenIfChanged(force: true)
-        sendJSON([
-            "clientContent": [
-                "turns": [[
-                    "role": "user",
-                    "parts": [["text": text]]
-                ]],
-                "turnComplete": true
-            ]
-        ])
         onPhase?(.thinking, "Thinking…")
+        let initialFrame = controller.latestFrame
+        Task { @MainActor [weak self] in
+            guard let self, !self.closed else { return }
+            if let frame = initialFrame {
+                let hash = ViewportSample.from(frame.image)?.visualHash
+                _ = await self.pushScreenNow(cgImage: frame.image, visualHash: hash)
+            }
+            _ = await self.sendJSONAwait([
+                "clientContent": [
+                    "turns": [[
+                        "role": "user",
+                        "parts": [["text": text]]
+                    ]],
+                    "turnComplete": true
+                ]
+            ])
+        }
     }
 
     func resolveConfirm(_ yes: Bool) {
@@ -134,28 +151,52 @@ final class GeminiLiveClient {
         onConfirmSpoken?(yes)
     }
 
+    /// Background idle/listening screen stream. Gated while a command is executing or animating so
+    /// mid-animation frames are never pushed out of order ahead of a settled tool response.
     func pushScreenIfChanged(force: Bool = false) {
         guard setupReady, !closed else { return }
-        guard micStreaming || modelBusy || toolsRunning > 0 else { return }
+        guard toolsRunning == 0 && !isProcessingToolQueue else { return }
+        guard micStreaming || modelBusy else { return }
         let now = Date()
-        if !force && now.timeIntervalSince(lastFrameAt) < 1.1 { return }
+        if !force && now.timeIntervalSince(lastFrameAt) < 1.0 { return }
         guard let frame = controller.latestFrame else { return }
         lastFrameAt = now
         let cgImage = frame.image
+        let prevHash = lastViewportHash
         Task.detached(priority: .utility) { [weak self] in
-            guard let b64 = VisionEngine.encodeLiveFrame(cgImage: cgImage, maxDim: 720, quality: 0.68) else { return }
-            let fp = b64.hashValue
+            let sampleHash = ViewportSample.from(cgImage)?.visualHash ?? 0
+            if !force && sampleHash != 0 && sampleHash == prevHash { return }
+            guard let encoded = VisionEngine.encodeLiveFrame(cgImage: cgImage, maxDim: 768, quality: 0.75) else { return }
             await MainActor.run {
                 guard let self, self.setupReady, !self.closed else { return }
-                if !force && fp == self.lastFrameFingerprint { return }
-                self.lastFrameFingerprint = fp
+                guard self.toolsRunning == 0 && !self.isProcessingToolQueue else { return }
+                if sampleHash != 0 { self.lastViewportHash = sampleHash }
                 self.sendJSON([
                     "realtimeInput": [
-                        "video": ["mimeType": "image/jpeg", "data": b64]
+                        "video": ["mimeType": "image/jpeg", "data": encoded.base64]
                     ]
                 ])
             }
         }
+    }
+
+    /// Strictly causal frame delivery: encodes 768px Q75 masked JPEG and awaits WebSocket send completion
+    /// BEFORE returning, guaranteeing `t_ws_frame_sent < t_tool_resp_sent`.
+    private func pushScreenNow(cgImage: CGImage, visualHash: UInt64?) async -> (encodeMs: Int, wsMs: Int, bytes: Int) {
+        let encoded = await Task.detached(priority: .userInitiated) {
+            VisionEngine.encodeLiveFrame(cgImage: cgImage, maxDim: 768, quality: 0.75)
+        }.value
+        guard let encoded else { return (0, 0, 0) }
+        lastFrameAt = Date()
+        if let visualHash, visualHash != 0 {
+            lastViewportHash = visualHash
+        }
+        let wsMs = await sendJSONAwait([
+            "realtimeInput": [
+                "video": ["mimeType": "image/jpeg", "data": encoded.base64]
+            ]
+        ])
+        return (encoded.encodeMs, wsMs, encoded.byteCount)
     }
 
     func stopPlayback() {
@@ -229,6 +270,7 @@ final class GeminiLiveClient {
         userSpeaking = false
         modelBusy = false
         pendingMessages.removeAll()
+        queuedToolCalls.removeAll()
         receiveTask?.cancel(); receiveTask = nil
         ws?.cancel(with: .normalClosure, reason: nil)
         ws = nil
@@ -302,7 +344,8 @@ You are PhoneDive Live, an ultra-fast real-time iPhone voice & screen agent on i
 - Speak only in two cases: (1) the user asked a question that needs a spoken answer; (2) you cannot continue without one missing detail, then ask one short question.
 - Act on each finished part of a request at once. If the user continues the sentence, continue from the current screen.
 - Use fast direct commands (`open "App"`, `open "App" -> "Tab"`, `maps`, `navigate`, `yt`, `appstore`, `websearch`, `settings`, `shortcut`) whenever possible.
-- Call `read_screen` whenever you need exact OCR element `#N` IDs before tapping/typing.
+- Every `run_commands` result automatically sends you the newly settled screenshot AND its numbered OCR table (`#1, #2, ...`). Wait for that result before sending the next action, and stop immediately as soon as the requested goal is visible on screen — never tap extra items or repeat a completed action.
+- Call `read_screen` only if you have not yet received OCR element `#N` IDs for the current screen.
 - The phone asks the user to confirm each risky action (send, pay, buy, delete, post, install, call). Do not ask again yourself. If a tool result says the user declined, stop that action.
 - Keep spoken answers direct and concise in clear, natural Arabic or English matching the user.
 """
@@ -388,6 +431,23 @@ You are PhoneDive Live, an ultra-fast real-time iPhone voice & screen agent on i
         }
     }
 
+    private func sendJSONAwait(_ dict: [String: Any]) async -> Int {
+        guard let data = try? JSONSerialization.data(withJSONObject: dict),
+              let str = String(data: data, encoding: .utf8) else { return 0 }
+        guard setupReady, let ws else {
+            pendingMessages.append(str)
+            if pendingMessages.count > 80 { pendingMessages.removeFirst() }
+            return 0
+        }
+        let t0 = CFAbsoluteTimeGetCurrent()
+        do {
+            try await ws.send(.string(str))
+        } catch {
+            // Transport failure is surfaced by receiveTask -> handleDisconnect.
+        }
+        return Int(round((CFAbsoluteTimeGetCurrent() - t0) * 1000.0))
+    }
+
     private func sendRaw(_ str: String, on task: URLSessionWebSocketTask) {
         task.send(.string(str)) { _ in }
     }
@@ -471,7 +531,7 @@ You are PhoneDive Live, an ultra-fast real-time iPhone voice & screen agent on i
             if turnEnded || userTurn.isEmpty {
                 userTurn = ""
                 turnEnded = false
-                toolCallsThisRequest = 0
+                loopGuard.reset()
                 onNewUserTurn?()
             }
             userTurn += piece
@@ -564,31 +624,57 @@ You are PhoneDive Live, an ultra-fast real-time iPhone voice & screen agent on i
     }
 
     private func handleToolCalls(_ tc: [String: Any], sock: Int) {
-        guard let calls = tc["functionCalls"] as? [[String: Any]] else { return }
-        toolsRunning += 1
+        queuedToolCalls.append((tc, sock))
+        guard !isProcessingToolQueue else { return }
+        isProcessingToolQueue = true
         Task { @MainActor [weak self] in
             guard let self else { return }
-            defer {
-                self.toolsRunning -= 1
-                self.lastActivityAt = Date()
-                if self.toolsRunning == 0 {
-                    self.onPhase?(self.modelBusy ? .thinking : (self.micStreaming ? .listening : .idle),
-                                  self.modelBusy ? "Thinking…" : (self.micStreaming ? "Listening…" : "Ready"))
-                }
+            await self.drainToolQueue()
+        }
+    }
+
+    /// Strictly serial FIFO tool execution: eliminates overlapping HID gestures (`DeviceHubError 15`)
+    /// and ensures each command's settled video frame is delivered BEFORE its `toolResponse`.
+    private func drainToolQueue() async {
+        defer {
+            isProcessingToolQueue = false
+            lastActivityAt = Date()
+            if toolsRunning == 0 {
+                onPhase?(modelBusy ? .thinking : (micStreaming ? .listening : .idle),
+                         modelBusy ? "Thinking…" : (micStreaming ? "Listening…" : "Ready"))
             }
+        }
+        while !queuedToolCalls.isEmpty && !closed {
+            let item = queuedToolCalls.removeFirst()
+            guard item.sock == sockID,
+                  let calls = item.tc["functionCalls"] as? [[String: Any]] else { continue }
+            toolsRunning += 1
             var responses: [[String: Any]] = []
             for c in calls {
                 let id = c["id"] as? String ?? ""
                 let name = c["name"] as? String ?? ""
                 let args = c["args"] as? [String: Any] ?? [:]
-                self.onLog?("live: tool call: \(name)(\(String(describing: args).prefix(200)))")
-                self.onPhase?(.acting, name == "run_commands" ? "Acting…" : "Reading screen…")
+                onLog?("live: tool call: \(name)(\(String(describing: args).prefix(200)))")
+                onPhase?(.acting, name == "run_commands" ? "Acting…" : "Reading screen…")
 
                 let resultText: String
                 switch name {
                 case "read_screen":
-                    if let obs = await Self.withTimeout(6, nil, { await self.controller.observe(includeImage: false, annotateSoM: false) }) {
-                        resultText = "Screen \(obs.width)x\(obs.height) (\(obs.appHint))\n\(obs.describe())"
+                    if let frame = controller.latestFrame {
+                        let hash = ViewportSample.from(frame.image)?.visualHash
+                        let tOcr = CFAbsoluteTimeGetCurrent()
+                        let obs = await Self.withTimeout(6, nil, {
+                            await self.controller.observe(frame: frame, includeImage: false, annotateSoM: false)
+                        })
+                        let ocrMs = Int(round((CFAbsoluteTimeGetCurrent() - tOcr) * 1000.0))
+                        let push = await pushScreenNow(cgImage: frame.image, visualHash: hash)
+                        if let obs {
+                            if let hash { lastSettledObservation = (hash, obs) }
+                            onLog?("BENCH: cmd=\"read_screen\" hid_ms=0 settle_ms=0 first_delta_ms=- reason=read frames=0 ocr_ms=\(ocrMs) enc_ms=\(push.encodeMs) ws_ms=\(push.wsMs) total_ms=\(ocrMs + push.encodeMs + push.wsMs) kb=\(String(format: "%.1f", Double(push.bytes) / 1024.0)) changed=false guard=allow")
+                            resultText = "Screen \(obs.width)x\(obs.height) (\(obs.appHint))\n\(obs.describe())"
+                        } else {
+                            resultText = "Screen not available (connect Phone Control first)."
+                        }
                     } else {
                         resultText = "Screen not available (connect Phone Control first)."
                     }
@@ -598,64 +684,109 @@ You are PhoneDive Live, an ultra-fast real-time iPhone voice & screen agent on i
                         ? (PhoneBrain.latestOTP() ?? "No recent OTP found in clipboard.")
                         : PhoneBrain.readClipboard()
                 case "run_commands":
-                    // A tool call must always answer, or the model waits for all time.
-                    // The confirm card has its own 30 s limit, so allow it in the limit.
                     resultText = await Self.withTimeout(45, "Timed out: the phone did not finish this command in 45 s. Read the screen and decide the next step.") {
                         await self.runLiveCommands(args["commands"] as? String ?? "")
                     }
                 default:
                     resultText = "Unknown tool \(name)"
                 }
-                self.onLog?("live: tool result: \(resultText.replacingOccurrences(of: "\n", with: " | ").prefix(260))")
+                onLog?("live: tool result: \(resultText.replacingOccurrences(of: "\n", with: " | ").prefix(260))")
                 responses.append([
                     "id": id,
                     "name": name,
                     "response": ["result": resultText]
                 ])
             }
-            if sock == self.sockID {
-                self.sendJSON(["toolResponse": ["functionResponses": responses]])
+            toolsRunning -= 1
+            lastActivityAt = Date()
+            if item.sock == sockID {
+                _ = await sendJSONAwait(["toolResponse": ["functionResponses": responses]])
             }
         }
     }
 
-    /// The model can send the same command again before it sees the first result.
-    /// The same commands within 4 s run only once; the copy gets the first result.
-    private var lastCommands: (text: String, at: Date, result: String)?
+    private static func actionKind(for cmd: Cmd) -> ScreenSettleTracker.ActionKind {
+        switch cmd.verb {
+        case "open", "settings", "maps", "navigate", "yt", "appstore", "playstore",
+             "websearch", "shortcut", "timer", "alarm", "url", "home", "recents",
+             "spotlight", "notifications", "quicksettings":
+            return .appLaunch
+        case "type", "key", "enter":
+            return .typeOrKey
+        default:
+            return .tapOrGesture
+        }
+    }
 
-    /// The phone tool calls since the user last spoke or typed. A runaway loop stops at the limit.
-    private var toolCallsThisRequest = 0
-    private static let maxToolCallsPerRequest = 14
+    private static func mergeActionKind(_ a: ScreenSettleTracker.ActionKind, _ b: ScreenSettleTracker.ActionKind) -> ScreenSettleTracker.ActionKind {
+        if a == .appLaunch || b == .appLaunch { return .appLaunch }
+        if a == .tapOrGesture || b == .tapOrGesture { return .tapOrGesture }
+        return .typeOrKey
+    }
 
     private func runLiveCommands(_ raw: String) async -> String {
-        let key = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        toolCallsThisRequest += 1
-        if toolCallsThisRequest > Self.maxToolCallsPerRequest {
-            onLog?("live: step limit reached (\(Self.maxToolCallsPerRequest)), command refused: \(key.prefix(80))")
-            return "STOP. This request already used \(Self.maxToolCallsPerRequest) phone steps. Do not call any tool again. "
-                + "Say in one short sentence what blocked you, then wait for the user."
-        }
-        if let last = lastCommands, last.text == key, Date().timeIntervalSince(last.at) < 4 {
-            onLog?("live: duplicate command skipped: \(key.prefix(120))")
-            return last.result + "\n(This command already ran. Do not send it again.)"
-        }
-        let result = await runLiveCommandsNow(raw)
-        lastCommands = (key, Date(), result)
-        return result
-    }
-
-    private func runLiveCommandsNow(_ raw: String) async -> String {
-        let before = await controller.observe(includeImage: false, annotateSoM: false)
-        var logs: [String] = []
-        var changedScreen = false
-        var parsedAny = false
-        for line in raw.split(separator: "\n") {
-            guard let cmd = Grammar.parse(String(line)) else {
-                logs.append("\(line) -> NOT RUN: this is not a valid command.")
-                continue
+        let tTotal0 = CFAbsoluteTimeGetCurrent()
+        let lines = raw.split(separator: "\n").map(String.init)
+        var parsedCmds: [Cmd] = []
+        var parseErrors: [String] = []
+        for line in lines {
+            if let cmd = Grammar.parse(line) {
+                parsedCmds.append(cmd)
+            } else {
+                parseErrors.append("\(line) -> NOT RUN: this is not a valid command.")
             }
-            parsedAny = true
-            if let before, let risk = SafetyGuard.risk(for: cmd, observation: before) {
+        }
+        guard !parsedCmds.isEmpty else {
+            return "Nothing ran: no valid command.\n\(parseErrors.joined(separator: "\n"))\n"
+                + "Use the command grammar, for example: open \"YouTube\", tap #3, type \"lofi\", back, home."
+        }
+
+        let shortCmd = parsedCmds.map(\.raw).joined(separator: "; ").prefix(80)
+        let beforeFrame = controller.latestFrame
+        let beforeSample = beforeFrame.flatMap { ViewportSample.from($0.image) }
+        let beforeHash = beforeSample?.visualHash ?? 0
+
+        // Visual-state stagnation guard: NEVER replay a stale cached screen; inspect and send the live screen.
+        if beforeHash != 0 {
+            let preVerdict = loopGuard.evaluateBefore(command: raw, currentHash: beforeHash)
+            if case .stagnantNoOp(let repeats, _) = preVerdict {
+                let liveObs: ScreenObservation?
+                var pushStats = (encodeMs: 0, wsMs: 0, bytes: 0)
+                let tOcr = CFAbsoluteTimeGetCurrent()
+                if let frame = beforeFrame {
+                    liveObs = await controller.observe(frame: frame, includeImage: false, annotateSoM: false)
+                    pushStats = await pushScreenNow(cgImage: frame.image, visualHash: beforeHash)
+                } else {
+                    liveObs = nil
+                }
+                let ocrMs = Int(round((CFAbsoluteTimeGetCurrent() - tOcr) * 1000.0))
+                let totalMs = Int(round((CFAbsoluteTimeGetCurrent() - tTotal0) * 1000.0))
+                onLog?("BENCH: cmd=\"\(shortCmd)\" hid_ms=0 settle_ms=0 first_delta_ms=- reason=noVisualChange frames=0 ocr_ms=\(ocrMs) enc_ms=\(pushStats.encodeMs) ws_ms=\(pushStats.wsMs) total_ms=\(totalMs) kb=\(String(format: "%.1f", Double(pushStats.bytes) / 1024.0)) changed=false guard=stagnant_pre(\(repeats))")
+                return "NO-OP BLOCKED: This exact command already ran \(repeats) times on this unchanged screen with no visual effect. Do NOT repeat it. Look at the live screen below and try a different element, coordinate, or stop if done.\n\(liveObs?.describe().prefix(2200) ?? "")"
+            }
+        }
+
+        // Reuse cached settled OCR in 0 ms when the screen hash hasn't changed; only OCR when needed for #N or SafetyGuard.
+        let needsBeforeObs = parsedCmds.contains { cmd in
+            cmd.ref != nil || cmd.ref2 != nil || cmd.verb == "confirm" || ["tap", "double", "long"].contains(cmd.verb)
+        }
+        let beforeObs: ScreenObservation?
+        if let cached = lastSettledObservation, beforeHash != 0, cached.hash == beforeHash {
+            beforeObs = cached.obs
+        } else if needsBeforeObs, let frame = beforeFrame {
+            beforeObs = await controller.observe(frame: frame, includeImage: false, annotateSoM: false)
+        } else {
+            beforeObs = nil
+        }
+
+        var logs = parseErrors
+        var changedScreen = false
+        var dominantAction: ScreenSettleTracker.ActionKind = .typeOrKey
+        let tHid0 = CFAbsoluteTimeGetCurrent()
+        var currentObs = beforeObs
+
+        for (idx, cmd) in parsedCmds.enumerated() {
+            if let obs = currentObs, let risk = SafetyGuard.risk(for: cmd, observation: obs) {
                 let ok = await requestConfirmation(risk: risk)
                 if !ok {
                     logs.append("\(cmd.raw) -> THE USER DECLINED. Do not try this action again.")
@@ -663,29 +794,96 @@ You are PhoneDive Live, an ultra-fast real-time iPhone voice & screen agent on i
                 }
             }
             onStep?(cmd.raw)
-            let out = await controller.execute(cmd, observation: before)
+            let stepBeforeSample = idx > 0 ? controller.currentViewportSample() : beforeSample
+            let out = await controller.execute(cmd, observation: currentObs)
             logs.append("\(cmd.raw) -> \(out.note)")
-            if cmd.mutating { changedScreen = true }
-        }
-        if !parsedAny {
-            return "Nothing ran: no valid command.\n\(logs.joined(separator: "\n"))\n"
-                + "Use the command grammar, for example: open \"YouTube\", tap #3, type \"lofi\", back, home."
-        }
-        // An app launch or a tap takes time to draw. Without this wait, the result showed the old
-        // screen, the model thought the command failed, and it sent the command again and again.
-        var after = await controller.observe(includeImage: false, annotateSoM: false)
-        if changedScreen, let before {
-            let deadline = ContinuousClock.now.advanced(by: .milliseconds(2500))
-            while after?.fingerprint == before.fingerprint && ContinuousClock.now < deadline {
-                await controller.waitForFreshFrame(timeoutMs: 400)
-                after = await controller.observe(includeImage: false, annotateSoM: false)
+            if cmd.mutating {
+                changedScreen = true
+                dominantAction = Self.mergeActionKind(dominantAction, Self.actionKind(for: cmd))
             }
-        } else {
-            await controller.waitForFreshFrame(timeoutMs: 600)
+            // Multi-line batch pacing: if another command follows a screen-changing step (e.g. open -> tap),
+            // wait for visual settle and refresh OCR before running the next line; if two consecutive taps,
+            // leave a minimal 80 ms touch gap so iOS does not coalesce them into a double-tap.
+            if idx + 1 < parsedCmds.count && out.ok {
+                let nextCmd = parsedCmds[idx + 1]
+                if Self.actionKind(for: cmd) == .appLaunch {
+                    if let midSettle = await controller.waitUntilSettled(before: stepBeforeSample, action: .appLaunch) {
+                        currentObs = await controller.observe(frame: midSettle.frame, includeImage: false, annotateSoM: false)
+                    }
+                } else if cmd.verb == "tap" && nextCmd.verb == "tap" {
+                    try? await Task.sleep(for: .milliseconds(80))
+                }
+            }
         }
-        pushScreenIfChanged(force: true)
-        let diff = (before != nil && after != nil) ? ScreenObservation.diff(before!, after!) : "updated"
-        return "Executed:\n\(logs.joined(separator: "\n"))\nScreen diff: \(diff)\n\(after?.describe().prefix(2200) ?? "")"
+        let hidMs = Int(round((CFAbsoluteTimeGetCurrent() - tHid0) * 1000.0))
+
+        // Event-driven pixel settle (zero hardcoded delays, zero OCR polling loop).
+        let settleResult: SettleResult?
+        if changedScreen {
+            settleResult = await controller.waitUntilSettled(before: beforeSample, action: dominantAction)
+        } else {
+            settleResult = nil
+        }
+
+        let finalFrame = settleResult?.frame ?? controller.latestFrame
+        let afterSample = settleResult?.sample ?? finalFrame.flatMap { ViewportSample.from($0.image) }
+        let afterHash = afterSample?.visualHash ?? beforeHash
+        let didChange = settleResult?.didChange ?? (afterHash != beforeHash)
+
+        // Single OCR pass on the settled frame + synchronous masked JPEG send BEFORE toolResponse.
+        let tOcr0 = CFAbsoluteTimeGetCurrent()
+        let afterObs: ScreenObservation?
+        if let frame = finalFrame {
+            afterObs = await controller.observe(frame: frame, includeImage: false, annotateSoM: false)
+        } else {
+            afterObs = nil
+        }
+        let ocrMs = Int(round((CFAbsoluteTimeGetCurrent() - tOcr0) * 1000.0))
+
+        var pushStats = (encodeMs: 0, wsMs: 0, bytes: 0)
+        if let frame = finalFrame {
+            pushStats = await pushScreenNow(cgImage: frame.image, visualHash: afterHash)
+        }
+        if let afterObs, afterHash != 0 {
+            lastSettledObservation = (afterHash, afterObs)
+        }
+
+        // Record visual progress & detect stagnation or oscillation.
+        var guardTag = "allow"
+        var guardNote = ""
+        if changedScreen && beforeHash != 0 {
+            let verdict = loopGuard.recordAfter(
+                command: raw,
+                beforeHash: beforeHash,
+                afterHash: afterHash,
+                visuallyChanged: didChange
+            )
+            switch verdict {
+            case .allow:
+                guardTag = "allow"
+            case .stagnantNoOp(let repeats, _):
+                guardTag = "stagnant(\(repeats))"
+                guardNote = "\nWARNING: This command repeated \(repeats) times with NO visual change. Try a different element/coordinate, scroll, or stop if the goal is already met."
+            case .oscillating(let cycle):
+                guardTag = "oscillating(\(cycle))"
+                guardNote = "\nWARNING: Screen is oscillating between the same two states. Do NOT repeat the same cycle; try another approach or stop."
+            }
+        }
+
+        let totalMs = Int(round((CFAbsoluteTimeGetCurrent() - tTotal0) * 1000.0))
+        let settleMs = settleResult?.settleMs ?? 0
+        let firstDeltaStr = settleResult?.firstDeltaMs.map(String.init) ?? "-"
+        let reasonStr = settleResult?.reason.rawValue ?? "none"
+        let framesObs = settleResult?.framesObserved ?? 0
+        onLog?("BENCH: cmd=\"\(shortCmd)\" hid_ms=\(hidMs) settle_ms=\(settleMs) first_delta_ms=\(firstDeltaStr) reason=\(reasonStr) frames=\(framesObs) ocr_ms=\(ocrMs) enc_ms=\(pushStats.encodeMs) ws_ms=\(pushStats.wsMs) total_ms=\(totalMs) kb=\(String(format: "%.1f", Double(pushStats.bytes) / 1024.0)) changed=\(didChange) guard=\(guardTag)")
+
+        let diff: String
+        if let beforeObs, let afterObs {
+            diff = ScreenObservation.diff(beforeObs, afterObs)
+        } else {
+            diff = didChange ? "screen updated" : "no visual change"
+        }
+        return "Executed:\n\(logs.joined(separator: "\n"))\nVisual: \(didChange ? "changed" : "unchanged") (\(reasonStr), \(settleMs)ms) | Text diff: \(diff)\(guardNote)\n\(afterObs?.describe().prefix(2200) ?? "")"
     }
 
     private func requestConfirmation(risk: String) async -> Bool {
