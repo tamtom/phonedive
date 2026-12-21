@@ -510,6 +510,19 @@ final class PhoneDiveAgent {
             task.extraContext = prefs.phoneBrainEnabled ? PhoneBrain.readClipboard() : "Phone Brain is disabled."
             return (false, true, false, nil)
 
+        case "list_apps":
+            let q = cmd.text ?? ""
+            let installed = controller.launcher.installedApps()
+            let matches = AppCatalog.searchNames(query: q, installedApps: installed, limit: 25)
+            task.extraContext = matches.isEmpty
+                ? "No installed apps matched \"\(q)\"."
+                : "Installed apps: \(matches.joined(separator: ", "))"
+            return (false, true, false, nil)
+
+        case "device_info":
+            task.extraContext = LocalTools.deviceSummary(activeApp: controller.activeAppHint)
+            return (false, true, false, nil)
+
         case "note":
             if let n = cmd.text { task.notes.append(n) }
             return (false, false, false, nil)
@@ -536,9 +549,10 @@ final class PhoneDiveAgent {
                 recordTraceStep(cmd: cmd, obs: obs, task: task)
             }
             let kind: ScreenSettleTracker.ActionKind = switch cmd.verb {
-            case "open", "settings", "maps", "navigate", "yt", "appstore", "playstore", "websearch", "shortcut", "url", "home":
+            case "open", "appsearch", "settings", "maps", "navigate", "yt", "appstore", "playstore",
+                 "websearch", "whatsapp", "sms", "mail", "call", "shortcut", "url", "home":
                 .appLaunch
-            case "type", "key", "enter":
+            case "type", "replace", "key", "enter", "set_clip":
                 .typeOrKey
             default:
                 .tapOrGesture

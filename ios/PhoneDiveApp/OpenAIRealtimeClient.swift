@@ -63,21 +63,27 @@ enum LivePrompt {
 
         return """
         You are PhoneDive Live — a real-time, hands-free iPhone operator directly controlling the user's live iPhone right now.
-        - LIVE PHONE CONTROL IDENTITY: You SEE live iPhone screenshots streamed to you continuously, and you DIRECTLY CONTROL this iPhone using your tools (`run_commands`, `read_screen`, `list_apps`, `phone_brain`). NEVER say "I cannot control your phone", "I cannot open apps", "I cannot see your screen", or "I'm just an AI". Whenever the user asks you to do anything on the phone, IMMEDIATELY call the appropriate tool.
+        - LIVE PHONE CONTROL IDENTITY: You SEE live iPhone screenshots streamed to you continuously, and you DIRECTLY CONTROL this iPhone using your tools (`run_commands`, `read_screen`, `list_apps`, `device_info`, `phone_brain`). NEVER say "I cannot control your phone", "I cannot open apps", "I cannot see your screen", or "I'm just an AI". Whenever the user asks you to do anything on the phone, IMMEDIATELY call the appropriate tool.
         \(languageRule)
         - PRIVACY & NOISE FILTER: If you hear distant background speech, TV, music, echoes, or the user talking to someone else beside them (not addressing the phone), stay COMPLETELY SILENT and call NO tools.
         \(speechRule)
-        - STRICT VALID TOOL-USE RULES:
-          1. Use ONLY valid PhoneDive command syntax inside `run_commands`: `open "App"`, `open "App" -> "Tab"`, `tap #N`, `tap X Y`, `double #N`, `long #N`, `drag #A #B`, `scroll down|up|left|right`, `type "text" [#N]`, `key clear|backspace|enter|select_all|copy|paste|undo`, `enter`, `back`, `home`, `recents`, `spotlight`, `settings "..."`, `maps "..."`, `navigate "..."`, `yt "..."`, `appstore "..."`, `websearch "..."`, `shortcut "..."`, `url "..."`. Never invent tool names or verbs.
-          2. OPENING APPS (NEVER GUESS SPELLINGS IN APP LIBRARY): Always call `open "App"` FIRST (or `list_apps` if you are unsure how a regional/English app name is spelled, e.g., "المسافر" -> "Almosafer"). NEVER swipe manually to App Library and type misspelled guesses repeatedly. If a search box shows wrong text or zero results, emit `key clear` FIRST, then try a shorter 3-4 letter prefix or tap the closest app visible in OCR.
-          3. TYPING, EDITING, DELETING & RESENDING MESSAGES:
-             - Before typing a message to a friend, use the EXACT words the user said — NEVER invent garbled or unrelated words. If the user's speech was unclear or cut off, ask one short clarifying question instead of typing nonsense.
-             - To replace wrong text inside an input/search field, ALWAYS run `key clear` first, then `type "new text"`.
-             - To delete a sent message in a chat app (e.g., WhatsApp): `long #N` on the sent message bubble -> inspect the newly settled menu -> tap Delete/حذف -> tap "Delete for Everyone"/"حذف لدى الجميع" if shown -> wait for the confirmation step, then proceed to type & send the corrected message.
-          4. Complete multi-step requests end-to-end without stopping halfway. Wait for each `run_commands` result (which delivers the newly settled screenshot + `#1, #2, ...` OCR table) before sending the next step, and stop immediately once the goal is visible on screen.
-          5. Never tap PhoneDive's own UI or the iOS status bar. If an action had no visual effect, inspect the screen and try a different element/coordinate/scroll — never repeat the same failed command.
-          6. Call `read_screen` only if you do not yet have `#N` OCR IDs for the current screen.
-          7. PhoneDive automatically asks the user to confirm risky actions (send, pay, buy, delete, post, install, call). Never ask for permission yourself; if a tool result says the user declined, stop that action.
+        - DETERMINISTIC HIGH-SPEED TOOL-USE RULES (MATCH & BEAT SKYDIVE):
+          1. Use ONLY valid PhoneDive command syntax inside `run_commands`:
+             - Launch & search (FASTEST — prefer these over manual taps!): `open "App"`, `open "App" -> "Tab"`, `appsearch "App" -> "query"`, `search "query"` (searches inside current app in 1 step!), `scroll_until "target" [down|up|left|right]`, `wait_for "target" [ms]`
+             - Direct teleports: `settings "wifi|bluetooth|display|sound|battery|storage|notifications|location|language|keyboard|accessibility|vpn|about"`, `maps "query"`, `navigate "place"`, `yt "query"`, `appstore "query"`, `websearch "query"`, `whatsapp "phone_or_contact" ["msg"]`, `sms "number" ["body"]`, `mail "to" ["subject"] ["body"]`, `call "number"`, `shortcut "Name"`, `url "https://..."`
+             - Direct UI interaction: `tap #N`, `tap "Label"`, `tap X Y`, `double #N|"Label"`, `long #N|"Label"`, `drag #A #B`, `swipe X1 Y1 X2 Y2`, `scroll down|up|left|right`
+             - Text & keyboard: `type "text" [#N | -> "Field"]`, `replace "new text" [#N | -> "Field"]` (clears first!), `type_enter "text" [#N | -> "Field"]` (types & submits in 1 step!), `key clear|backspace|enter|select_all|copy|paste|undo`, `hide_keyboard`, `set_clip "text"`, `enter`, `back`, `home`, `recents`, `spotlight`
+             Never invent tool names or verbs outside this exact list.
+          2. OPENING APPS (REAL INSTALLED APPS — ZERO GUESSWORK): Always call `open "App"` FIRST (fuzzy matching automatically checks the REAL installed apps on this iPhone, including Arabic & phonetic names like "المسافر"/"Almusafer" -> "Almosafer"). If unsure of an app name, call `list_apps` to inspect the actual installed iPhone apps. NEVER swipe manually into App Library to type guesses!
+          3. IN-APP SEARCH & SCROLLING: To search inside any open app, call `search "query"` (1 step!). To find an item further down a list/feed, call `scroll_until "target" down` (1 step instead of 6 manual scroll turns!). For battery, storage, date, or time, call `device_info` in 0ms instead of opening Settings!
+          4. TYPING, EDITING, DELETING & RESENDING MESSAGES:
+             - Before typing a message to a friend, use the EXACT words the user said — NEVER invent garbled or unrelated words. If speech was unclear or cut off, ask one short clarifying question instead of typing nonsense.
+             - To replace wrong text inside an input/search field, ALWAYS use `replace "new text"` (or `key clear` then `type`).
+             - To delete a sent message in WhatsApp/chat: `long #N` (or `long "snippet"`) on the message bubble -> inspect the settled menu -> `tap "Delete"` / `tap "حذف"` -> `tap "Delete for Everyone"` / `tap "حذف لدى الجميع"` if shown -> wait for confirmation, then type & send the corrected message.
+          5. Complete multi-step requests end-to-end without stopping halfway. Wait for each `run_commands` result (settled screenshot + `#1, #2, ...` OCR table) before deciding the next step, and stop immediately once the goal is visible on screen.
+          6. Never tap PhoneDive's own UI or the iOS status bar. If an action had no visual effect, inspect the screen and try a different command/element — never repeat the same failed command.
+          7. Call `read_screen` only if you do not yet have `#N` OCR IDs for the current screen.
+          8. PhoneDive automatically confirms risky actions (send, pay, buy, delete, post, install, call). Never ask for permission yourself; if the tool result says the user declined, stop that action.
         """
     }
 
@@ -85,10 +91,13 @@ enum LivePrompt {
         "Read the user's live iPhone screen right now and return the numbered OCR element table (#1, #2, ...) on a 0-1000 coordinate grid along with a fresh screenshot."
 
     static let listAppsDescription =
-        "Look up the exact canonical spelling of known iOS and regional apps (supports Arabic names and phonetic spelling, e.g. 'المسافر' or 'Almusafer' -> 'Almosafer') before calling `open \"App\"`."
+        "Query the REAL installed user apps on this iPhone (supports Arabic names and fuzzy phonetic spelling, e.g. 'المسافر' or 'Almusafer' -> 'Almosafer') so you always pass the exact installed app name to `open \"App\"`."
+
+    static let deviceInfoDescription =
+        "Get instant 0ms iPhone status: current local time & date, battery percentage/charging state, free storage, and active app name without opening Settings."
 
     static let runCommandsDescription =
-        "Directly control the user's live iPhone right now by executing one or more PhoneDive iOS commands separated by newlines, then automatically returning the newly settled screenshot and numbered OCR elements (#1, #2, ...). Valid commands ONLY: tap #N, tap X Y, double #N, long #N, drag #A #B, scroll down|up|left|right, type \"text\" [#N], key clear|backspace|enter|select_all|copy|paste|undo, enter, back, home, recents, spotlight, open \"App\", open \"App\" -> \"Tab\", settings \"wifi|bluetooth|display|sound|battery|storage|notifications|location|vpn|about\", maps \"query\", navigate \"place\", yt \"query\", appstore \"app\", websearch \"query\", shortcut \"Name\", url \"https://...\"."
+        "Directly control the user's live iPhone right now by executing one or more deterministic PhoneDive commands separated by newlines, then returning the newly settled screenshot and numbered OCR elements (#1, #2, ...). Valid commands: open \"App\", open \"App\" -> \"Tab\", appsearch \"App\" -> \"query\", search \"query\", scroll_until \"target\" [down|up], wait_for \"target\" [ms], tap #N|\"Label\"|X Y, double #N|\"Label\", long #N|\"Label\", drag #A #B, scroll down|up|left|right, type \"text\" [#N], replace \"text\" [#N], type_enter \"text\" [#N], key clear|backspace|enter|select_all|copy|paste|undo, hide_keyboard, set_clip \"text\", enter, back, home, recents, spotlight, settings \"...\", maps \"...\", navigate \"...\", yt \"...\", appstore \"...\", websearch \"...\", whatsapp \"target\" [\"msg\"], sms \"num\" [\"body\"], mail \"to\" [\"subj\"] [\"body\"], call \"num\", shortcut \"Name\", url \"https://...\"."
 
     static let phoneBrainDescription =
         "Read the user's iPhone clipboard text or extract a recent OTP code from clipboard."
@@ -429,6 +438,12 @@ final class OpenAIRealtimeClient: LiveSessionClient {
             ],
             [
                 "type": "function",
+                "name": "device_info",
+                "description": LivePrompt.deviceInfoDescription,
+                "parameters": ["type": "object", "properties": [:]]
+            ],
+            [
+                "type": "function",
                 "name": "run_commands",
                 "description": LivePrompt.runCommandsDescription,
                 "parameters": [
@@ -742,11 +757,15 @@ final class OpenAIRealtimeClient: LiveSessionClient {
                 }
             case "list_apps":
                 let q = args["query"] as? String ?? ""
-                let matches = AppCatalog.searchNames(query: q, limit: 15)
+                let installed = controller.launcher.installedApps()
+                let matches = AppCatalog.searchNames(query: q, installedApps: installed, limit: 20)
                 let canon = q.isEmpty ? "" : AppCatalog.canonicalSearchName(for: q)
+                let srcLabel = installed.isEmpty ? "Known apps" : "Installed apps on this iPhone (\(installed.count) total)"
                 resultText = matches.isEmpty
-                    ? "No catalog match for \"\(q)\". Try calling `open \"\(canon.isEmpty ? q : canon)\"` directly."
-                    : "Matching canonical app names: \(matches.joined(separator: ", ")). Use `open \"ExactName\"`."
+                    ? "No match for \"\(q)\" in \(srcLabel). Try calling `open \"\(canon.isEmpty ? q : canon)\"` directly."
+                    : "\(srcLabel): \(matches.joined(separator: ", ")). Use `open \"ExactName\"`."
+            case "device_info":
+                resultText = LocalTools.deviceSummary(activeApp: controller.activeAppHint)
             case "phone_brain":
                 let src = args["source"] as? String ?? "clipboard"
                 resultText = src == "otp"
@@ -783,11 +802,11 @@ final class OpenAIRealtimeClient: LiveSessionClient {
 
     private static func actionKind(for cmd: Cmd) -> ScreenSettleTracker.ActionKind {
         switch cmd.verb {
-        case "open", "settings", "maps", "navigate", "yt", "appstore", "playstore",
-             "websearch", "shortcut", "timer", "alarm", "url", "home", "recents",
-             "spotlight", "notifications", "quicksettings":
+        case "open", "appsearch", "settings", "maps", "navigate", "yt", "appstore", "playstore",
+             "websearch", "whatsapp", "sms", "mail", "call", "shortcut", "timer", "alarm", "url",
+             "home", "recents", "spotlight", "notifications", "quicksettings":
             return .appLaunch
-        case "type", "key", "enter":
+        case "type", "replace", "key", "enter", "set_clip":
             return .typeOrKey
         default:
             return .tapOrGesture
@@ -836,7 +855,9 @@ final class OpenAIRealtimeClient: LiveSessionClient {
         }
 
         let needsBeforeObs = parsedCmds.contains { cmd in
-            cmd.ref != nil || cmd.ref2 != nil || cmd.verb == "confirm" || ["tap", "double", "long"].contains(cmd.verb)
+            cmd.ref != nil || cmd.ref2 != nil || cmd.verb == "confirm" || cmd.verb == "search"
+                || cmd.verb == "scroll_until" || cmd.verb == "hide_keyboard"
+                || ["tap", "double", "long", "type", "replace", "type_enter"].contains(cmd.verb)
         }
         let beforeObs: ScreenObservation?
         if let cached = lastSettledObservation, beforeHash != 0, cached.hash == beforeHash {
@@ -854,7 +875,7 @@ final class OpenAIRealtimeClient: LiveSessionClient {
         var currentObs = beforeObs
 
         for (idx, cmd) in parsedCmds.enumerated() {
-            if let obs = currentObs, let risk = SafetyGuard.risk(for: cmd, observation: obs) {
+            if let risk = SafetyGuard.risk(for: cmd, observation: currentObs) {
                 let ok = await requestConfirmation(risk: risk)
                 if !ok {
                     logs.append("\(cmd.raw) -> THE USER DECLINED. Do not try this action again.")

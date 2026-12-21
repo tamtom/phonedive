@@ -35,6 +35,20 @@ object LocalTools {
         return sb.toString()
     }
 
+    /** 0ms deterministic snapshot of battery, storage, local date/time, and active app for Live & turn-based tools. */
+    fun deviceSummary(ctx: Context, activeApp: String): String {
+        val bm = ctx.getSystemService(BatteryManager::class.java)
+        val pct = bm?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY) ?: -1
+        val intent = ctx.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        val status = intent?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
+        val charging = status == BatteryManager.BATTERY_STATUS_CHARGING || status == BatteryManager.BATTERY_STATUS_FULL
+        val now = ZonedDateTime.now().format(DateTimeFormatter.ofPattern("h:mm a, EEEE d MMM yyyy", Locale.US))
+        val st = StatFs(Environment.getDataDirectory().path)
+        val freeGb = st.availableBytes / (1024.0 * 1024.0 * 1024.0)
+        val totalGb = st.totalBytes / (1024.0 * 1024.0 * 1024.0)
+        return "Time: $now | Battery: $pct%${if (charging) " (charging)" else ""} | Storage: ${"%.1f".format(Locale.US, freeGb)} GB free / ${"%.0f".format(Locale.US, totalGb)} GB | App: $activeApp"
+    }
+
     /** Returns an instant local answer if the request is math, unit conversion, world time, or device status. */
     fun answer(ctx: Context, raw: String): String? {
         val text = arabicDigitsToLatin(raw).trim()

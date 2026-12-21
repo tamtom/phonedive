@@ -305,6 +305,10 @@ class GeminiLiveClient(
                     .put("properties", JSONObject()
                         .put("query", JSONObject().put("type", "STRING").put("description", "Optional app name or Arabic alias to search (e.g. 'المسافر' or 'Almusafer').")))))
             .put(JSONObject()
+                .put("name", "device_info")
+                .put("description", LivePrompt.DEVICE_INFO_DESC)
+                .put("parameters", JSONObject().put("type", "OBJECT").put("properties", JSONObject())))
+            .put(JSONObject()
                 .put("name", "run_commands")
                 .put("description", LivePrompt.RUN_COMMANDS_DESC)
                 .put("parameters", JSONObject()
@@ -547,6 +551,7 @@ class GeminiLiveClient(
                             if (matches.isEmpty()) "No installed app matched \"$q\"."
                             else "Installed apps: ${matches.joinToString(", ")}. Use `open \"ExactName\"`."
                         }
+                        "device_info" -> LocalTools.deviceSummary(svc, svc.screen.tree().app)
                         "phone_brain" -> when (args.optString("source")) {
                             "otp" -> PhoneBrain.latestOtp() ?: "No recent OTP found in notifications."
                             "clipboard" -> PhoneBrain.readClipboard(svc)

@@ -2,6 +2,8 @@ package app.phonedive
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Intent
 import android.graphics.Path
 import android.graphics.Rect
@@ -49,9 +51,14 @@ class Executor(private val svc: AgentService) {
             Outcome(ok, if (ok) "swiped" else "swipe failed")
         }
         "scroll" -> scroll(cmd, obs)
-        "type" -> type(cmd, obs)
+        "scroll_until" -> scrollUntil(cmd.text ?: "", cmd.word ?: "down", obs)
+        "wait_for" -> waitFor(cmd.text ?: "", (cmd.nums.firstOrNull() ?: 6000).toLong().coerceIn(500, 10_000))
+        "type", "replace", "type_enter" -> type(cmd, obs)
+        "search" -> inAppSearch(cmd.text ?: "", obs)
+        "appsearch" -> appSearch(cmd.text ?: "", cmd.word ?: "")
         "key" -> sendKey(cmd.text ?: cmd.word ?: "")
         "enter" -> enter()
+        "hide_keyboard" -> hideKeyboard(obs)
         "back" -> global(AccessibilityService.GLOBAL_ACTION_BACK, "went back")
         "home" -> global(AccessibilityService.GLOBAL_ACTION_HOME, "went home")
         "recents" -> global(AccessibilityService.GLOBAL_ACTION_RECENTS, "opened recent apps")
@@ -65,6 +72,18 @@ class Executor(private val svc: AgentService) {
         "yt" -> Teleport.youtubeSearch(svc, cmd.text ?: "")
         "playstore" -> Teleport.playStoreSearch(svc, cmd.text ?: "")
         "websearch" -> Teleport.webSearch(svc, cmd.text ?: "")
+        "whatsapp" -> whatsapp(cmd.text ?: "", cmd.word ?: "")
+        "sms" -> Teleport.smsDraft(svc, cmd.text ?: "", cmd.word ?: "")
+        "mail" -> Teleport.emailDraft(svc, cmd.text ?: "", cmd.word ?: "", cmd.extra ?: "")
+        "call" -> Teleport.dialNumber(svc, cmd.text ?: "")
+        "set_clip" -> setClipboard(cmd.text ?: "")
+        "volume" -> Teleport.adjustVolume(svc, cmd.text ?: cmd.word ?: "")
+        "device_info" -> Outcome(true, LocalTools.deviceSummary(svc, obs.app))
+        "list_apps" -> {
+            val q = cmd.text.orEmpty()
+            val matches = svc.apps.search(q, limit = 20)
+            Outcome(true, if (matches.isEmpty()) "No installed app matched \"$q\"." else "Installed apps: ${matches.joinToString(", ")}")
+        }
         "timer" -> Teleport.setTimer(svc, cmd.nums.firstOrNull() ?: 60, cmd.text)
         "alarm" -> Teleport.setAlarm(svc, cmd.nums.getOrNull(0) ?: 7, cmd.nums.getOrNull(1) ?: 0, cmd.text)
         "url" -> runCatching {
@@ -74,25 +93,43 @@ class Executor(private val svc: AgentService) {
         else -> Outcome(false, "unknown command")
     }
 
-    /** Screen point for a command: element center or 0-1000 grid point. */
+    /** Screen point for a command: element #N, 0-1000 grid point, or named label ("Search", "Send"). */
     fun target(cmd: Cmd, obs: Observation): Pair<Float, Float>? {
         cmd.ref?.let { id ->
             val e = obs.element(id) ?: return null
             return e.bounds.exactCenterX() to e.bounds.exactCenterY()
         }
         if (cmd.nums.size >= 2) return obs.pxX(cmd.nums[0]) to obs.pxY(cmd.nums[1])
+        cmd.text?.takeIf { it.isNotBlank() }?.let { label ->
+            val e = findElementByLabel(label, obs) ?: return null
+            return e.bounds.exactCenterX() to e.bounds.exactCenterY()
+        }
+        return null
+    }
+
+    private fun findElementByLabel(query: String, obs: Observation): Element? {
+        obs.findByLabel(query)?.let { return it }
+        val pq = svc.apps.phoneticKey(query)
+        if (pq.length >= 4) {
+            val maxDist = if (pq.length >= 7) 2 else 1
+            obs.elements.firstOrNull { el ->
+                val pe = svc.apps.phoneticKey(el.label)
+                pe.length >= 4 && svc.apps.editDistance(pq, pe) <= maxDist
+            }?.let { return it }
+        }
         return null
     }
 
     /** Rechecks a node right before tapping so stale actions never misfire after a sudden popup or layout shift. */
     private fun refreshPoint(cmd: Cmd, obs: Observation): Pair<Float, Float>? {
-        cmd.ref?.let { id ->
-            val e = obs.element(id) ?: return null
-            if (e.node.refresh()) {
-                val r = Rect().also(e.node::getBoundsInScreen)
-                if (!r.isEmpty && e.node.isVisibleToUser) return r.exactCenterX() to r.exactCenterY()
+        val el = cmd.ref?.let { obs.element(it) }
+            ?: cmd.text?.takeIf { cmd.nums.size < 2 && it.isNotBlank() }?.let { findElementByLabel(it, obs) }
+        if (el != null) {
+            if (el.node.refresh()) {
+                val r = Rect().also(el.node::getBoundsInScreen)
+                if (!r.isEmpty && el.node.isVisibleToUser) return r.exactCenterX() to r.exactCenterY()
             }
-            return e.bounds.exactCenterX() to e.bounds.exactCenterY()
+            return el.bounds.exactCenterX() to el.bounds.exactCenterY()
         }
         if (cmd.nums.size >= 2) return obs.pxX(cmd.nums[0]) to obs.pxY(cmd.nums[1])
         return null
@@ -188,7 +225,9 @@ class Executor(private val svc: AgentService) {
      */
     private suspend fun type(cmd: Cmd, obs: Observation): Outcome {
         val text = cmd.text ?: return Outcome(false, "nothing to type")
-        var node: AccessibilityNodeInfo? = cmd.ref?.let { obs.element(it)?.node } ?: focusedField()
+        val targetEl = cmd.ref?.let { obs.element(it) }
+            ?: cmd.word?.takeIf { it.isNotBlank() }?.let { findElementByLabel(it, obs) }
+        var node: AccessibilityNodeInfo? = targetEl?.node ?: focusedField()
         if (node != null) {
             node.refresh()
             if (!node.isEditable) node = editableInside(node)
@@ -199,6 +238,8 @@ class Executor(private val svc: AgentService) {
             delay(140)
             node.refresh()
         }
+        val shouldReplace = cmd.verb == "replace"
+        val shouldSubmit = cmd.verb == "type_enter"
         // Check Android 13+ IME InputConnection (handles custom editors/WebViews even without a focusable AccessibilityNode!).
         if (Build.VERSION.SDK_INT >= 33) {
             val ime = svc.inputMethod
@@ -206,7 +247,7 @@ class Executor(private val svc: AgentService) {
             val conn = if (ime != null && ime.currentInputStarted) ime.currentInputConnection else null
             if (conn != null && info != null && !isPasswordInput(info.inputType)) {
                 val existing = node?.let { if (it.isShowingHintText) "" else it.text?.toString().orEmpty() } ?: ""
-                if (existing.isNotEmpty()) {
+                if (shouldReplace || existing.isNotEmpty()) {
                     conn.performContextMenuAction(android.R.id.selectAll)
                 }
                 conn.commitText(text, 1, null)
@@ -214,7 +255,12 @@ class Executor(private val svc: AgentService) {
                     val r = Rect().also(it::getBoundsInScreen)
                     if (!r.isEmpty) svc.overlay.cursorTo(r.exactCenterX(), r.exactCenterY(), press = false)
                 }
-                return Outcome(true, "typed via IME")
+                if (shouldSubmit) {
+                    delay(100)
+                    val sub = enter()
+                    return Outcome(true, "typed via IME and ${sub.note}")
+                }
+                return Outcome(true, if (shouldReplace) "replaced via IME" else "typed via IME")
             }
         }
         node ?: return Outcome(false, "no text field is focused; tap a field first")
@@ -228,8 +274,13 @@ class Executor(private val svc: AgentService) {
             node.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, end)
             val r = Rect().also(node::getBoundsInScreen)
             svc.overlay.cursorTo(r.exactCenterX(), r.exactCenterY(), press = false)
+            if (shouldSubmit) {
+                delay(100)
+                val sub = enter()
+                return Outcome(true, "typed and ${sub.note}")
+            }
         }
-        return Outcome(ok, if (ok) "typed" else "the field refused the text")
+        return Outcome(ok, if (ok) (if (shouldReplace) "replaced" else "typed") else "the field refused the text")
     }
 
     /** Keyboard chords & editor navigation via Android 13+ AccessibilityInputConnection (ported from Joyride SkydiveEditor). */
@@ -350,6 +401,104 @@ class Executor(private val svc: AgentService) {
      * Opens an app. If [thenTapLabel] is given (compound "open App -> Tab"), waits for the app to settle
      * and taps the matching visible tab/button locally without burning a second LLM turn!
      */
+    private fun setClipboard(text: String): Outcome = runCatching {
+        val cm = svc.getSystemService(ClipboardManager::class.java) ?: return Outcome(false, "clipboard unavailable")
+        cm.setPrimaryClip(ClipData.newPlainText("PhoneDive", text))
+        Outcome(true, "copied \"${text.take(40)}\" to clipboard")
+    }.getOrElse { Outcome(false, "clipboard write failed") }
+
+    private fun hideKeyboard(obs: Observation): Outcome {
+        if (!obs.keyboard) return Outcome(true, "keyboard already closed")
+        return global(AccessibilityService.GLOBAL_ACTION_BACK, "hid keyboard")
+    }
+
+    /** Deterministic in-app search: finds search box/button, opens if needed, clears, types, and submits! */
+    private suspend fun inAppSearch(query: String, obs: Observation): Outcome {
+        if (query.isBlank()) return Outcome(false, "search requires a query")
+        val hints = listOf("search", "find", "بحث", "ابحث", "البحث", "explore", "استكشف")
+        fun isSearchLabel(lbl: String): Boolean {
+            val n = Words.norm(lbl)
+            return hints.any { n == it || n.startsWith("$it ") || n.contains("search") || n.contains("بحث") }
+        }
+        // 1. If an editable search field is already visible, replace & submit right away!
+        val existingField = obs.elements.firstOrNull { it.editable && (isSearchLabel(it.label) || obs.elements.count { e -> e.editable } == 1) }
+        if (existingField != null) {
+            return type(Cmd("type_enter", ref = existingField.id, text = query, raw = "type_enter \"$query\" #${existingField.id}"), obs)
+        }
+        // 2. Otherwise tap the Search icon/button/bar, wait for the search field to appear, then type & submit!
+        val searchBtn = obs.elements.firstOrNull { isSearchLabel(it.label) || it.viewId.contains("search", true) }
+            ?: return Outcome(false, "no Search button or search box found on current screen")
+        val tapRes = pointer(Cmd("tap", ref = searchBtn.id, raw = "tap #${searchBtn.id}"), obs)
+        if (!tapRes.ok) return tapRes
+        svc.awaitIdle(quietMs = 180, maxMs = 1000)
+        val fresh = svc.screen.tree()
+        val field = fresh.elements.firstOrNull { it.editable }
+            ?: return Outcome(false, "tapped \"${searchBtn.label}\" but no search input opened yet")
+        return type(Cmd("type_enter", ref = field.id, text = query, raw = "type_enter \"$query\" #${field.id}"), fresh)
+    }
+
+    /** Opens an app and searches inside it in ONE deterministic command (native ACTION_SEARCH or in-app search). */
+    private suspend fun appSearch(appName: String, query: String): Outcome {
+        val comp = svc.apps.find(appName) ?: run {
+            val suggestions = svc.apps.search(appName, limit = 6)
+            return Outcome(false, "no installed app matched \"$appName\". Closest: ${suggestions.joinToString(", ")}")
+        }
+        if (Teleport.nativeAppSearch(svc, comp, query)) {
+            return Outcome(true, "searched \"$query\" in ${comp.packageName}")
+        }
+        if (!svc.apps.launch(comp)) return Outcome(false, "could not open \"$appName\"")
+        val until = SystemClock.uptimeMillis() + 2600
+        while (svc.rootInActiveWindow?.packageName?.toString() != comp.packageName && SystemClock.uptimeMillis() < until) delay(50)
+        svc.awaitIdle(quietMs = 200, maxMs = 1200)
+        val fresh = svc.screen.tree()
+        val res = inAppSearch(query, fresh)
+        return Outcome(res.ok, "opened ${comp.packageName} -> ${res.note}")
+    }
+
+    /** Scrolls deterministically up to 6 times until [target] appears on screen, returning its exact #N ID! */
+    private suspend fun scrollUntil(target: String, direction: String, initialObs: Observation): Outcome {
+        if (target.isBlank()) return Outcome(false, "scroll_until requires target text")
+        findElementByLabel(target, initialObs)?.let {
+            return Outcome(true, "\"${it.label}\" is already visible at #${it.id} (${initialObs.gridX(it.bounds.centerX())},${initialObs.gridY(it.bounds.centerY())})")
+        }
+        var obs = initialObs
+        for (step in 1..6) {
+            val beforeFp = obs.fingerprint
+            val out = scroll(Cmd("scroll", word = direction, raw = "scroll $direction"), obs)
+            if (!out.ok) return out
+            svc.awaitIdle(quietMs = 180, maxMs = 1000)
+            obs = svc.screen.tree()
+            findElementByLabel(target, obs)?.let {
+                return Outcome(true, "found \"${it.label}\" at #${it.id} (${obs.gridX(it.bounds.centerX())},${obs.gridY(it.bounds.centerY())}) after $step scroll(s)")
+            }
+            if (obs.fingerprint == beforeFp) {
+                return Outcome(false, "reached end of list after $step scroll(s); \"$target\" not found")
+            }
+        }
+        return Outcome(false, "\"$target\" not visible after 6 scrolls $direction")
+    }
+
+    /** Waits deterministically up to [timeoutMs] for [target] text/element to appear on screen. */
+    private suspend fun waitFor(target: String, timeoutMs: Long): Outcome {
+        if (target.isBlank()) return Outcome(false, "wait_for requires target text")
+        val until = SystemClock.uptimeMillis() + timeoutMs
+        while (SystemClock.uptimeMillis() < until) {
+            val obs = svc.screen.tree()
+            findElementByLabel(target, obs)?.let {
+                return Outcome(true, "\"${it.label}\" appeared at #${it.id} (${obs.gridX(it.bounds.centerX())},${obs.gridY(it.bounds.centerY())})")
+            }
+            delay(250)
+        }
+        return Outcome(false, "timed out waiting ${timeoutMs}ms for \"$target\"")
+    }
+
+    /** Direct WhatsApp chat by number (wa.me draft) or by contact name (open WhatsApp + deterministic in-app search). */
+    private suspend fun whatsapp(target: String, message: String): Outcome {
+        val digits = target.filter { it.isDigit() }
+        if (digits.length >= 7) return Teleport.whatsappNumber(svc, digits, message)
+        return appSearch("WhatsApp", target)
+    }
+
     private suspend fun open(name: String, thenTapLabel: String? = null): Outcome {
         val component = svc.apps.find(name) ?: run {
             val suggestions = svc.apps.search(name, limit = 6)

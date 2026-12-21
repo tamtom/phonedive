@@ -1,7 +1,11 @@
 package app.phonedive
 
+import android.app.SearchManager
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
 import android.provider.AlarmClock
@@ -119,13 +123,63 @@ object Teleport {
         return launch(ctx, intent, "opened alarm for %02d:%02d".format(hour, minute))
     }
 
-    fun emailDraft(ctx: Context, subject: String, body: String): Outcome {
-        val intent = Intent(Intent.ACTION_SENDTO, Uri.parse("mailto:")).apply {
-            putExtra(Intent.EXTRA_SUBJECT, subject)
-            putExtra(Intent.EXTRA_TEXT, body)
+    fun emailDraft(ctx: Context, to: String, subject: String, body: String): Outcome {
+        val uri = if (to.isNotBlank()) Uri.parse("mailto:${Uri.encode(to.trim())}") else Uri.parse("mailto:")
+        val intent = Intent(Intent.ACTION_SENDTO, uri).apply {
+            if (subject.isNotBlank()) putExtra(Intent.EXTRA_SUBJECT, subject)
+            if (body.isNotBlank()) putExtra(Intent.EXTRA_TEXT, body)
         }
         return launch(ctx, intent, "opened email draft")
     }
+
+    fun smsDraft(ctx: Context, number: String, body: String): Outcome {
+        val clean = number.filter { it.isDigit() || it == '+' }
+        val intent = Intent(Intent.ACTION_SENDTO, Uri.parse("smsto:$clean")).apply {
+            if (body.isNotBlank()) putExtra("sms_body", body)
+        }
+        return launch(ctx, intent, "opened SMS draft for $clean")
+    }
+
+    fun dialNumber(ctx: Context, number: String): Outcome {
+        val clean = number.filter { it.isDigit() || it == '+' }
+        if (clean.isEmpty()) return Outcome(false, "call requires a phone number")
+        return launch(ctx, Intent(Intent.ACTION_DIAL, Uri.parse("tel:$clean")), "opened dialer for $clean")
+    }
+
+    fun whatsappNumber(ctx: Context, digits: String, message: String): Outcome {
+        val url = if (message.isBlank()) "https://wa.me/$digits"
+        else "https://wa.me/$digits?text=${Uri.encode(message)}"
+        val wa = Intent(Intent.ACTION_VIEW, Uri.parse(url)).setPackage("com.whatsapp")
+        val res = launch(ctx, wa, "opened WhatsApp chat for $digits")
+        return if (res.ok) res else launch(ctx, Intent(Intent.ACTION_VIEW, Uri.parse(url)), "opened WhatsApp chat for $digits")
+    }
+
+    /** Launches an app's native Android ACTION_SEARCH activity when exported (Freedive AppSearch parity!). */
+    fun nativeAppSearch(ctx: Context, comp: ComponentName, query: String): Boolean {
+        val search = Intent(Intent.ACTION_SEARCH)
+            .setPackage(comp.packageName)
+            .putExtra(SearchManager.QUERY, query)
+        val info = ctx.packageManager.resolveActivity(search, PackageManager.MATCH_DEFAULT_ONLY)?.activityInfo
+        if (info != null && info.packageName == comp.packageName && info.exported && info.enabled && info.permission.isNullOrEmpty()) {
+            search.setClassName(info.packageName, info.name)
+            return launch(ctx, search, "searched ${comp.packageName}").ok
+        }
+        return false
+    }
+
+    fun adjustVolume(ctx: Context, mode: String): Outcome = runCatching {
+        val am = ctx.getSystemService(AudioManager::class.java) ?: return Outcome(false, "audio service unavailable")
+        val m = mode.lowercase().trim()
+        val dir = when {
+            m in setOf("up", "louder", "increase", "higher", "ارفع", "علي") -> AudioManager.ADJUST_RAISE
+            m in setOf("down", "quieter", "lower", "decrease", "وطي", "اخفض") -> AudioManager.ADJUST_LOWER
+            m in setOf("mute", "silent", "كتم", "صامت") -> AudioManager.ADJUST_MUTE
+            m in setOf("unmute", "فك الكتم") -> AudioManager.ADJUST_UNMUTE
+            else -> return Outcome(false, "use volume up|down|mute|unmute")
+        }
+        am.adjustStreamVolume(AudioManager.STREAM_MUSIC, dir, AudioManager.FLAG_SHOW_UI)
+        Outcome(true, "volume $m")
+    }.getOrElse { Outcome(false, "volume failed: ${it.message}") }
 
     fun calendarDraft(ctx: Context, title: String): Outcome {
         val intent = Intent(Intent.ACTION_INSERT, CalendarContract.Events.CONTENT_URI).apply {

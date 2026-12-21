@@ -172,22 +172,57 @@ enum AppCatalog {
         return false
     }
 
-    static func resolveBundleID(for spokenName: String) -> String? {
+    struct InstalledApp: Sendable, Hashable {
+        let name: String
+        let bundleID: String
+    }
+
+    static func resolveBundleID(for spokenName: String, installedApps: [InstalledApp] = []) -> String? {
         let trimmed = spokenName.trimmingCharacters(in: .whitespacesAndNewlines)
         // Allow direct bundle IDs like "com.apple.Maps"
         if trimmed.contains(".") && !trimmed.contains(" ") { return trimmed }
-        let norm = Words.norm(trimmed)
-        guard !norm.isEmpty else { return nil }
-        if let exact = entries.first(where: { Words.norm($0.canonical) == norm || $0.aliases.contains(norm) }) {
+        let canon = canonicalSearchName(for: trimmed)
+        let normRaw = Words.norm(trimmed)
+        let normCanon = Words.norm(canon)
+        guard !normRaw.isEmpty else { return nil }
+
+        // 1. Prefer REAL installed apps queried directly from this iPhone via CoreDevice AppServiceClient!
+        if !installedApps.isEmpty {
+            let candidates = Array(Set([normRaw, normCanon])).filter { !$0.isEmpty }
+            if let exact = installedApps.first(where: { app in
+                let na = Words.norm(app.name)
+                return candidates.contains(na) || candidates.contains(na.replacingOccurrences(of: " ", with: ""))
+            }) {
+                return exact.bundleID
+            }
+            if let fuzzy = installedApps.first(where: { app in
+                candidates.contains(where: { fuzzyMatches($0, app.name) })
+            }) {
+                return fuzzy.bundleID
+            }
+            if let partial = installedApps.first(where: { app in
+                let na = Words.norm(app.name)
+                let nb = app.bundleID.lowercased()
+                return candidates.contains(where: { q in
+                    (q.count >= 3 && (na.contains(q) || nb.contains(q.replacingOccurrences(of: " ", with: ""))))
+                        || (na.count >= 4 && q.contains(na))
+                })
+            }) {
+                return partial.bundleID
+            }
+        }
+
+        // 2. Built-in known Apple + popular 3rd-party bundle ID catalog
+        if let exact = entries.first(where: { Words.norm($0.canonical) == normRaw || $0.aliases.contains(normRaw) }) {
             return exact.bundleID
         }
         if let fuzzy = entries.first(where: {
-            fuzzyMatches(norm, $0.canonical) || $0.aliases.contains(where: { fuzzyMatches(norm, $0) })
+            fuzzyMatches(normRaw, $0.canonical) || $0.aliases.contains(where: { fuzzyMatches(normRaw, $0) })
         }) {
             return fuzzy.bundleID
         }
-        if norm.count >= 3, let partial = entries.first(where: {
-            Words.norm($0.canonical).contains(norm) || $0.aliases.contains(where: { $0.count >= 3 && ($0.contains(norm) || norm.contains($0)) })
+        if normRaw.count >= 3, let partial = entries.first(where: {
+            Words.norm($0.canonical).contains(normRaw) || $0.aliases.contains(where: { $0.count >= 3 && ($0.contains(normRaw) || normRaw.contains($0)) })
         }) {
             return partial.bundleID
         }
@@ -215,23 +250,27 @@ enum AppCatalog {
         return trimmed
     }
 
-    /// Searches known iOS apps & regional spellings for the `list_apps` tool.
-    static func searchNames(query: String, limit: Int = 15) -> [String] {
-        let allNames = Array(Set(entries.map(\.canonical) + searchAliases.map(\.canonical))).sorted()
+    /// Searches REAL installed iPhone apps (when available) + known catalog spellings for the `list_apps` tool.
+    static func searchNames(query: String, installedApps: [InstalledApp] = [], limit: Int = 20) -> [String] {
+        let sourceNames: [String] = !installedApps.isEmpty
+            ? Array(Set(installedApps.map(\.name))).sorted()
+            : Array(Set(entries.map(\.canonical) + searchAliases.map(\.canonical))).sorted()
         let q = Words.norm(query)
-        guard !q.isEmpty else { return Array(allNames.prefix(limit)) }
+        guard !q.isEmpty else { return Array(sourceNames.prefix(limit)) }
         let canon = canonicalSearchName(for: query)
+        let normCanon = Words.norm(canon)
+        let pkQ = phoneticKey(normCanon.isEmpty ? q : normCanon)
         var scored: [(Int, String)] = []
-        for name in allNames {
+        for name in sourceNames {
             let nn = Words.norm(name)
-            if name.caseInsensitiveCompare(canon) == .orderedSame {
+            if name.caseInsensitiveCompare(canon) == .orderedSame || nn == q || nn == normCanon {
                 scored.append((0, name))
-            } else if nn.hasPrefix(q) || nn.contains(q) {
+            } else if nn.hasPrefix(q) || nn.contains(q) || (!normCanon.isEmpty && nn.contains(normCanon)) {
                 scored.append((1, name))
-            } else if fuzzyMatches(q, name) {
+            } else if fuzzyMatches(q, name) || (!normCanon.isEmpty && fuzzyMatches(normCanon, name)) {
                 scored.append((2, name))
             } else {
-                let d = editDistance(phoneticKey(q), phoneticKey(name))
+                let d = editDistance(pkQ, phoneticKey(name))
                 if d <= 3 { scored.append((3 + d, name)) }
             }
         }
@@ -239,12 +278,37 @@ enum AppCatalog {
     }
 }
 
-/// Calls our upgraded Rust `phonedive_launch_bundle` FFI over the active paired AppService channel.
+/// Calls our upgraded Rust `phonedive_launch_bundle` & `phonedive_installed_apps_copy` FFI over the active paired AppService channel.
 @MainActor
 final class PairedLauncher {
     private var pendingID: UInt64?
 
     var isAvailable: Bool { phonedive_launch_available() }
+
+    func refreshInstalledApps() {
+        _ = phonedive_refresh_apps()
+    }
+
+    /// Reads the REAL user-visible installed iOS apps list cached from `AppServiceClient::list_apps`.
+    func installedApps() -> [AppCatalog.InstalledApp] {
+        guard phonedive_launch_available() else { return [] }
+        let needed = phonedive_installed_apps_copy(nil, 0)
+        guard needed > 0 else { return [] }
+        var buf = [UInt8](repeating: 0, count: Int(needed))
+        let copied = buf.withUnsafeMutableBufferPointer { ptr -> Int32 in
+            guard let base = ptr.baseAddress else { return -1 }
+            return phonedive_installed_apps_copy(base, ptr.count)
+        }
+        guard copied > 0, let raw = String(bytes: buf.prefix(Int(copied)), encoding: .utf8) else { return [] }
+        var apps: [AppCatalog.InstalledApp] = []
+        for line in raw.split(separator: "\n") {
+            let parts = line.split(separator: "\t", maxSplits: 1)
+            if parts.count == 2 {
+                apps.append(AppCatalog.InstalledApp(name: String(parts[0]), bundleID: String(parts[1])))
+            }
+        }
+        return apps
+    }
 
     func cancel() {
         if let id = pendingID { _ = phonedive_launch_poll(id, true) }
@@ -499,6 +563,26 @@ enum Teleport {
             let u = cmd.text ?? ""
             let ok = await openURL(u)
             return (ok, ok ? "opened \(u)" : "could not open \(u)")
+        case "sms":
+            let num = (cmd.text ?? "").filter { $0.isNumber || $0 == "+" }
+            let body = cmd.word ?? ""
+            var raw = "sms:\(num)"
+            if !body.isEmpty { raw += "&body=\(enc(body))" }
+            let ok = await openURL(raw)
+            return (ok, ok ? "opened Messages draft for \(cmd.text ?? "")" : "could not open Messages")
+        case "mail":
+            let to = (cmd.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            var params: [String] = []
+            if let subj = cmd.word, !subj.isEmpty { params.append("subject=\(enc(subj))") }
+            if let body = cmd.extra, !body.isEmpty { params.append("body=\(enc(body))") }
+            let qs = params.isEmpty ? "" : "?\(params.joined(separator: "&"))"
+            let ok = await openURL("mailto:\(to)\(qs)")
+            return (ok, ok ? "opened Mail draft" : "could not open Mail")
+        case "call":
+            let num = (cmd.text ?? "").filter { $0.isNumber || $0 == "+" }
+            guard !num.isEmpty else { return (false, "call requires a phone number") }
+            let ok = await openURL("tel:\(num)")
+            return (ok, ok ? "dialing \(num)" : "could not open Phone dialer")
         default:
             return nil
         }

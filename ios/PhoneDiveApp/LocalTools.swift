@@ -23,6 +23,25 @@ enum LocalTools {
         return out
     }
 
+    /// 0ms deterministic snapshot of iPhone battery, storage, local time/date, and active app for Live & turn-based tools.
+    @MainActor
+    static func deviceSummary(activeApp: String) -> String {
+        UIDevice.current.isBatteryMonitoringEnabled = true
+        let pct = Int(round(max(0, UIDevice.current.batteryLevel) * 100))
+        let charging = UIDevice.current.batteryState == .charging || UIDevice.current.batteryState == .full
+        let tf = DateFormatter()
+        tf.locale = Locale(identifier: "en_US")
+        tf.dateFormat = "h:mm a, EEEE d MMM yyyy"
+        let nowStr = tf.string(from: Date())
+        var storageStr = ""
+        if let values = try? URL(fileURLWithPath: NSHomeDirectory()).resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeTotalCapacityKey]),
+           let free = values.volumeAvailableCapacityForImportantUsage,
+           let total = values.volumeTotalCapacity {
+            storageStr = String(format: " | Storage: %.1f GB free / %.0f GB", Double(free) / 1e9, Double(total) / 1e9)
+        }
+        return "Time: \(nowStr) | Battery: \(pct)%\(charging ? " (charging)" : "")\(storageStr) | App: \(activeApp)"
+    }
+
     @MainActor
     static func answer(_ raw: String) -> String? {
         let text = arabicDigitsToLatin(raw).trimmingCharacters(in: .whitespacesAndNewlines)

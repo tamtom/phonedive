@@ -356,6 +356,11 @@ final class GeminiLiveClient: LiveSessionClient {
                     ]
                 ],
                 [
+                    "name": "device_info",
+                    "description": LivePrompt.deviceInfoDescription,
+                    "parameters": ["type": "OBJECT", "properties": [:]]
+                ],
+                [
                     "name": "run_commands",
                     "description": LivePrompt.runCommandsDescription,
                     "parameters": [
@@ -678,11 +683,15 @@ final class GeminiLiveClient: LiveSessionClient {
                     }
                 case "list_apps":
                     let q = args["query"] as? String ?? ""
-                    let matches = AppCatalog.searchNames(query: q, limit: 15)
+                    let installed = controller.launcher.installedApps()
+                    let matches = AppCatalog.searchNames(query: q, installedApps: installed, limit: 20)
                     let canon = q.isEmpty ? "" : AppCatalog.canonicalSearchName(for: q)
+                    let srcLabel = installed.isEmpty ? "Known apps" : "Installed apps on this iPhone (\(installed.count) total)"
                     resultText = matches.isEmpty
-                        ? "No catalog match for \"\(q)\". Try calling `open \"\(canon.isEmpty ? q : canon)\"` directly."
-                        : "Matching canonical app names: \(matches.joined(separator: ", ")). Use `open \"ExactName\"`."
+                        ? "No match for \"\(q)\" in \(srcLabel). Try calling `open \"\(canon.isEmpty ? q : canon)\"` directly."
+                        : "\(srcLabel): \(matches.joined(separator: ", ")). Use `open \"ExactName\"`."
+                case "device_info":
+                    resultText = LocalTools.deviceSummary(activeApp: controller.activeAppHint)
                 case "phone_brain":
                     let src = args["source"] as? String ?? "clipboard"
                     resultText = src == "otp"
@@ -712,11 +721,11 @@ final class GeminiLiveClient: LiveSessionClient {
 
     private static func actionKind(for cmd: Cmd) -> ScreenSettleTracker.ActionKind {
         switch cmd.verb {
-        case "open", "settings", "maps", "navigate", "yt", "appstore", "playstore",
-             "websearch", "shortcut", "timer", "alarm", "url", "home", "recents",
-             "spotlight", "notifications", "quicksettings":
+        case "open", "appsearch", "settings", "maps", "navigate", "yt", "appstore", "playstore",
+             "websearch", "whatsapp", "sms", "mail", "call", "shortcut", "timer", "alarm", "url",
+             "home", "recents", "spotlight", "notifications", "quicksettings":
             return .appLaunch
-        case "type", "key", "enter":
+        case "type", "replace", "key", "enter", "set_clip":
             return .typeOrKey
         default:
             return .tapOrGesture
@@ -773,7 +782,9 @@ final class GeminiLiveClient: LiveSessionClient {
 
         // Reuse cached settled OCR in 0 ms when the screen hash hasn't changed; only OCR when needed for #N or SafetyGuard.
         let needsBeforeObs = parsedCmds.contains { cmd in
-            cmd.ref != nil || cmd.ref2 != nil || cmd.verb == "confirm" || ["tap", "double", "long"].contains(cmd.verb)
+            cmd.ref != nil || cmd.ref2 != nil || cmd.verb == "confirm" || cmd.verb == "search"
+                || cmd.verb == "scroll_until" || cmd.verb == "hide_keyboard"
+                || ["tap", "double", "long", "type", "replace", "type_enter"].contains(cmd.verb)
         }
         let beforeObs: ScreenObservation?
         if let cached = lastSettledObservation, beforeHash != 0, cached.hash == beforeHash {
@@ -791,7 +802,7 @@ final class GeminiLiveClient: LiveSessionClient {
         var currentObs = beforeObs
 
         for (idx, cmd) in parsedCmds.enumerated() {
-            if let obs = currentObs, let risk = SafetyGuard.risk(for: cmd, observation: obs) {
+            if let risk = SafetyGuard.risk(for: cmd, observation: currentObs) {
                 let ok = await requestConfirmation(risk: risk)
                 if !ok {
                     logs.append("\(cmd.raw) -> THE USER DECLINED. Do not try this action again.")

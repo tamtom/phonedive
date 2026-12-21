@@ -1,13 +1,15 @@
-// Only the active paired screenshot session may consume a launch request.
-// Accepts validated bundle identifiers so PhoneDive can directly launch any installed iOS app.
+// Only the active paired screenshot session may consume a launch or installed-apps request.
+// Exposes both direct bundle launch AND real installed iOS app discovery over CoreDevice AppServiceClient.
 mod quick_launch {
     use std::ffi::CStr;
     use std::os::raw::c_char;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
 
     use tokio::sync::Notify;
     static WAKE: Notify = Notify::const_new();
+    static REFRESH_APPS: AtomicBool = AtomicBool::new(false);
 
     struct Request {
         picked: Option<Instant>,
@@ -18,6 +20,7 @@ mod quick_launch {
         status: i32,
     }
     static SLOT: Mutex<(bool, u64, Option<Request>)> = Mutex::new((false, 0, None));
+    static APPS_CACHE: Mutex<(bool, String)> = Mutex::new((false, String::new()));
 
     pub(super) struct Owner;
     impl Owner {
@@ -47,6 +50,10 @@ mod quick_launch {
                 slot.0 = false;
                 slot.2 = None;
             }
+            if let Ok(mut apps) = APPS_CACHE.lock() {
+                apps.0 = false;
+                apps.1.clear();
+            }
         }
     }
 
@@ -55,6 +62,14 @@ mod quick_launch {
             && s.len() <= 160
             && s.contains('.')
             && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b'_')
+    }
+
+    fn clean_field(s: &str) -> String {
+        s.chars()
+            .filter(|c| !matches!(*c, '\t' | '\n' | '\r' | '\u{200e}' | '\u{200f}'))
+            .collect::<String>()
+            .trim()
+            .to_string()
     }
 
     /// Launch any iOS app by its bundle ID, returning zero when unavailable or invalid.
@@ -116,6 +131,67 @@ mod quick_launch {
         elapsed.as_millis().min(i32::MAX as u128) as i32
     }
 
+    /// Trigger an asynchronous refresh of the installed iOS apps list.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn phonedive_refresh_apps() -> bool {
+        let Ok(slot) = SLOT.lock() else { return false };
+        if !slot.0 { return false; }
+        REFRESH_APPS.store(true, Ordering::SeqCst);
+        WAKE.notify_one();
+        true
+    }
+
+    /// Copy the cached installed iOS apps list (`DisplayName\tBundleID\n` lines, UTF-8).
+    /// Returns `-1` if not loaded yet; if `out` is null, returns total byte length; otherwise copies up to `cap` bytes.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn phonedive_installed_apps_copy(out: *mut u8, cap: usize) -> i32 {
+        let Ok(cache) = APPS_CACHE.lock() else { return -1 };
+        if !cache.0 { return -1; }
+        let bytes = cache.1.as_bytes();
+        let total = bytes.len().min(i32::MAX as usize);
+        if out.is_null() {
+            return total as i32;
+        }
+        let n = total.min(cap);
+        if n > 0 {
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), out, n); }
+        }
+        n as i32
+    }
+
+    async fn fetch_apps_into_cache(
+        client: &mut idevice::core_device::AppServiceClient<Box<dyn idevice::ReadWrite>>,
+    ) -> bool {
+        use tokio::time::timeout;
+        let Ok(Ok(entries)) = timeout(
+            Duration::from_millis(3000),
+            client.list_apps(false, true, false, false, true),
+        )
+        .await
+        else {
+            return false;
+        };
+        let mut buf = String::with_capacity(entries.len() * 48);
+        for app in entries {
+            if app.is_hidden || app.is_internal || app.is_app_clip {
+                continue;
+            }
+            let name = clean_field(&app.name);
+            let bundle = clean_field(&app.bundle_identifier);
+            if !name.is_empty() && !bundle.is_empty() {
+                buf.push_str(&name);
+                buf.push('\t');
+                buf.push_str(&bundle);
+                buf.push('\n');
+            }
+        }
+        if let Ok(mut cache) = APPS_CACHE.lock() {
+            cache.0 = true;
+            cache.1 = buf;
+        }
+        true
+    }
+
     pub(super) async fn serve(mut adapter: super::tcp::handle::AdapterHandle,
                               mut handshake: super::RsdHandshake) {
         use idevice::{RsdService, core_device::AppServiceClient};
@@ -125,26 +201,38 @@ mod quick_launch {
         }
         let Some(owner) = Owner::register() else { return std::future::pending().await };
         let mut client = None;
+        let mut apps_loaded = false;
         loop {
             if client.is_none() {
-                client = timeout(Duration::from_millis(850),
+                client = timeout(Duration::from_millis(1200),
                     AppServiceClient::connect_rsd(&mut adapter, &mut handshake)).await.ok().and_then(Result::ok);
             }
-            WAKE.notified().await;
-            let Some((id, bundle)) = owner.next() else { continue };
-            let Some(active) = client.as_mut() else {
-                finish(id, -2);
+            if !apps_loaded || REFRESH_APPS.swap(false, Ordering::SeqCst) {
+                if let Some(active) = client.as_mut() {
+                    if fetch_apps_into_cache(active).await {
+                        apps_loaded = true;
+                    } else {
+                        client = None;
+                    }
+                }
+            }
+            if let Some((id, bundle)) = owner.next() {
+                let Some(active) = client.as_mut() else {
+                    finish(id, -2);
+                    continue;
+                };
+                let result = timeout(Duration::from_millis(2500),
+                    active.launch_application(&bundle, &[], false, false, None, None, None)).await;
+                let status = match result {
+                    Ok(Ok(_)) => 1,
+                    Ok(Err(_)) => -3,
+                    Err(_) => -4,
+                };
+                if status != 1 { client = None; }
+                finish(id, status);
                 continue;
-            };
-            let result = timeout(Duration::from_millis(2500),
-                active.launch_application(&bundle, &[], false, false, None, None, None)).await;
-            let status = match result {
-                Ok(Ok(_)) => 1,
-                Ok(Err(_)) => -3,
-                Err(_) => -4,
-            };
-            if status != 1 { client = None; }
-            finish(id, status);
+            }
+            WAKE.notified().await;
         }
     }
 }

@@ -744,6 +744,18 @@ class Agent(private val svc: AgentService) {
                 task.log += "read_clip -> loaded"
                 return End.CONTINUE
             }
+            "list_apps" -> {
+                val q = cmd.text.orEmpty()
+                val matches = svc.apps.search(q, limit = 25)
+                task.extraContext = if (matches.isEmpty()) "No installed app matched \"$q\"." else "Installed apps: ${matches.joinToString(", ")}"
+                task.log += "list_apps -> ${matches.size} matches"
+                return End.CONTINUE
+            }
+            "device_info" -> {
+                task.extraContext = LocalTools.deviceSummary(svc, obs.app)
+                task.log += "device_info -> loaded"
+                return End.CONTINUE
+            }
             "ask" -> {
                 val q = cmd.text ?: return null
                 val answer = askUser(q, confirm = false) ?: return End.STOPPED
@@ -855,13 +867,23 @@ class Agent(private val svc: AgentService) {
             "tap", "double" -> if (ar) "ضغط" else "Tap"
             "long" -> if (ar) "ضغط مطوّل" else "Hold"
             "drag" -> if (ar) "سحب" else "Drag"
-            "type" -> if (ar) "كتابة" else "Type"
-            "scroll" -> if (ar) "تمرير" else "Scroll"
+            "type", "type_enter" -> if (ar) "كتابة" else "Type"
+            "replace" -> if (ar) "استبدال" else "Replace"
+            "search", "appsearch" -> if (ar) "بحث" else "Search"
+            "scroll", "scroll_until" -> if (ar) "تمرير" else "Scroll"
+            "wait_for" -> if (ar) "انتظار" else "Wait"
             "swipe" -> if (ar) "سحب" else "Swipe"
             "open", "settings", "default" -> if (ar) "فتح" else "Open"
             "maps", "navigate" -> if (ar) "خرائط" else "Maps"
             "yt" -> if (ar) "يوتيوب" else "YouTube"
             "playstore" -> if (ar) "المتجر" else "Store"
+            "whatsapp" -> if (ar) "واتساب" else "WhatsApp"
+            "sms" -> if (ar) "رسالة" else "SMS"
+            "mail" -> if (ar) "بريد" else "Email"
+            "call" -> if (ar) "اتصال" else "Call"
+            "volume" -> if (ar) "الصوت" else "Volume"
+            "set_clip" -> if (ar) "نسخ" else "Copy"
+            "hide_keyboard" -> return if (ar) "إخفاء الكيبورد" else "Hide keyboard"
             "timer" -> if (ar) "مؤقت" else "Timer"
             "alarm" -> if (ar) "منبه" else "Alarm"
             "back" -> return if (ar) "رجوع" else "Back"
@@ -952,15 +974,23 @@ object Safety {
             "tap", "long", "double" -> {
                 val element = cmd.ref?.let { obs.element(it) }
                     ?: svc.executor.target(cmd, obs)?.let { (x, y) -> obs.at(x, y) }
-                    ?: return null
-                val name = element.label.ifEmpty { element.node.viewIdResourceName ?: "" }
+                val name = element?.let { it.label.ifEmpty { it.node.viewIdResourceName ?: "" } }
+                    ?: cmd.text.orEmpty()
+                if (name.isEmpty()) return null
                 return if (risky.containsMatchIn(Words.norm(name)) || risky.containsMatchIn(name)) name else null
             }
-            "type" -> {
-                val field = cmd.ref?.let { obs.element(it) } ?: obs.elements.firstOrNull { it.editable && "focused" in it.flags }
+            "type", "replace", "type_enter" -> {
+                val field = cmd.ref?.let { obs.element(it) }
+                    ?: cmd.word?.takeIf { it.isNotBlank() }?.let { obs.findByLabel(it) }
+                    ?: obs.elements.firstOrNull { it.editable && "focused" in it.flags }
                 if (field?.password == true) return if (svc.agent.userArabic) "!إدخال كلمة المرور" else "!Enter password"
+                if (cmd.verb == "type_enter" && obs.pkg in messaging) return if (svc.agent.userArabic) "!إرسال الرسالة" else "!Send message"
             }
             "enter" -> if (obs.pkg in messaging) return if (svc.agent.userArabic) "!إرسال الرسالة" else "!Send message"
+            "call" -> {
+                val num = cmd.text.orEmpty()
+                return if (svc.agent.userArabic) "!الاتصال بـ $num" else "!Call $num"
+            }
         }
         return null
     }

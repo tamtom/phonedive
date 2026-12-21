@@ -619,10 +619,59 @@ final class PhoneController {
     }
 
     private func executeUnlocked(_ cmd: Cmd, observation: ScreenObservation?) async -> ActionOutcome {
-        // 1. Instant URL-scheme teleports first
+        // 1. Instant URL-scheme teleports first (plus clipboard write & deterministic WhatsApp/appsearch)
+        if cmd.verb == "set_clip", let txt = cmd.text {
+            UIPasteboard.general.string = txt
+            return ActionOutcome(ok: true, note: "copied \"\(txt.prefix(40))\" to clipboard")
+        }
+        if cmd.verb == "whatsapp", let target = cmd.text {
+            let digits = target.filter { $0.isNumber }
+            let msg = cmd.word ?? ""
+            if digits.count >= 7 {
+                let enc = msg.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? msg
+                let url = msg.isEmpty ? "whatsapp://send?phone=\(digits)" : "whatsapp://send?phone=\(digits)&text=\(enc)"
+                if await Teleport.openURL(url) {
+                    activeAppHint = "WhatsApp"
+                    return ActionOutcome(ok: true, note: "opened WhatsApp chat for \(digits)")
+                }
+            }
+            // Contact name given: launch WhatsApp and run deterministic in-app search for the contact!
+            let openRes = await openApp(named: "WhatsApp")
+            if openRes.ok {
+                let settled = await waitUntilSettled(before: currentViewportSample(), action: .appLaunch)
+                let obs = settled != nil ? await observe(frame: settled!.frame, includeImage: false, annotateSoM: false) : await observe(includeImage: false, annotateSoM: false)
+                let searchRes = await performInAppSearch(query: target, observation: obs)
+                return ActionOutcome(ok: searchRes.ok, note: "WhatsApp -> \(searchRes.note)")
+            }
+            return openRes
+        }
+        if cmd.verb == "appsearch", let appName = cmd.text, let query = cmd.word {
+            let before = currentViewportSample()
+            let openRes = await openApp(named: appName)
+            guard openRes.ok else { return openRes }
+            let settled = await waitUntilSettled(before: before, action: .appLaunch)
+            let fresh = settled != nil ? await observe(frame: settled!.frame, includeImage: false, annotateSoM: false) : await observe(includeImage: false, annotateSoM: false)
+            let searchRes = await performInAppSearch(query: query, observation: fresh)
+            return ActionOutcome(ok: searchRes.ok, note: "\(openRes.note) -> \(searchRes.note)")
+        }
         if let res = await Teleport.executeTeleport(cmd, launcher: launcher) {
             if res.ok { activeAppHint = cmd.text ?? cmd.verb }
             return ActionOutcome(ok: res.ok, note: res.note)
+        }
+
+        // 2a. Instant local info / app discovery commands (work even if emitted inside run_commands)
+        if cmd.verb == "device_info" {
+            return ActionOutcome(ok: true, note: LocalTools.deviceSummary(activeApp: activeAppHint))
+        }
+        if cmd.verb == "list_apps" {
+            let q = cmd.text ?? ""
+            let installed = launcher.installedApps()
+            let matches = AppCatalog.searchNames(query: q, installedApps: installed, limit: 20)
+            let src = installed.isEmpty ? "Known apps" : "Installed apps (\(installed.count) total)"
+            return ActionOutcome(
+                ok: true,
+                note: matches.isEmpty ? "No match for \"\(q)\" in \(src)." : "\(src): \(matches.joined(separator: ", "))"
+            )
         }
 
         // 2. Direct app open (+ optional compound `open "App" -> "Tab"`)
@@ -668,18 +717,23 @@ final class PhoneController {
             let ny = Double(gy.clamped(to: 45...975)) / 1000.0
             return TargetPixelPoint(x: nx * w, y: ny * h)
         }
-        func resolveCoords() -> (Int, Int)? {
+        func resolveCoords(label: String? = cmd.text) -> (Int, Int)? {
             if let ref = cmd.ref, let el = observation?.element(ref) { return (el.gridX, el.gridY) }
             if cmd.nums.count >= 2 { return (cmd.nums[0], cmd.nums[1]) }
+            if let label, !label.isEmpty, let obs = observation, let el = findElement(named: label, in: obs) {
+                return (el.gridX, el.gridY)
+            }
             return nil
         }
 
         do {
             switch cmd.verb {
             case "tap":
-                guard let (gx, gy) = resolveCoords() else { return ActionOutcome(ok: false, note: "missing tap target") }
+                guard let (gx, gy) = resolveCoords() else {
+                    return ActionOutcome(ok: false, note: "could not find tap target \(cmd.text ?? "#\(cmd.ref ?? 0)") on screen")
+                }
                 try await session.command(.tap(pt(gx, gy)))
-                return ActionOutcome(ok: true, note: "tapped (\(gx),\(gy))")
+                return ActionOutcome(ok: true, note: "tapped \(cmd.text.map { "\"\($0)\" " } ?? "")(\(gx),\(gy))")
 
             case "double":
                 guard let (gx, gy) = resolveCoords() else { return ActionOutcome(ok: false, note: "missing double-tap target") }
@@ -734,14 +788,59 @@ final class PhoneController {
                 try await performSwipe(session: session, from: pt(x1, y1), to: pt(x2, y2), durationMs: 320)
                 return ActionOutcome(ok: true, note: "scrolled \(dir)")
 
-            case "type":
+            case "type", "replace", "type_enter":
                 guard let txt = cmd.text else { return ActionOutcome(ok: false, note: "nothing to type") }
                 if let ref = cmd.ref, let el = observation?.element(ref) {
                     try await session.command(.tap(pt(el.gridX, el.gridY)))
                     try? await Task.sleep(for: .milliseconds(180))
+                } else if let fieldLabel = cmd.word, !fieldLabel.isEmpty, let obs = observation,
+                          let el = findElement(named: fieldLabel, in: obs) {
+                    try await session.command(.tap(pt(el.gridX, el.gridY)))
+                    try? await Task.sleep(for: .milliseconds(180))
+                }
+                if cmd.verb == "replace" {
+                    try await sendSpecialKey(session: session, name: "clear")
+                    try? await Task.sleep(for: .milliseconds(60))
                 }
                 try await typeText(session: session, text: txt)
-                return ActionOutcome(ok: true, note: "typed \"\(txt.prefix(40))\"")
+                if cmd.verb == "type_enter" {
+                    try? await Task.sleep(for: .milliseconds(120))
+                    try await session.command(.keyTap(.return, modifiers: []))
+                    return ActionOutcome(ok: true, note: "typed \"\(txt.prefix(40))\" and pressed enter")
+                }
+                return ActionOutcome(ok: true, note: "\(cmd.verb == "replace" ? "replaced with" : "typed") \"\(txt.prefix(40))\"")
+
+            case "search":
+                guard let q = cmd.text, !q.isEmpty else { return ActionOutcome(ok: false, note: "search requires a query") }
+                return await performInAppSearch(query: q, observation: observation)
+
+            case "scroll_until":
+                guard let target = cmd.text, !target.isEmpty else { return ActionOutcome(ok: false, note: "scroll_until requires target text") }
+                return await performScrollUntil(target: target, direction: cmd.word ?? "down", initialObs: observation)
+
+            case "wait_for":
+                guard let target = cmd.text, !target.isEmpty else { return ActionOutcome(ok: false, note: "wait_for requires target text") }
+                let maxMs = (cmd.nums.first ?? 6000).clamped(to: 500...10000)
+                return await performWaitFor(target: target, timeoutMs: maxMs)
+
+            case "hide_keyboard":
+                let kbObs: ScreenObservation?
+                if let observation {
+                    kbObs = observation
+                } else {
+                    kbObs = await observe(includeImage: false, annotateSoM: false)
+                }
+                if let obs = kbObs,
+                   let doneBtn = obs.elements.first(where: { el in
+                       let l = Words.norm(el.label)
+                       return el.gridY > 450 && ["done", "hide", "dismiss", "تم", "اخفاء"].contains(l)
+                   }) {
+                    try await session.command(.tap(pt(doneBtn.gridX, doneBtn.gridY)))
+                    return ActionOutcome(ok: true, note: "tapped \"\(doneBtn.label)\" to hide keyboard")
+                }
+                // Gentle downward drag in middle-lower viewport dismisses interactive iOS keyboards
+                try await performSwipe(session: session, from: pt(500, 520), to: pt(500, 820), durationMs: 220)
+                return ActionOutcome(ok: true, note: "dismissed keyboard")
 
             case "enter":
                 try await session.command(.keyTap(.return, modifiers: []))
@@ -816,18 +915,148 @@ final class PhoneController {
         await execute(Cmd(verb: "tap", nums: [x, y], raw: "tap \(x) \(y)"), observation: nil)
     }
 
+    func findElement(named query: String, in obs: ScreenObservation) -> ScreenElement? {
+        let q = Words.norm(query)
+        guard !q.isEmpty else { return nil }
+        if let exact = obs.elements.first(where: { Words.norm($0.label) == q }) { return exact }
+        if let starts = obs.elements.first(where: { Words.norm($0.label).hasPrefix(q) }) { return starts }
+        if q.count >= 2, let contains = obs.elements.first(where: { Words.norm($0.label).contains(q) }) { return contains }
+        let pq = AppCatalog.phoneticKey(q)
+        if pq.count >= 4 {
+            let maxDist = pq.count >= 7 ? 2 : 1
+            return obs.elements.first(where: { el in
+                let pe = AppCatalog.phoneticKey(el.label)
+                return pe.count >= 4 && AppCatalog.editDistance(pq, pe) <= maxDist
+            })
+        }
+        return nil
+    }
+
+    private func performInAppSearch(query: String, observation: ScreenObservation?) async -> ActionOutcome {
+        guard let session, let frame = latestFrame else { return ActionOutcome(ok: false, note: "phone control not connected") }
+        let w = Double(frame.image.width), h = Double(frame.image.height)
+        let obs: ScreenObservation?
+        if let observation {
+            obs = observation
+        } else {
+            obs = await observe(includeImage: false, annotateSoM: false)
+        }
+        let searchHints = ["search", "find", "بحث", "ابحث", "البحث", "ask meta ai", "explore", "استكشف"]
+        if let obs, let searchEl = obs.elements.first(where: { el in
+            let l = Words.norm(el.label)
+            return searchHints.contains(where: { l == $0 || l.hasPrefix($0 + " ") || l.contains("search") || l.contains("بحث") })
+        }) {
+            do {
+                let p = TargetPixelPoint(x: Double(searchEl.gridX.clamped(to: 10...990)) / 1000.0 * w,
+                                         y: Double(searchEl.gridY.clamped(to: 50...950)) / 1000.0 * h)
+                try await session.command(.tap(p))
+                try? await Task.sleep(for: .milliseconds(350))
+                // If tapping a Search tab opened a new screen with a search box, tap the top search box too
+                if searchEl.gridY > 820, let obs2 = await observe(includeImage: false, annotateSoM: false),
+                   let box = obs2.elements.first(where: { el in
+                       el.gridY < 260 && searchHints.contains(where: { Words.norm(el.label).contains($0) })
+                   }) {
+                    try await session.command(.tap(TargetPixelPoint(x: Double(box.gridX) / 1000.0 * w, y: Double(box.gridY) / 1000.0 * h)))
+                    try? await Task.sleep(for: .milliseconds(250))
+                }
+                try await sendSpecialKey(session: session, name: "clear")
+                try? await Task.sleep(for: .milliseconds(60))
+                try await typeText(session: session, text: query)
+                try? await Task.sleep(for: .milliseconds(120))
+                try await session.command(.keyTap(.return, modifiers: []))
+                return ActionOutcome(ok: true, note: "searched \"\(query)\" in current app")
+            } catch {
+                return ActionOutcome(ok: false, note: "in-app search failed: \(error.localizedDescription)")
+            }
+        }
+        return ActionOutcome(ok: false, note: "no Search button or search bar found on current screen; tap the search icon manually first")
+    }
+
+    private func performScrollUntil(target: String, direction: String, initialObs: ScreenObservation?) async -> ActionOutcome {
+        guard let session, let frame = latestFrame else { return ActionOutcome(ok: false, note: "phone control not connected") }
+        let w = Double(frame.image.width), h = Double(frame.image.height)
+        let startObs: ScreenObservation?
+        if let initialObs {
+            startObs = initialObs
+        } else {
+            startObs = await observe(includeImage: false, annotateSoM: false)
+        }
+        if let obs = startObs,
+           let found = findElement(named: target, in: obs) {
+            return ActionOutcome(ok: true, note: "\"\(found.label)\" is already visible at #\(found.id) (\(found.gridX),\(found.gridY))")
+        }
+        let (x1, y1, x2, y2): (Double, Double, Double, Double) = switch direction {
+        case "up": (0.5, 0.28, 0.5, 0.74)
+        case "left": (0.82, 0.5, 0.18, 0.5)
+        case "right": (0.18, 0.5, 0.82, 0.5)
+        default: (0.5, 0.74, 0.5, 0.28)
+        }
+        var lastHash = currentViewportSample()?.visualHash ?? 0
+        for step in 1...6 {
+            let before = currentViewportSample()
+            do {
+                try await performSwipe(
+                    session: session,
+                    from: TargetPixelPoint(x: x1 * w, y: y1 * h),
+                    to: TargetPixelPoint(x: x2 * w, y: y2 * h),
+                    durationMs: 300
+                )
+            } catch {
+                return ActionOutcome(ok: false, note: "scroll_until swipe error: \(error.localizedDescription)")
+            }
+            let settled = await waitUntilSettled(before: before, action: .tapOrGesture)
+            let curHash = settled?.sample.visualHash ?? 0
+            let obs = settled != nil
+                ? await observe(frame: settled!.frame, includeImage: false, annotateSoM: false)
+                : await observe(includeImage: false, annotateSoM: false)
+            if let obs, let found = findElement(named: target, in: obs) {
+                return ActionOutcome(ok: true, note: "found \"\(found.label)\" at #\(found.id) (\(found.gridX),\(found.gridY)) after \(step) scroll(s)")
+            }
+            if curHash != 0 && curHash == lastHash {
+                return ActionOutcome(ok: false, note: "reached end of list after \(step) scroll(s); \"\(target)\" not found")
+            }
+            lastHash = curHash
+        }
+        return ActionOutcome(ok: false, note: "\"\(target)\" not visible after 6 scrolls \(direction)")
+    }
+
+    private func performWaitFor(target: String, timeoutMs: Int) async -> ActionOutcome {
+        let deadline = ContinuousClock.now.advanced(by: .milliseconds(timeoutMs))
+        while ContinuousClock.now < deadline {
+            if let obs = await observe(includeImage: false, annotateSoM: false),
+               let found = findElement(named: target, in: obs) {
+                return ActionOutcome(ok: true, note: "\"\(found.label)\" appeared at #\(found.id) (\(found.gridX),\(found.gridY))")
+            }
+            try? await Task.sleep(for: .milliseconds(300))
+        }
+        return ActionOutcome(ok: false, note: "timed out waiting \(timeoutMs)ms for \"\(target)\"")
+    }
+
     func openApp(named appName: String) async -> ActionOutcome {
+        let installed = launcher.installedApps()
         let searchName = AppCatalog.canonicalSearchName(for: appName)
-        if let bundle = AppCatalog.resolveBundleID(for: appName) ?? AppCatalog.resolveBundleID(for: searchName),
+        if let bundle = AppCatalog.resolveBundleID(for: appName, installedApps: installed)
+            ?? AppCatalog.resolveBundleID(for: searchName, installedApps: installed),
            launcher.isAvailable {
             let res = await launcher.launch(bundleID: bundle)
             if res.ok {
-                activeAppHint = searchName
-                return ActionOutcome(ok: true, note: res.note)
+                let matchedName = installed.first(where: { $0.bundleID == bundle })?.name ?? searchName
+                activeAppHint = matchedName
+                return ActionOutcome(ok: true, note: "opened \"\(matchedName)\" (\(res.note))")
             }
         }
-        // Smart Spotlight search: clear old text, type canonical spelling, verify Spotlight results via OCR
-        // before launching so a typo never opens Safari Web Search or loops repeatedly!
+        if !installed.isEmpty {
+            let closest = AppCatalog.searchNames(query: appName, installedApps: installed, limit: 6)
+            if !closest.isEmpty {
+                // If real installed apps are available and none matched closely enough for auto-launch,
+                // tell the model the real closest installed app names right away instead of mis-typing in Spotlight!
+                return ActionOutcome(
+                    ok: false,
+                    note: "No exact installed app matched \"\(appName)\". Closest installed apps on this iPhone: \(closest.joined(separator: ", ")). Call `open \"ExactName\"` with the right one."
+                )
+            }
+        }
+        // Smart Spotlight search fallback (used only when AppService app list isn't available yet)
         guard let session, let frame = latestFrame else {
             return ActionOutcome(ok: false, note: "Could not open \(searchName) — connect phone control first")
         }
