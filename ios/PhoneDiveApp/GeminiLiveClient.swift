@@ -342,7 +342,7 @@ final class GeminiLiveClient: LiveSessionClient {
     }
 
     private func buildSetupFrame() -> String {
-        let sys = LivePrompt.systemInstruction(quietAfterActions: prefs.quietAfterActions, languageMode: prefs.languageMode)
+        let sys = LivePrompt.systemInstruction(for: .geminiLive, quietAfterActions: prefs.quietAfterActions, languageMode: prefs.languageMode)
 
         let tools: [[String: Any]] = [[
             "functionDeclarations": [

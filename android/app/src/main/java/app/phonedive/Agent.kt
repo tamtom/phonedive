@@ -379,7 +379,7 @@ class Agent(private val svc: AgentService) {
 
     fun warm() {
         planner = makePlanner()
-        scope.launch(Dispatchers.IO) { planner?.warm(Prompt.systemPrompt(prefs.languageMode)) }
+        scope.launch(Dispatchers.IO) { planner?.warm(Prompt.systemPrompt(prefs.provider, prefs.languageMode)) }
     }
 
     private fun restState(): AgentState = when {
@@ -647,7 +647,7 @@ class Agent(private val svc: AgentService) {
         val producer = launch(Dispatchers.IO) {
             val splitter = LineSplitter()
             try {
-                p.stream(Turn(task.id, Prompt.systemPrompt(prefs.languageMode), Prompt.turn(task, obs, n, appNote), obs.image)) { chunk ->
+                p.stream(Turn(task.id, Prompt.systemPrompt(prefs.provider, prefs.languageMode), Prompt.turn(task, obs, n, appNote), obs.image)) { chunk ->
                     if (tFirstText == 0L) tFirstText = SystemClock.uptimeMillis()
                     splitter.feed(chunk).forEach { lines.trySend(it) }
                 }

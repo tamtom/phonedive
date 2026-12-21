@@ -23,7 +23,7 @@ let package = Package(
                 "PhoneDivePrefs.swift", "Planners.swift", "Prompt.swift",
                 "VisionEngine.swift", "VoiceIO.swift"
             ],
-            sources: ["Commands.swift", "Words.swift", "AppCatalog.swift"]
+            sources: ["Commands.swift", "Words.swift", "AppCatalog.swift", "ModelPrompts.swift"]
         ),
         .testTarget(name: "CellUseTests", dependencies: ["CellUse"]),
         .testTarget(name: "CellUseTunnelTests", dependencies: ["CellUseTunnel"]),

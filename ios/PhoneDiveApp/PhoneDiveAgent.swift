@@ -390,7 +390,7 @@ final class PhoneDiveAgent {
 
             let note = memory.noteFor(appName: obs.appHint)
             let promptText = Prompt.turn(task: task, obs: obs, turnNumber: turnNum, appNote: note)
-            let turn = PlannerTurn(taskID: task.id, system: Prompt.systemPrompt(languageMode: prefs.languageMode), text: promptText, imageBase64: obs.imageBase64)
+            let turn = PlannerTurn(taskID: task.id, system: Prompt.systemPrompt(for: prefs.provider, languageMode: prefs.languageMode), text: promptText, imageBase64: obs.imageBase64)
 
             let splitter = LineSplitter()
             @MainActor final class TurnProgress {

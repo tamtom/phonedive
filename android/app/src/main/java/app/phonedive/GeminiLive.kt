@@ -297,7 +297,7 @@ class GeminiLiveClient(
     }
 
     private fun buildSetupFrame(): String {
-        val sys = LivePrompt.systemInstruction(svc.prefs.quietAfterActions, svc.prefs.languageMode)
+        val sys = LivePrompt.systemInstruction(ModelPromptProfile.GEMINI_LIVE, svc.prefs.quietAfterActions, svc.prefs.languageMode)
 
         val tools = JSONArray().put(JSONObject().put("functionDeclarations", JSONArray()
             .put(JSONObject()

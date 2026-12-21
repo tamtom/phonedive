@@ -102,3 +102,86 @@ struct BilingualAppMatchingTests {
         #expect(resp.contains("All installed apps"))
     }
 }
+
+@Suite("PhoneDive Model-Specific System Prompts (iOS)")
+struct ModelPromptsTests {
+    @Test("All 6 model profiles produce distinct, model-tailored prompts with zero Android leakage")
+    func distinctTailoredPrompts() {
+        let prompts = Dictionary(uniqueKeysWithValues: ModelPromptProfile.allCases.map {
+            ($0, ModelPrompts.systemPrompt(for: $0, languageMode: "ar", quietAfterActions: true))
+        })
+
+        // All 6 prompts must be unique
+        #expect(Set(prompts.values).count == 6)
+
+        // Architecture-specific contracts
+        #expect(prompts[.geminiLive]!.contains("قواعد اللغة"))
+        #expect(prompts[.geminiLive]!.contains("[Screen #N]"))
+        #expect(prompts[.geminiLive]!.contains("STALE SCREEN"))
+        #expect(prompts[.openaiRealtime]!.contains("# Role & Objective"))
+        #expect(prompts[.openaiRealtime]!.contains("input_image"))
+        #expect(prompts[.chatgpt]!.contains("# Output Contract"))
+        #expect(prompts[.deepseek]!.contains("NEVER emit `look`"))
+        #expect(prompts[.geminiFlash]!.contains("NEVER wrap in ``` markdown fences"))
+        #expect(prompts[.claude]!.contains("<output_contract>"))
+        #expect(prompts[.claude]!.contains("Reply with the single word: ready"))
+
+        // Zero Android-only verb leakage in any iOS prompt or Live tool description
+        let androidOnly = ["playstore", "read_notifs", "volume up", "point #N", "App Drawer"]
+        for (profile, prompt) in prompts {
+            for forbidden in androidOnly {
+                #expect(!prompt.contains(forbidden), "iOS prompt \(profile) leaked Android token: \(forbidden)")
+            }
+        }
+        for forbidden in androidOnly {
+            #expect(!ModelPrompts.runCommandsDescription.contains(forbidden))
+        }
+    }
+
+    @Test("Language locks and quietAfterActions toggle work across all profiles")
+    func languageAndQuietToggles() {
+        for profile in ModelPromptProfile.allCases {
+            let ar = ModelPrompts.systemPrompt(for: profile, languageMode: "ar", quietAfterActions: true)
+            let en = ModelPrompts.systemPrompt(for: profile, languageMode: "en", quietAfterActions: true)
+            let auto = ModelPrompts.systemPrompt(for: profile, languageMode: "auto", quietAfterActions: true)
+            #expect(ar != en)
+            #expect(en != auto)
+            #expect(ar != auto)
+        }
+        for live in [ModelPromptProfile.geminiLive, .openaiRealtime] {
+            let quiet = ModelPrompts.systemPrompt(for: live, languageMode: "ar", quietAfterActions: true)
+            let talk = ModelPrompts.systemPrompt(for: live, languageMode: "ar", quietAfterActions: false)
+            #expect(quiet != talk)
+            #expect(quiet.contains("ZERO"))
+            #expect(talk.contains("ONE"))
+        }
+    }
+
+    @Test("Every example command embedded in turn-based iOS prompts parses cleanly via Grammar.parse")
+    func allPromptExamplesParseCleanly() {
+        let turnProfiles: [ModelPromptProfile] = [.chatgpt, .deepseek, .geminiFlash, .claude]
+        var checked = 0
+        for profile in turnProfiles {
+            let text = ModelPrompts.systemPrompt(for: profile, languageMode: "ar")
+            let lines = text.split(separator: "\n", omittingEmptySubsequences: false).map { $0.trimmingCharacters(in: .whitespaces) }
+            var inExamples = false
+            for line in lines {
+                if line.hasPrefix("# Examples") || line.hasPrefix("EXAMPLES") || line == "<examples>" {
+                    inExamples = true
+                    continue
+                }
+                if line == "</examples>" || line.hasPrefix("Remember:") || line.hasPrefix("Output raw") {
+                    inExamples = false
+                    continue
+                }
+                guard inExamples, !line.isEmpty else { continue }
+                if line.hasPrefix("Request:") || line.hasPrefix("User request:") || line.hasPrefix("Input:") || line == "Output:" {
+                    continue
+                }
+                #expect(Grammar.parse(line) != nil, "Example line in \(profile) failed Grammar.parse: \(line)")
+                checked += 1
+            }
+        }
+        #expect(checked >= 15)
+    }
+}
