@@ -120,6 +120,8 @@ class Prefs(context: Context) {
 
     /** Wall-clock time until which a session auto-resumes after vivo pauses Accessibility in Settings. */
     var resumeUntil: Long get() = long("resume_until", 0L); set(v) = put("resume_until", v)
+    /** Hides the 1-time post-setup Quick Settings Tile / Power Button shortcut tip once dismissed. */
+    var dismissedShortcutTip: Boolean get() = bool("dismissed_shortcut_tip", false); set(v) = put("dismissed_shortcut_tip", v)
 
     // ---- Official ChatGPT Sign-In (SIWC) Registration Metadata ----
     var chatGptHostId: String
@@ -130,6 +132,16 @@ class Prefs(context: Context) {
     var chatGptSubjectHash: String? get() = sp.getString("cg_subject", null); set(v) = setOrRemove("cg_subject", v)
     var chatGptExpiresAt: Long get() = long("cg_exp", 0L); set(v) = put("cg_exp", v)
     val chatGptSignedIn: Boolean get() = !chatGptAccessToken.isNullOrBlank() && !chatGptClientId.isNullOrBlank()
+
+    val hasActiveCredentials: Boolean
+        get() = when (provider) {
+            "gemini_live", "gemini_flash" -> !geminiKey.isNullOrBlank()
+            "openai_realtime" -> !openaiKey.isNullOrBlank()
+            "chatgpt" -> chatGptSignedIn
+            "deepseek" -> !deepseekKey.isNullOrBlank()
+            "claude" -> bridgeUrl.isNotBlank()
+            else -> true
+        }
 
     // ---- Encrypted Secrets (Android Keystore AES-GCM) ----
     var deepseekKey: String?

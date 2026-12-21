@@ -164,7 +164,7 @@ mod quick_launch {
     ) -> bool {
         use tokio::time::timeout;
         let Ok(Ok(entries)) = timeout(
-            Duration::from_millis(3000),
+            Duration::from_millis(6000),
             client.list_apps(false, true, false, false, true),
         )
         .await

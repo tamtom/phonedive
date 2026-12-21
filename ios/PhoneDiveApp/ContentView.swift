@@ -1,3 +1,4 @@
+import AVFoundation
 import SwiftUI
 import UIKit
 
@@ -20,6 +21,8 @@ struct ContentView: View {
     @State private var newMacroStepsText = ""
     @State private var probeBusy = false
     @State private var probeResultText = ""
+    @State private var micGranted = AVAudioApplication.shared.recordPermission == .granted
+    @State private var inlineGeminiKey = ""
 
     private let bgPage = Color(red: 0.035, green: 0.047, blue: 0.071)
     private let bgCard = Color(red: 0.067, green: 0.086, blue: 0.133)
@@ -39,8 +42,8 @@ struct ContentView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
                     headerBar
-                    if agent.controller.devices.isEmpty {
-                        setupNeededBanner
+                    if needsOnboarding {
+                        setupChecklistCard
                     }
                     heroControlCard
                     quickCommandBar
@@ -57,6 +60,12 @@ struct ContentView: View {
                     if !agent.liveTranscript.isEmpty || agent.answerText != nil {
                         transcriptAndAnswerCard
                     }
+
+                    if !needsOnboarding && !agent.prefs.dismissedShortcutTip {
+                        oneTapShortcutTipCard
+                    }
+
+                    starterSuggestionsCard
                 }
                 .padding(.horizontal, 18)
                 .padding(.top, 12)
@@ -64,7 +73,12 @@ struct ContentView: View {
             }
             .scrollDismissesKeyboard(.interactively)
         }
-        .sheet(isPresented: $showPairingSheet) {
+        .onAppear {
+            micGranted = AVAudioApplication.shared.recordPermission == .granted
+        }
+        .sheet(isPresented: $showPairingSheet, onDismiss: {
+            micGranted = AVAudioApplication.shared.recordPermission == .granted
+        }) {
             PairingSheet(agent: agent)
         }
         .sheet(isPresented: $showSettingsSheet) {
@@ -72,31 +86,215 @@ struct ContentView: View {
         }
     }
 
-    private var setupNeededBanner: some View {
-        Button {
-            showPairingSheet = true
-        } label: {
-            HStack(spacing: 10) {
-                Image(systemName: "iphone.radiowaves.left.and.right")
-                    .foregroundStyle(.orange)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Finish 1-time iPhone setup")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(textPrimary)
-                    Text("Pair once in Developer Mode so PhoneDive can see & tap.")
-                        .font(.caption2)
-                        .foregroundStyle(textMuted)
+    private var needsOnboarding: Bool {
+        agent.controller.devices.isEmpty
+            || (!micGranted && agent.prefs.micMode != .type)
+            || !agent.prefs.hasActiveCredentials
+    }
+
+    private var setupChecklistCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("QUICK 1-TIME SETUP")
+                .font(.caption2.weight(.bold))
+                .tracking(0.8)
+                .foregroundStyle(.orange)
+
+            if agent.controller.devices.isEmpty {
+                Button {
+                    showPairingSheet = true
+                } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: "iphone.radiowaves.left.and.right")
+                            .foregroundStyle(.orange)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("1. Pair this iPhone")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(textPrimary)
+                            Text("Lets PhoneDive see & tap your screen on-device.")
+                                .font(.caption2)
+                                .foregroundStyle(textMuted)
+                        }
+                        Spacer()
+                        Text("Set up")
+                            .font(.caption.weight(.bold))
+                            .padding(.horizontal, 10).padding(.vertical, 5)
+                            .background(accentBlue, in: Capsule())
+                            .foregroundStyle(.white)
+                    }
                 }
-                Spacer()
-                Image(systemName: "chevron.right")
+                .buttonStyle(.plain)
+            }
+
+            if !micGranted && agent.prefs.micMode != .type {
+                if agent.controller.devices.isEmpty { Divider().overlay(strokeSubtle) }
+                HStack(spacing: 10) {
+                    Image(systemName: "mic.fill").foregroundStyle(accentCyan)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Microphone permission")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(textPrimary)
+                        Text("Required for hands-free voice control.")
+                            .font(.caption2)
+                            .foregroundStyle(textMuted)
+                    }
+                    Spacer()
+                    Button("Allow") {
+                        Task {
+                            micGranted = await AVAudioApplication.requestRecordPermission()
+                        }
+                    }
                     .font(.caption.weight(.bold))
+                    .padding(.horizontal, 12).padding(.vertical, 6)
+                    .background(accentBlue, in: Capsule())
+                    .foregroundStyle(.white)
+                }
+            }
+
+            if !agent.prefs.hasActiveCredentials {
+                if agent.controller.devices.isEmpty || (!micGranted && agent.prefs.micMode != .type) {
+                    Divider().overlay(strokeSubtle)
+                }
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "sparkles").foregroundStyle(accentGreen)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Connect AI (free Gemini key or ChatGPT)")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(textPrimary)
+                            Text("Sign in with ChatGPT or paste a free Google AI Studio key.")
+                                .font(.caption2)
+                                .foregroundStyle(textMuted)
+                        }
+                    }
+                    HStack(spacing: 8) {
+                        Button {
+                            Task {
+                                authBusy = true
+                                do {
+                                    _ = try await agent.chatGptAuth.signIn(newAccount: false)
+                                    agent.prefs.provider = .chatgpt
+                                } catch {
+                                    authStatus = error.localizedDescription
+                                }
+                                authBusy = false
+                            }
+                        } label: {
+                            Text(authBusy ? "Opening…" : "Sign in with ChatGPT")
+                                .font(.caption.weight(.bold))
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 9)
+                                .background(accentGreen, in: RoundedRectangle(cornerRadius: 10))
+                                .foregroundStyle(.white)
+                        }
+                        .disabled(authBusy)
+
+                        Button {
+                            if let url = URL(string: "https://aistudio.google.com/apikey") {
+                                UIApplication.shared.open(url)
+                            }
+                        } label: {
+                            Text("Get free key ↗")
+                                .font(.caption.weight(.bold))
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 9)
+                                .background(bgField, in: RoundedRectangle(cornerRadius: 10))
+                                .overlay(RoundedRectangle(cornerRadius: 10).stroke(strokeSubtle, lineWidth: 1))
+                                .foregroundStyle(accentCyan)
+                        }
+                    }
+                    HStack(spacing: 8) {
+                        secureField("Paste Gemini API key (AIza…)", text: $inlineGeminiKey)
+                        Button("Save") {
+                            let k = inlineGeminiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+                            guard !k.isEmpty else { return }
+                            agent.prefs.geminiKey = k
+                            inlineGeminiKey = ""
+                            if !agent.prefs.hasActiveCredentials {
+                                agent.prefs.provider = .geminiLive
+                            }
+                        }
+                        .font(.caption.weight(.bold))
+                        .padding(.horizontal, 14).padding(.vertical, 10)
+                        .background(accentBlue, in: RoundedRectangle(cornerRadius: 10))
+                        .foregroundStyle(.white)
+                    }
+                }
+            }
+        }
+        .padding(14)
+        .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 16))
+        .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color.orange.opacity(0.35), lineWidth: 1))
+    }
+
+    private var oneTapShortcutTipCard: some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: "bolt.circle.fill")
+                .font(.title3)
+                .foregroundStyle(accentCyan)
+            VStack(alignment: .leading, spacing: 3) {
+                Text("Start in 1 tap from any app")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(textPrimary)
+                Text("Add PhoneDive to Control Center (+ → PhoneDive) or assign your Action Button to “Start PhoneDive”.")
+                    .font(.caption2)
                     .foregroundStyle(textMuted)
             }
-            .padding(13)
-            .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 14))
-            .overlay(RoundedRectangle(cornerRadius: 14).stroke(Color.orange.opacity(0.35), lineWidth: 1))
+            Spacer(minLength: 4)
+            Button {
+                withAnimation { agent.prefs.dismissedShortcutTip = true }
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(textMuted)
+                    .padding(6)
+            }
         }
-        .buttonStyle(.plain)
+        .padding(13)
+        .background(bgCard, in: RoundedRectangle(cornerRadius: 14))
+        .overlay(RoundedRectangle(cornerRadius: 14).stroke(strokeSubtle, lineWidth: 1))
+    }
+
+    private var starterSuggestionsCard: some View {
+        let isArabic = agent.prefs.languageMode == .arabic
+        let suggestions: [(icon: String, text: String)] = isArabic
+            ? [
+                ("play.rectangle.fill", "افتح يوتيوب"),
+                ("battery.75percent", "كم البطارية؟"),
+                ("gearshape.fill", "افتح الإعدادات"),
+                ("message.fill", "افتح واتساب")
+            ]
+            : [
+                ("play.rectangle.fill", "Open YouTube"),
+                ("battery.75percent", "What's my battery?"),
+                ("gearshape.fill", "Open Settings"),
+                ("message.fill", "Open WhatsApp")
+            ]
+        return VStack(alignment: .leading, spacing: 10) {
+            sectionTitle(isArabic ? "جرّب تحكي أو اضغط" : "TRY SAYING OR TAP")
+            LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 8) {
+                ForEach(suggestions, id: \.text) { item in
+                    Button {
+                        agent.handle(item.text)
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: item.icon)
+                                .font(.caption)
+                                .foregroundStyle(accentCyan)
+                            Text(item.text)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(textPrimary)
+                                .lineLimit(1)
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 11)
+                        .background(bgCard, in: RoundedRectangle(cornerRadius: 13))
+                        .overlay(RoundedRectangle(cornerRadius: 13).stroke(strokeSubtle, lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
     }
 
     private var quickModelStrip: some View {
@@ -106,6 +304,9 @@ struct ContentView: View {
                     let selected = agent.prefs.provider == p
                     Button {
                         agent.prefs.provider = p
+                        if p.isLive && agent.prefs.micMode == .smart {
+                            agent.prefs.micMode = .live
+                        }
                         agent.applySettingsIfActive()
                     } label: {
                         Text(p.displayName)
@@ -276,7 +477,12 @@ struct ContentView: View {
                         } else if agent.controller.initialized && agent.controller.devices.isEmpty {
                             // Without pairing, PhoneDive cannot tap. Show the setup instead of a silent failure.
                             showPairingSheet = true
+                        } else if !agent.prefs.hasActiveCredentials {
+                            showSettingsSheet = true
                         } else {
+                            if !micGranted && agent.prefs.micMode != .type {
+                                micGranted = await AVAudioApplication.requestRecordPermission()
+                            }
                             await agent.startSession(listenNow: agent.prefs.micMode != .type)
                         }
                     }

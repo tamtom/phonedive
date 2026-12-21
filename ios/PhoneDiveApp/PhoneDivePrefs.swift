@@ -282,6 +282,10 @@ final class PhoneDivePrefs {
     var autoStartOnOpen: Bool {
         didSet { defaults.set(autoStartOnOpen, forKey: "auto_start_open") }
     }
+    /// Hides the 1-time post-setup Control Center / Action Button tip card once dismissed.
+    var dismissedShortcutTip: Bool {
+        didSet { defaults.set(dismissedShortcutTip, forKey: "dismissed_shortcut_tip") }
+    }
 
     // ChatGPT SIWC metadata
     var chatGptHostId: String {
@@ -319,6 +323,16 @@ final class PhoneDivePrefs {
 
     var chatGptSignedIn: Bool {
         !(chatGptAccessToken ?? "").isEmpty && !(chatGptClientId ?? "").isEmpty
+    }
+
+    var hasActiveCredentials: Bool {
+        switch provider {
+        case .geminiLive, .geminiFlash: return !geminiKey.isEmpty
+        case .openaiRealtime: return !openaiKey.isEmpty
+        case .chatgpt: return chatGptSignedIn
+        case .deepseek: return !deepseekKey.isEmpty
+        case .claude: return !bridgeUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
     }
 
     var languageList: [String] {
@@ -377,6 +391,7 @@ final class PhoneDivePrefs {
         self.vpnPeerIP = d.string(forKey: "vpn_peer_ip") ?? "10.7.0.1"
         self.keepTunnelWhenStopped = d.object(forKey: "keep_tunnel_stopped") as? Bool ?? false
         self.autoStartOnOpen = d.object(forKey: "auto_start_open") as? Bool ?? false
+        self.dismissedShortcutTip = d.object(forKey: "dismissed_shortcut_tip") as? Bool ?? false
 
         if let host = d.string(forKey: "cg_host"), !host.isEmpty {
             self.chatGptHostId = host

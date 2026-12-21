@@ -67,6 +67,14 @@ patch('Vendor/idevice/idevice/src/remote_pairing/responder.rs', [
 patch('Vendor/idevice/idevice/src/services/core_device/hid.rs', [
 ('crate::time::sleep(std::time::Duration::from_millis(50)).await;',
  'crate::time::sleep(std::time::Duration::from_millis(34)).await;')])
+# iOS 27.3+ CoreDevice listapps requires `requireContainerAccess` in options and resilient entry parsing.
+patch('Vendor/idevice/idevice/src/services/core_device/app_service.rs', [
+('"includeDefaultApps": default_apps,\n        });',
+ '"includeDefaultApps": default_apps,\n            "requireContainerAccess": false,\n        });'),
+('#[derive(Deserialize, Clone, Debug)]\npub struct AppListEntry {',
+ '#[derive(Deserialize, Default, Clone, Debug)]\n#[serde(default)]\npub struct AppListEntry {'),
+('Err(e) => {\n                    warn!("Failed to parse app entry: {e:?}");\n                    return Err(IdeviceError::UnexpectedResponse(\n                        "failed to parse app list entry".into(),\n                    ));\n                }',
+ 'Err(e) => {\n                    warn!("Failed to parse app entry: {e:?}");\n                    continue;\n                }')])
 patch('Rust/DeviceHubFFI/src/protocol.rs',[
 ('tokio::time::sleep(INPUT_TAP_HOLD).await;',
  'tokio::time::sleep(Duration::from_millis(15)).await;'),

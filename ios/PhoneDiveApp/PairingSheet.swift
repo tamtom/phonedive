@@ -1,3 +1,4 @@
+import AVFoundation
 import SwiftUI
 import UIKit
 
@@ -9,6 +10,8 @@ struct PairingSheet: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var copied = false
     @State private var showHelp = false
+    @State private var showDevModeHelp = false
+    @State private var micGranted = AVAudioApplication.shared.recordPermission == .granted
 
     private var c: PhoneController { agent.controller }
 
@@ -51,7 +54,18 @@ struct PairingSheet: View {
                         stepCard(1, "Local tunnel", tunnelSubtitle, tunnelState) { tunnelBody }
                         stepCard(2, "Pair this iPhone", pairSubtitle, pairState) { pairBody }
                         stepCard(3, "Connect", connectSubtitle, connectState) { connectBody }
+                        if !micGranted {
+                            stepCard(4, "Microphone access", "Needed so PhoneDive can hear you", .waiting) {
+                                primaryButton("Allow Microphone", systemImage: "mic.fill") {
+                                    Task {
+                                        let ok = await AVAudioApplication.requestRecordPermission()
+                                        micGranted = ok
+                                    }
+                                }
+                            }
+                        }
                         if connectState == .done { doneBanner }
+                        devModeHelpTip
                         actionButtonTip
                     }
                     .padding(18)
@@ -91,6 +105,7 @@ struct PairingSheet: View {
 
     /// Runs the next step that needs no input from the user.
     private func autoAdvance() async {
+        micGranted = AVAudioApplication.shared.recordPermission == .granted
         c.refreshTunnelStatus()
         if !c.tunnelConnected && !c.tunnelBusy { await c.ensureTunnelUp() }
         if !paired && c.tunnelConnected && !c.pairing && c.pairingError == nil {
@@ -239,14 +254,29 @@ struct PairingSheet: View {
             .transition(.scale.combined(with: .opacity))
     }
 
-    private var actionButtonTip: some View {
-        DisclosureGroup(isExpanded: $showHelp) {
-            Text("Settings → Action Button → Shortcut → “Start PhoneDive”. Then one press opens PhoneDive from any screen.")
+    private var devModeHelpTip: some View {
+        DisclosureGroup(isExpanded: $showDevModeHelp) {
+            Text("If Settings → Privacy & Security doesn't show Developer Mode yet, plug your iPhone into a Mac with Xcode once so iOS reveals the Developer Mode switch and mounts the Developer Disk Image. After that one-time step, PhoneDive runs standalone without any cable.")
                 .font(.caption)
                 .foregroundStyle(muted)
                 .padding(.top, 6)
         } label: {
-            Label("Start PhoneDive with the Action Button", systemImage: "button.horizontal.top.press")
+            Label("Don't see Developer Mode in Settings?", systemImage: "questionmark.circle")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(muted)
+        }
+        .padding(14)
+        .background(bgCard, in: RoundedRectangle(cornerRadius: 16))
+    }
+
+    private var actionButtonTip: some View {
+        DisclosureGroup(isExpanded: $showHelp) {
+            Text("Add PhoneDive to Control Center (+ → PhoneDive), or set Settings → Action Button → Shortcut → “Start PhoneDive” for 1-tap voice control from any screen.")
+                .font(.caption)
+                .foregroundStyle(muted)
+                .padding(.top, 6)
+        } label: {
+            Label("Launch in 1 tap (Control Center & Action Button)", systemImage: "button.horizontal.top.press")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(muted)
         }

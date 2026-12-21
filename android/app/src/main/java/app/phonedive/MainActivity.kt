@@ -50,6 +50,8 @@ class MainActivity : Activity() {
     private lateinit var heroSummary: TextView
     private lateinit var setupBanner: LinearLayout
     private lateinit var quickModelStrip: LinearLayout
+    private lateinit var shortcutTipBox: LinearLayout
+    private lateinit var starterChipsBox: LinearLayout
     private lateinit var startButton: Button
     private lateinit var permList: LinearLayout
     private lateinit var optionalPermList: LinearLayout
@@ -207,7 +209,16 @@ class MainActivity : Activity() {
             isHorizontalScrollBarEnabled = false
             addView(quickModelStrip)
         }
-        cockpitPage.addView(modelScroller, lp(bottom = 10))
+        cockpitPage.addView(modelScroller, lp(bottom = 16))
+
+        // Dismissible 1-time Quick Settings Tile / Power Button tip (shown once setup is complete)
+        shortcutTipBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        cockpitPage.addView(shortcutTipBox, lp(bottom = 14))
+
+        // 1-Tap "Try Saying…" starter chips (gives normal users an instant 5-second wow moment)
+        starterChipsBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        cockpitPage.addView(starterChipsBox, lp(bottom = 12))
+
         root.addView(cockpitPage)
 
         // ==================== PAGE 2: SETTINGS (ALL CONFIG, KEYS, VOICE, PERMISSIONS) ====================
@@ -407,6 +418,11 @@ class MainActivity : Activity() {
             refresh()
             return
         }
+        if (!prefs.hasActiveCredentials) {
+            Toast.makeText(this, "Sign in with ChatGPT or add a free Gemini key first", Toast.LENGTH_SHORT).show()
+            setSettingsVisible(true)
+            return
+        }
         val wantVoice = prefs.micMode != "type"
         val hasMic = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
         if (wantVoice && !hasMic) {
@@ -508,6 +524,8 @@ class MainActivity : Activity() {
 
         renderSetupBanner(access, mic)
         renderQuickModelStrip()
+        renderShortcutTip(access, mic)
+        renderStarterChips()
         renderProviders()
         renderVoiceControls()
         renderPermissions()
@@ -517,18 +535,42 @@ class MainActivity : Activity() {
     private fun renderSetupBanner(access: Boolean, mic: Boolean) {
         setupBanner.removeAllViews()
         val batteryOk = isBatteryUnrestricted()
-        if (access && mic && batteryOk) {
+        val aiOk = prefs.hasActiveCredentials
+        if (access && mic && aiOk && batteryOk) {
             setupBanner.visibility = View.GONE
             return
         }
         setupBanner.visibility = View.VISIBLE
         val box = card()
-        box.addView(rowLabel(if (!access || !mic) "Quick 1-Time Setup" else "Keep Alive Recommended"), lp(bottom = 6))
+        box.addView(rowLabel(if (!access || !mic || !aiOk) "Quick 1-Time Setup" else "Keep Alive Recommended"), lp(bottom = 6))
         var needDiv = false
         if (!access) {
             box.addView(accessRow("1. Accessibility Controls (required)", false) {
                 startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
             })
+            val helpRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(2f), 0, dp(2f), dp(8f))
+            }
+            helpRow.addView(TextView(this).apply {
+                text = "Greyed out on Android 13+? Open App Info → ⋮ → Allow restricted settings."
+                textSize = 11.5f
+                setTextColor(0xFF94A3B8.toInt())
+                layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(8f) }
+            })
+            helpRow.addView(TextView(this).apply {
+                text = "App Info"
+                textSize = 11.5f
+                setTypeface(typeface, Typeface.BOLD)
+                setTextColor(0xFF60A5FA.toInt())
+                setPadding(dp(10f), dp(5f), dp(10f), dp(5f))
+                background = rounded(bgField, 10f, strokeSubtle)
+                setOnClickListener {
+                    startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
+                }
+            })
+            box.addView(helpRow)
             needDiv = true
         }
         if (!mic) {
@@ -538,6 +580,51 @@ class MainActivity : Activity() {
             })
             needDiv = true
         }
+        if (!aiOk) {
+            if (needDiv) box.addView(divider())
+            box.addView(rowLabel("Connect AI (ChatGPT or free Gemini key)"), lp(top = 8, bottom = 6))
+            val btnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            btnRow.addView(TextView(this).apply {
+                text = "Sign in with ChatGPT"
+                textSize = 12.5f
+                gravity = Gravity.CENTER
+                setTypeface(typeface, Typeface.BOLD)
+                setTextColor(Color.WHITE)
+                setPadding(dp(12f), dp(9f), dp(12f), dp(9f))
+                background = rounded(0xFF10A37F.toInt(), 10f)
+                layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(8f) }
+                setOnClickListener {
+                    scope.launch {
+                        Toast.makeText(this@MainActivity, "Opening ChatGPT sign-in…", Toast.LENGTH_SHORT).show()
+                        runCatching { chatGptAuth.signIn(this@MainActivity) }
+                            .onSuccess { prefs.provider = "chatgpt"; refresh() }
+                            .onFailure { Toast.makeText(this@MainActivity, it.message, Toast.LENGTH_LONG).show() }
+                    }
+                }
+            })
+            btnRow.addView(TextView(this).apply {
+                text = "Get free key ↗"
+                textSize = 12.5f
+                setTypeface(typeface, Typeface.BOLD)
+                setTextColor(0xFF38BDF8.toInt())
+                setPadding(dp(12f), dp(9f), dp(12f), dp(9f))
+                background = rounded(bgField, 10f, strokeSubtle)
+                setOnClickListener {
+                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://aistudio.google.com/apikey")))
+                }
+            })
+            box.addView(btnRow, lp(bottom = 8))
+            val keyField = cleanInput("Paste Gemini API key (AIza…)", "", secret = true)
+            box.addView(keySaveRow(keyField, "Save") {
+                keyField.text.toString().trim().takeIf { it.isNotEmpty() }?.let {
+                    prefs.geminiKey = it
+                    if (!prefs.hasActiveCredentials) prefs.provider = "gemini_live"
+                    Toast.makeText(this, "Gemini key saved", Toast.LENGTH_SHORT).show()
+                    refresh()
+                }
+            }, lp(bottom = 6))
+            needDiv = true
+        }
         if (!batteryOk) {
             if (needDiv) box.addView(divider())
             box.addView(accessRow("Unrestricted Battery (prevents background kill)", false) {
@@ -545,6 +632,85 @@ class MainActivity : Activity() {
             })
         }
         setupBanner.addView(box)
+    }
+
+    private fun renderShortcutTip(access: Boolean, mic: Boolean) {
+        shortcutTipBox.removeAllViews()
+        if (!access || !mic || !prefs.hasActiveCredentials || prefs.dismissedShortcutTip) {
+            shortcutTipBox.visibility = View.GONE
+            return
+        }
+        shortcutTipBox.visibility = View.VISIBLE
+        val tipCard = card()
+        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.TOP }
+        val textCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(8f) }
+        }
+        textCol.addView(TextView(this).apply {
+            text = "Start in 1 tap from anywhere"
+            textSize = 13f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(textPrimary)
+        })
+        textCol.addView(TextView(this).apply {
+            text = "Add the PhoneDive Quick Settings tile (pull down status bar → Edit) or enable Default Assistant in Settings."
+            textSize = 12f
+            setTextColor(textMuted)
+            setPadding(0, dp(2f), 0, 0)
+        })
+        row.addView(textCol)
+        row.addView(TextView(this).apply {
+            text = "✕"
+            textSize = 13f
+            setTextColor(textMuted)
+            setPadding(dp(8f), dp(2f), dp(4f), dp(4f))
+            setOnClickListener { prefs.dismissedShortcutTip = true; renderShortcutTip(access, mic) }
+        })
+        tipCard.addView(row)
+        shortcutTipBox.addView(tipCard)
+    }
+
+    private fun renderStarterChips() {
+        starterChipsBox.removeAllViews()
+        val arabic = prefs.languageMode == "ar"
+        starterChipsBox.addView(sectionLabel(if (arabic) "جرّب تحكي أو اضغط" else "TRY SAYING OR TAP"), lp(bottom = 8))
+        val items = if (arabic) {
+            listOf("افتح يوتيوب", "كم البطارية؟", "افتح الإعدادات", "افتح واتساب")
+        } else {
+            listOf("Open YouTube", "What's my battery?", "Open Settings", "Open WhatsApp")
+        }
+        for (pair in items.chunked(2)) {
+            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            pair.forEachIndexed { idx, prompt ->
+                row.addView(TextView(this).apply {
+                    text = prompt
+                    textSize = 13f
+                    setTypeface(typeface, Typeface.BOLD)
+                    setTextColor(textPrimary)
+                    setPadding(dp(12f), dp(11f), dp(12f), dp(11f))
+                    background = rounded(bgCard, 13f, strokeSubtle)
+                    layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply {
+                        if (idx == 0 && pair.size > 1) marginEnd = dp(8f)
+                    }
+                    setOnClickListener {
+                        val svc = AgentService.instance ?: run {
+                            Toast.makeText(this@MainActivity, "Enable Accessibility Controls first", Toast.LENGTH_SHORT).show()
+                            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                            return@setOnClickListener
+                        }
+                        if (!prefs.hasActiveCredentials) {
+                            setSettingsVisible(true)
+                            return@setOnClickListener
+                        }
+                        if (!svc.sessionOn) svc.startSession(listenNow = false)
+                        moveTaskToBack(true)
+                        svc.agent.handle(prompt)
+                    }
+                })
+            }
+            starterChipsBox.addView(row, lp(bottom = 8))
+        }
     }
 
     private fun renderQuickModelStrip() {
@@ -568,6 +734,9 @@ class MainActivity : Activity() {
                 background = rounded(if (active) accentBlue else bgCard, 20f, if (active) accentBlue else strokeSubtle)
                 setOnClickListener {
                     prefs.provider = id
+                    if ((id == "gemini_live" || id == "openai_realtime") && prefs.micMode == "smart") {
+                        prefs.micMode = "live"
+                    }
                     AgentService.instance?.applySettings()
                     refresh()
                 }
