@@ -1,0 +1,5 @@
+# Copy to android/local.properties (gitignored).
+# sdk.dir is populated automatically by Android Studio.
+# Optional: seed API keys locally into Debug builds (never commit real keys).
+# phonedive.gemini.key=
+# phonedive.deepseek.key=

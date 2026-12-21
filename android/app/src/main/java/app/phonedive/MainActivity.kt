@@ -5,6 +5,8 @@ import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
 import android.app.role.RoleManager
+import android.content.ComponentName
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
@@ -14,6 +16,7 @@ import android.net.Uri
 import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
+import android.service.quicksettings.TileService
 import android.text.InputType
 import android.view.Gravity
 import android.view.View
@@ -34,7 +37,8 @@ import kotlinx.coroutines.launch
 
 /**
  * Clean, minimal Dark Control Hub.
- * Contextual config (shows only the active provider), segmented controls, instant auto-save, zero clutter.
+ * Contextual config (shows only the active provider), segmented controls, instant auto-save,
+ * full runtime EN/AR localization (defaulting to EN), zero clutter.
  */
 class MainActivity : Activity() {
     private lateinit var prefs: Prefs
@@ -49,12 +53,17 @@ class MainActivity : Activity() {
     private lateinit var settingsPage: LinearLayout
     private lateinit var heroSummary: TextView
     private lateinit var setupBanner: LinearLayout
+    private lateinit var cockpitMain: LinearLayout
+    private var showKeyEntry = false
+    private var showRestrictedHelp = false
     private lateinit var quickModelStrip: LinearLayout
     private lateinit var shortcutTipBox: LinearLayout
     private lateinit var starterChipsBox: LinearLayout
     private lateinit var startButton: Button
     private lateinit var permList: LinearLayout
     private lateinit var optionalPermList: LinearLayout
+    private lateinit var appLangBar: LinearLayout
+    private lateinit var appLangHint: TextView
     private lateinit var providerChips: LinearLayout
     private lateinit var providerConfig: LinearLayout
     private lateinit var micBar: LinearLayout
@@ -71,6 +80,7 @@ class MainActivity : Activity() {
     private lateinit var advancedToggle: TextView
     private var showingSettings = false
     private var pendingStartAfterMicGrant = false
+    private var micBlocked = false
 
     private val d get() = resources.displayMetrics.density
     private fun dp(v: Float) = (v * d).toInt()
@@ -86,14 +96,29 @@ class MainActivity : Activity() {
     private val accentGreen = 0xFF10B981.toInt()
     private val accentRed = 0xFFEF4444.toInt()
 
+    override fun attachBaseContext(newBase: Context) {
+        val lang = Prefs(newBase).appLanguage
+        super.attachBaseContext(Strings.localizedContext(newBase, lang))
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putBoolean(STATE_SHOWING_SETTINGS, showingSettings)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         prefs = Prefs(this)
         memory = Memory(this)
         chatGptAuth = ChatGptAuth(prefs)
+        showingSettings = savedInstanceState?.getBoolean(STATE_SHOWING_SETTINGS, false) ?: false
+
+        val isRtl = Strings.isRtl(prefs.appLanguage)
+        window.decorView.layoutDirection = if (isRtl) View.LAYOUT_DIRECTION_RTL else View.LAYOUT_DIRECTION_LTR
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
+            layoutDirection = if (isRtl) View.LAYOUT_DIRECTION_RTL else View.LAYOUT_DIRECTION_LTR
             setBackgroundColor(bgPage)
             setPadding(dp(20f), dp(48f), dp(20f), dp(36f))
         }
@@ -104,7 +129,7 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER_VERTICAL
         }
         header.addView(TextView(this).apply {
-            text = "PhoneDive"
+            text = getString(R.string.app_name)
             textSize = 26f
             setTextColor(textPrimary)
             setTypeface(typeface, Typeface.BOLD)
@@ -122,7 +147,7 @@ class MainActivity : Activity() {
         statusBadge = TextView(this).apply {
             textSize = 12f
             setTextColor(textMuted)
-            setPadding(dp(7f), 0, 0, 0)
+            setPaddingRelative(dp(7f), 0, 0, 0)
         }
         badgeWrap.addView(statusDot, LinearLayout.LayoutParams(dp(8f), dp(8f)))
         badgeWrap.addView(statusBadge)
@@ -146,38 +171,40 @@ class MainActivity : Activity() {
         // Compact Setup Card (ONLY shown while required permissions or keep-alive need attention)
         setupBanner = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         cockpitPage.addView(setupBanner, lp(bottom = 14))
+        // The main controls show only after the required setup steps.
+        cockpitMain = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
 
         // Hero Cockpit Card
         val heroCard = card()
         heroSummary = TextView(this).apply {
             textSize = 13f
             setTextColor(textMuted)
-            setPadding(dp(2f), 0, 0, dp(12f))
+            setPaddingRelative(dp(2f), 0, 0, dp(12f))
         }
         heroCard.addView(heroSummary)
-        startButton = pillButton("Start Diving", accentBlue) { handleStartOrStopTap() }
+        startButton = pillButton(getString(R.string.btn_start_diving), accentBlue) { handleStartOrStopTap() }
         heroCard.addView(startButton)
-        cockpitPage.addView(heroCard, lp(bottom = 14))
+        cockpitMain.addView(heroCard, lp(bottom = 14))
 
         // Quick Run Bar (instant typed command)
         val runWrap = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(12f), dp(6f), dp(6f), dp(6f))
+            setPaddingRelative(dp(12f), dp(6f), dp(6f), dp(6f))
             background = rounded(bgCard, 16f, strokeSubtle)
         }
         val quickInput = EditText(this).apply {
-            hint = "Ask or run a command… (AR / EN)"
+            hint = getString(R.string.hint_quick_command)
             setHintTextColor(0xFF64748B.toInt())
             setTextColor(textPrimary)
             textSize = 14.5f
             isSingleLine = true
             imeOptions = EditorInfo.IME_ACTION_GO
             background = null
-            setPadding(dp(4f), dp(8f), dp(8f), dp(8f))
+            setPaddingRelative(dp(4f), dp(8f), dp(8f), dp(8f))
         }
         val runBtn = TextView(this).apply {
-            text = "Run"
+            text = getString(R.string.btn_run)
             textSize = 13.5f
             setTypeface(typeface, Typeface.BOLD)
             setTextColor(Color.WHITE)
@@ -187,7 +214,7 @@ class MainActivity : Activity() {
                 val t = quickInput.text.toString().trim()
                 if (t.isEmpty()) return@setOnClickListener
                 val svc = AgentService.instance ?: run {
-                    Toast.makeText(this@MainActivity, "Enable Controls first", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this@MainActivity, getString(R.string.toast_enable_controls_first), Toast.LENGTH_SHORT).show()
                     return@setOnClickListener
                 }
                 quickInput.setText("")
@@ -201,7 +228,7 @@ class MainActivity : Activity() {
         }
         runWrap.addView(quickInput, LinearLayout.LayoutParams(0, -2, 1f))
         runWrap.addView(runBtn)
-        cockpitPage.addView(runWrap, lp(bottom = 14))
+        cockpitMain.addView(runWrap, lp(bottom = 14))
 
         // Compact 1-row Quick Model Switcher
         quickModelStrip = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
@@ -209,16 +236,17 @@ class MainActivity : Activity() {
             isHorizontalScrollBarEnabled = false
             addView(quickModelStrip)
         }
-        cockpitPage.addView(modelScroller, lp(bottom = 16))
+        cockpitMain.addView(modelScroller, lp(bottom = 16))
 
         // Dismissible 1-time Quick Settings Tile / Power Button tip (shown once setup is complete)
         shortcutTipBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        cockpitPage.addView(shortcutTipBox, lp(bottom = 14))
+        cockpitMain.addView(shortcutTipBox, lp(bottom = 14))
 
-        // 1-Tap "Try Saying…" starter chips (gives normal users an instant 5-second wow moment)
+        // 1-Tap "Try Saying…" starter chips
         starterChipsBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        cockpitPage.addView(starterChipsBox, lp(bottom = 12))
+        cockpitMain.addView(starterChipsBox, lp(bottom = 12))
 
+        cockpitPage.addView(cockpitMain)
         root.addView(cockpitPage)
 
         // ==================== PAGE 2: SETTINGS (ALL CONFIG, KEYS, VOICE, PERMISSIONS) ====================
@@ -232,17 +260,27 @@ class MainActivity : Activity() {
             setPadding(0, 0, 0, dp(12f))
         }
         backRow.addView(TextView(this).apply {
-            text = "← Back to Cockpit"
+            text = getString(R.string.action_back_cockpit)
             textSize = 14f
             setTypeface(typeface, Typeface.BOLD)
             setTextColor(0xFF60A5FA.toInt())
-            setPadding(dp(2f), dp(4f), dp(12f), dp(4f))
+            setPaddingRelative(dp(2f), dp(4f), dp(12f), dp(4f))
             setOnClickListener { setSettingsVisible(false) }
         })
         settingsPage.addView(backRow)
 
+        // ---- Section 0: App Language ----
+        settingsPage.addView(sectionLabel(getString(R.string.section_app_language)), lp(bottom = 8))
+        val appLangCard = card()
+        appLangCard.addView(rowLabel(getString(R.string.label_app_language)), lp(bottom = 6))
+        appLangBar = segmentedContainer()
+        appLangCard.addView(appLangBar, lp(bottom = 6))
+        appLangHint = mutedText("")
+        appLangCard.addView(appLangHint)
+        settingsPage.addView(appLangCard, lp(bottom = 18))
+
         // ---- Section 1: Model ----
-        settingsPage.addView(sectionLabel("MODEL"), lp(bottom = 8))
+        settingsPage.addView(sectionLabel(getString(R.string.section_model)), lp(bottom = 8))
         val modelCard = card()
         providerChips = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         providerConfig = LinearLayout(this).apply {
@@ -254,46 +292,46 @@ class MainActivity : Activity() {
         settingsPage.addView(modelCard, lp(bottom = 18))
 
         // ---- Section 2: Voice & Input ----
-        settingsPage.addView(sectionLabel("VOICE"), lp(bottom = 8))
+        settingsPage.addView(sectionLabel(getString(R.string.section_voice)), lp(bottom = 8))
         val voiceCard = card()
-        voiceCard.addView(rowLabel("Listening"), lp(bottom = 6))
+        voiceCard.addView(rowLabel(getString(R.string.label_listening)), lp(bottom = 6))
         micBar = segmentedContainer()
         voiceCard.addView(micBar, lp(bottom = 6))
         micHint = mutedText("")
         voiceCard.addView(micHint, lp(bottom = 14))
 
-        voiceCard.addView(rowLabel("Language"), lp(bottom = 6))
-        langBar = segmentedContainer()
+        voiceCard.addView(rowLabel(getString(R.string.label_voice_language)), lp(bottom = 6))
+        langBar = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         voiceCard.addView(langBar, lp(bottom = 6))
         langHint = mutedText("")
         voiceCard.addView(langHint, lp(bottom = 14))
 
-        voiceCard.addView(rowLabel("Pause that ends your sentence"), lp(bottom = 6))
+        voiceCard.addView(rowLabel(getString(R.string.label_pause_sentence)), lp(bottom = 6))
         pauseBar = segmentedContainer()
         voiceCard.addView(pauseBar, lp(bottom = 6))
         pauseHint = mutedText("")
         voiceCard.addView(pauseHint, lp(bottom = 14))
 
-        voiceCard.addView(rowLabel("Spoken Replies"), lp(bottom = 6))
+        voiceCard.addView(rowLabel(getString(R.string.label_spoken_replies)), lp(bottom = 6))
         ttsBar = segmentedContainer()
         voiceCard.addView(ttsBar, lp(bottom = 6))
         ttsExtra = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         voiceCard.addView(ttsExtra, lp(bottom = 8))
 
         voiceCard.addView(divider(), lp(top = 4, bottom = 6))
-        voiceCard.addView(switchRow("Volume Down push-to-talk", prefs.volumePtt) { prefs.volumePtt = it })
-        voiceCard.addView(switchRow("Quiet after actions", prefs.quietAfterActions) { prefs.quietAfterActions = it })
-        voiceCard.addView(mutedText("On: Live speaks only when you ask a question. Off: it can say a short sentence after it acts."), lp(bottom = 6))
+        voiceCard.addView(switchRow(getString(R.string.switch_volume_ptt), prefs.volumePtt) { prefs.volumePtt = it })
+        voiceCard.addView(switchRow(getString(R.string.switch_quiet_after_actions), prefs.quietAfterActions) { prefs.quietAfterActions = it })
+        voiceCard.addView(mutedText(getString(R.string.hint_quiet_after_actions)), lp(bottom = 6))
         settingsPage.addView(voiceCard, lp(bottom = 18))
 
         // ---- Section 3: Access (Required + Keep Alive) ----
-        settingsPage.addView(sectionLabel("REQUIRED ACCESS & KEEP-ALIVE"), lp(bottom = 8))
+        settingsPage.addView(sectionLabel(getString(R.string.section_required_access)), lp(bottom = 8))
         val accessCard = card()
         permList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         accessCard.addView(permList)
         settingsPage.addView(accessCard, lp(bottom = 14))
 
-        settingsPage.addView(sectionLabel("OPTIONAL SHORTCUTS"), lp(bottom = 8))
+        settingsPage.addView(sectionLabel(getString(R.string.section_optional_shortcuts)), lp(bottom = 8))
         val optAccessCard = card()
         optionalPermList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         optAccessCard.addView(optionalPermList)
@@ -301,7 +339,7 @@ class MainActivity : Activity() {
 
         // ---- Section 4: Routines & More ----
         advancedToggle = TextView(this).apply {
-            text = "Routines, Notes & Options ▾"
+            text = getString(R.string.advanced_toggle_closed)
             textSize = 13.5f
             setTextColor(textMuted)
             setPadding(dp(4f), dp(6f), dp(4f), dp(10f))
@@ -315,36 +353,37 @@ class MainActivity : Activity() {
         advancedToggle.setOnClickListener {
             val show = advancedBody.visibility != View.VISIBLE
             advancedBody.visibility = if (show) View.VISIBLE else View.GONE
-            advancedToggle.text = if (show) "Routines, Notes & Options ▴" else "Routines, Notes & Options ▾"
+            advancedToggle.text = getString(if (show) R.string.advanced_toggle_open else R.string.advanced_toggle_closed)
         }
 
         // Capabilities card inside collapsible section
         val capCard = card()
-        capCard.addView(switchRow("Intent Teleportation", prefs.teleportEnabled) { prefs.teleportEnabled = it })
-        capCard.addView(switchRow("960px Vision + Set-of-Marks", prefs.setOfMarks) { prefs.setOfMarks = it })
-        capCard.addView(switchRow("Routine Replay", prefs.macroReplayEnabled) { prefs.macroReplayEnabled = it })
-        capCard.addView(switchRow("Notifications & Clipboard", prefs.phoneBrainEnabled) { prefs.phoneBrainEnabled = it })
-        val langField = cleanInput("Languages (ar-JO,en-US)", prefs.languages)
+        capCard.addView(switchRow(getString(R.string.cap_teleport), prefs.teleportEnabled) { prefs.teleportEnabled = it })
+        capCard.addView(switchRow(getString(R.string.cap_som), prefs.setOfMarks) { prefs.setOfMarks = it })
+        capCard.addView(switchRow(getString(R.string.cap_macro), prefs.macroReplayEnabled) { prefs.macroReplayEnabled = it })
+        capCard.addView(switchRow(getString(R.string.cap_brain), prefs.phoneBrainEnabled) { prefs.phoneBrainEnabled = it })
+        val langField = cleanInput(getString(R.string.hint_speech_languages), prefs.languages)
         langField.setOnFocusChangeListener { _, has ->
-            if (!has) prefs.languages = langField.text.toString().replace(" ", "").ifEmpty { "ar-JO,en-US" }
+            if (!has) prefs.languages = langField.text.toString().replace(" ", "").ifEmpty { "en-US,ar-JO" }
         }
         capCard.addView(langField, lp(top = 8))
         advancedBody.addView(capCard, lp(bottom = 14))
 
         // Teach-by-Showing card
         val routineCard = card()
-        routineCard.addView(rowLabel("Routines"), lp(bottom = 8))
+        routineCard.addView(rowLabel(getString(R.string.label_routines)), lp(bottom = 8))
         val recRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-        val macroName = cleanInput("Name", "")
+        val macroName = cleanInput(getString(R.string.hint_name), "")
         val recBtn = TextView(this).apply {
-            text = "Record"; textSize = 13f; setTypeface(typeface, Typeface.BOLD); setTextColor(Color.WHITE)
+            text = getString(R.string.btn_record); textSize = 13f; setTypeface(typeface, Typeface.BOLD); setTextColor(Color.WHITE)
             setPadding(dp(14f), dp(10f), dp(14f), dp(10f))
             background = rounded(accentRed, 12f)
             setOnClickListener {
                 val svc = AgentService.instance ?: run {
-                    Toast.makeText(this@MainActivity, "Enable Controls first", Toast.LENGTH_SHORT).show(); return@setOnClickListener
+                    Toast.makeText(this@MainActivity, getString(R.string.toast_enable_controls_first), Toast.LENGTH_SHORT).show()
+                    return@setOnClickListener
                 }
-                val name = macroName.text.toString().trim().ifEmpty { "Routine ${memory.allMacros().size + 1}" }
+                val name = macroName.text.toString().trim().ifEmpty { getString(R.string.routine_default_name, memory.allMacros().size + 1) }
                 macroName.setText("")
                 svc.startRecordingMacro(name)
                 moveTaskToBack(true)
@@ -359,13 +398,13 @@ class MainActivity : Activity() {
 
         // Per-App Notes card
         val noteCard = card()
-        noteCard.addView(rowLabel("App Notes"), lp(bottom = 8))
-        val noteApp = cleanInput("App or global", "global")
-        val noteText = cleanInput("Note", "")
+        noteCard.addView(rowLabel(getString(R.string.label_app_notes)), lp(bottom = 8))
+        val noteApp = cleanInput(getString(R.string.hint_app_or_global), "global")
+        val noteText = cleanInput(getString(R.string.hint_note), "")
         noteCard.addView(noteApp, lp(bottom = 6))
         val saveNoteRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
         val saveNoteBtn = TextView(this).apply {
-            text = "Add"; textSize = 13f; setTypeface(typeface, Typeface.BOLD); setTextColor(Color.WHITE)
+            text = getString(R.string.btn_add); textSize = 13f; setTypeface(typeface, Typeface.BOLD); setTextColor(Color.WHITE)
             setPadding(dp(14f), dp(10f), dp(14f), dp(10f))
             background = rounded(accentBlue, 12f)
             setOnClickListener {
@@ -388,13 +427,14 @@ class MainActivity : Activity() {
             setBackgroundColor(bgPage)
             addView(root)
         })
+        setSettingsVisible(showingSettings)
     }
 
     private fun setSettingsVisible(show: Boolean) {
         showingSettings = show
         cockpitPage.visibility = if (show) View.GONE else View.VISIBLE
         settingsPage.visibility = if (show) View.VISIBLE else View.GONE
-        settingsToggleBtn.text = if (show) "Done" else "⚙"
+        settingsToggleBtn.text = if (show) getString(R.string.action_done) else "⚙"
         settingsToggleBtn.textSize = if (show) 13f else 16f
     }
 
@@ -410,7 +450,7 @@ class MainActivity : Activity() {
 
     private fun handleStartOrStopTap() {
         val svc = AgentService.instance ?: run {
-            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+            openAccessibilitySettings()
             return
         }
         if (svc.sessionOn) {
@@ -419,8 +459,7 @@ class MainActivity : Activity() {
             return
         }
         if (!prefs.hasActiveCredentials) {
-            Toast.makeText(this, "Sign in with ChatGPT or add a free Gemini key first", Toast.LENGTH_SHORT).show()
-            setSettingsVisible(true)
+            refresh()
             return
         }
         val wantVoice = prefs.micMode != "type"
@@ -445,7 +484,29 @@ class MainActivity : Activity() {
                 moveTaskToBack(true)
             }
         }
+        if (requestCode == REQ_SETUP_MIC &&
+            checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED &&
+            !shouldShowRequestPermissionRationale(Manifest.permission.RECORD_AUDIO)
+        ) {
+            // Android does not show the dialog again after a permanent refusal.
+            micBlocked = true
+        }
         refresh()
+    }
+
+    /** Opens the Accessibility settings. The service brings PhoneDive back when the user turns it on. */
+    private fun openAccessibilitySettings() {
+        prefs.accessSetupAt = System.currentTimeMillis()
+        // These extras make the Settings app scroll to the PhoneDive entry and highlight it.
+        val entry = "$packageName/${AgentService::class.java.name}"
+        startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
+            putExtra(":settings:fragment_args_key", entry)
+            putExtra(":settings:show_fragment_args", Bundle().apply { putString(":settings:fragment_args_key", entry) })
+        })
+    }
+
+    private fun openAppInfo() {
+        startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
     }
 
     private fun isBatteryUnrestricted(): Boolean {
@@ -483,11 +544,11 @@ class MainActivity : Activity() {
             access && mic -> accentBlue
             else -> accentRed
         })
-        statusBadge.text = when {
-            on -> "Active"
-            access && mic -> "Ready"
-            else -> "Setup"
-        }
+        statusBadge.text = getString(when {
+            on -> R.string.status_active
+            access && mic -> R.string.status_ready
+            else -> R.string.status_setup
+        })
 
         val providerTitle = when (prefs.provider) {
             "gemini_live" -> "Gemini Live"
@@ -498,24 +559,20 @@ class MainActivity : Activity() {
             "claude" -> "Claude"
             else -> prefs.provider
         }
-        val micTitle = when (prefs.micMode) {
-            "live" -> "Hands-Free"
-            "wake" -> "Hey Jarvis"
-            "type" -> "Type Only"
-            else -> "Smart PTT"
-        }
-        val langTitle = when (prefs.languageMode) {
-            "ar" -> "العربية"
-            "en" -> "English"
-            else -> "Auto"
-        }
+        val micTitle = getString(when (prefs.micMode) {
+            "live" -> R.string.mic_live_full
+            "wake" -> R.string.mic_wake
+            "type" -> R.string.mic_type_full
+            else -> R.string.mic_smart_full
+        })
+        val langTitle = VoiceLanguages.displayName(prefs.languageMode, getString(R.string.lang_auto))
         heroSummary.text = "$providerTitle · $micTitle · $langTitle"
 
-        startButton.text = when {
-            !access -> "Enable Controls"
-            on -> "Stop Session"
-            else -> "Start Diving"
-        }
+        startButton.text = getString(when {
+            !access -> R.string.btn_enable_controls
+            on -> R.string.btn_stop_session
+            else -> R.string.btn_start_diving
+        })
         startButton.background = rounded(when {
             !access -> 0xFF334155.toInt()
             on -> accentRed
@@ -523,120 +580,182 @@ class MainActivity : Activity() {
         }, 16f)
 
         renderSetupBanner(access, mic)
+        cockpitMain.visibility = if (on || !setupRequired(access, mic)) View.VISIBLE else View.GONE
         renderQuickModelStrip()
         renderShortcutTip(access, mic)
         renderStarterChips()
+        renderAppLanguageControls()
         renderProviders()
         renderVoiceControls()
         renderPermissions()
         renderMemory()
     }
 
+    private fun renderAppLanguageControls() {
+        appLangBar.removeAllViews()
+        listOf(
+            Strings.LANG_EN to getString(R.string.lang_english),
+            Strings.LANG_AR to getString(R.string.lang_arabic),
+        ).forEach { (code, label) ->
+            appLangBar.addView(segmentBtn(label, prefs.appLanguage == code) {
+                if (prefs.appLanguage == code) return@segmentBtn
+                prefs.appLanguage = code
+                PhoneDiveWidget.updateAll(this)
+                TileService.requestListeningState(this, ComponentName(this, StartTile::class.java))
+                AgentService.instance?.applySettings()
+                recreate()
+            })
+        }
+        appLangHint.text = getString(
+            if (prefs.appLanguage == Strings.LANG_AR) R.string.hint_app_language_ar else R.string.hint_app_language_en
+        )
+    }
+
+    private enum class SetupStep(val titleRes: Int) {
+        MIC(R.string.setup_step_mic),
+        AI(R.string.setup_step_ai),
+        ACCESS(R.string.setup_step_access),
+    }
+
+    /** The required steps in order, easiest first. Type Only mode needs no microphone. */
+    private fun setupSteps(access: Boolean, mic: Boolean): List<Pair<SetupStep, Boolean>> = buildList {
+        if (prefs.micMode != "type") add(SetupStep.MIC to mic)
+        add(SetupStep.AI to prefs.hasActiveCredentials)
+        add(SetupStep.ACCESS to access)
+    }
+
+    private fun setupRequired(access: Boolean, mic: Boolean) = setupSteps(access, mic).any { !it.second }
+
+    /** The setup shows one step at a time. The battery step is optional and comes last. */
     private fun renderSetupBanner(access: Boolean, mic: Boolean) {
         setupBanner.removeAllViews()
-        val batteryOk = isBatteryUnrestricted()
-        val aiOk = prefs.hasActiveCredentials
-        if (access && mic && aiOk && batteryOk) {
-            setupBanner.visibility = View.GONE
+        val steps = setupSteps(access, mic)
+        val current = steps.indexOfFirst { !it.second }
+        if (current < 0) {
+            if (isBatteryUnrestricted() || prefs.dismissedBatteryTip) {
+                setupBanner.visibility = View.GONE
+            } else {
+                setupBanner.visibility = View.VISIBLE
+                setupBanner.addView(batteryTipCard())
+            }
             return
         }
+        if (mic) micBlocked = false
         setupBanner.visibility = View.VISIBLE
         val box = card()
-        box.addView(rowLabel(if (!access || !mic || !aiOk) "Quick 1-Time Setup" else "Keep Alive Recommended"), lp(bottom = 6))
-        var needDiv = false
-        if (!access) {
-            box.addView(accessRow("1. Accessibility Controls (required)", false) {
-                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-            })
-            val helpRow = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                setPadding(dp(2f), 0, dp(2f), dp(8f))
+        box.addView(TextView(this).apply {
+            text = getString(R.string.setup_title); textSize = 19f; setTextColor(textPrimary); setTypeface(typeface, Typeface.BOLD)
+        })
+        box.addView(TextView(this).apply {
+            text = getString(R.string.setup_step_of, current + 1, steps.size); textSize = 12.5f; setTextColor(textMuted)
+            setTypeface(typeface, Typeface.BOLD)
+        }, lp(top = 2, bottom = 10))
+        val bar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        steps.forEachIndexed { i, (_, done) ->
+            bar.addView(View(this).apply {
+                background = rounded(if (done) accentGreen else if (i == current) accentBlue else strokeSubtle, 2f)
+            }, LinearLayout.LayoutParams(0, dp(4f), 1f).apply { if (i < steps.size - 1) marginEnd = dp(6f) })
+        }
+        box.addView(bar, lp(bottom = 12))
+        steps.forEachIndexed { i, (step, done) ->
+            if (i == current) {
+                box.addView(currentStepView(step), lp(bottom = 8))
+            } else {
+                box.addView(TextView(this).apply {
+                    text = (if (done) "✓  " else "○  ") + getString(step.titleRes)
+                    textSize = 14f
+                    setTextColor(if (done) accentGreen else textMuted)
+                    setPadding(dp(2f), dp(6f), dp(2f), dp(6f))
+                }, lp(bottom = 4))
             }
-            helpRow.addView(TextView(this).apply {
-                text = "Greyed out on Android 13+? Open App Info → ⋮ → Allow restricted settings."
-                textSize = 11.5f
-                setTextColor(0xFF94A3B8.toInt())
-                layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(8f) }
-            })
-            helpRow.addView(TextView(this).apply {
-                text = "App Info"
-                textSize = 11.5f
-                setTypeface(typeface, Typeface.BOLD)
-                setTextColor(0xFF60A5FA.toInt())
-                setPadding(dp(10f), dp(5f), dp(10f), dp(5f))
-                background = rounded(bgField, 10f, strokeSubtle)
-                setOnClickListener {
-                    startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
-                }
-            })
-            box.addView(helpRow)
-            needDiv = true
-        }
-        if (!mic) {
-            if (needDiv) box.addView(divider())
-            box.addView(accessRow("2. Microphone (required for voice)", false) {
-                requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.POST_NOTIFICATIONS), 1)
-            })
-            needDiv = true
-        }
-        if (!aiOk) {
-            if (needDiv) box.addView(divider())
-            box.addView(rowLabel("Connect AI (ChatGPT or free Gemini key)"), lp(top = 8, bottom = 6))
-            val btnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-            btnRow.addView(TextView(this).apply {
-                text = "Sign in with ChatGPT"
-                textSize = 12.5f
-                gravity = Gravity.CENTER
-                setTypeface(typeface, Typeface.BOLD)
-                setTextColor(Color.WHITE)
-                setPadding(dp(12f), dp(9f), dp(12f), dp(9f))
-                background = rounded(0xFF10A37F.toInt(), 10f)
-                layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(8f) }
-                setOnClickListener {
-                    scope.launch {
-                        Toast.makeText(this@MainActivity, "Opening ChatGPT sign-in…", Toast.LENGTH_SHORT).show()
-                        runCatching { chatGptAuth.signIn(this@MainActivity) }
-                            .onSuccess { prefs.provider = "chatgpt"; refresh() }
-                            .onFailure { Toast.makeText(this@MainActivity, it.message, Toast.LENGTH_LONG).show() }
-                    }
-                }
-            })
-            btnRow.addView(TextView(this).apply {
-                text = "Get free key ↗"
-                textSize = 12.5f
-                setTypeface(typeface, Typeface.BOLD)
-                setTextColor(0xFF38BDF8.toInt())
-                setPadding(dp(12f), dp(9f), dp(12f), dp(9f))
-                background = rounded(bgField, 10f, strokeSubtle)
-                setOnClickListener {
-                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://aistudio.google.com/apikey")))
-                }
-            })
-            box.addView(btnRow, lp(bottom = 8))
-            val keyField = cleanInput("Paste Gemini API key (AIza…)", "", secret = true)
-            box.addView(keySaveRow(keyField, "Save") {
-                keyField.text.toString().trim().takeIf { it.isNotEmpty() }?.let {
-                    prefs.geminiKey = it
-                    if (!prefs.hasActiveCredentials) prefs.provider = "gemini_live"
-                    Toast.makeText(this, "Gemini key saved", Toast.LENGTH_SHORT).show()
-                    refresh()
-                }
-            }, lp(bottom = 6))
-            needDiv = true
-        }
-        if (!batteryOk) {
-            if (needDiv) box.addView(divider())
-            box.addView(accessRow("Unrestricted Battery (prevents background kill)", false) {
-                requestUnrestrictedBattery()
-            })
         }
         setupBanner.addView(box)
     }
 
+    private fun currentStepView(step: SetupStep) = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        setPadding(dp(14f), dp(12f), dp(14f), dp(12f))
+        background = rounded(bgField, 14f, accentBlue)
+        addView(TextView(this@MainActivity).apply {
+            text = getString(step.titleRes); textSize = 16f; setTextColor(textPrimary); setTypeface(typeface, Typeface.BOLD)
+        }, lp(bottom = 4))
+        when (step) {
+            SetupStep.MIC -> {
+                addView(setupDetail(getString(if (micBlocked) R.string.setup_mic_blocked_desc else R.string.setup_mic_desc)), lp(bottom = 10))
+                addView(pillButton(getString(if (micBlocked) R.string.btn_open_app_settings else R.string.btn_allow_mic), accentBlue) {
+                    if (micBlocked) openAppInfo()
+                    else requestPermissions(
+                        arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.POST_NOTIFICATIONS), REQ_SETUP_MIC
+                    )
+                })
+                if (micBlocked) {
+                    addView(setupLink(getString(R.string.link_type_instead)) { prefs.micMode = "type"; refresh() }, lp(top = 6))
+                }
+            }
+            SetupStep.AI -> {
+                addView(setupDetail(getString(R.string.setup_ai_desc)), lp(bottom = 10))
+                addView(pillButton(getString(R.string.btn_signin_chatgpt), 0xFF10A37F.toInt()) {
+                    scope.launch {
+                        Toast.makeText(this@MainActivity, getString(R.string.toast_opening_chatgpt), Toast.LENGTH_SHORT).show()
+                        runCatching { chatGptAuth.signIn(this@MainActivity) }
+                            .onSuccess { prefs.provider = "chatgpt"; refresh() }
+                            .onFailure { Toast.makeText(this@MainActivity, it.message, Toast.LENGTH_LONG).show() }
+                    }
+                })
+                if (showKeyEntry) {
+                    val keyField = cleanInput(getString(R.string.hint_paste_gemini_key), "", secret = true)
+                    addView(keySaveRow(keyField, getString(R.string.btn_save)) {
+                        keyField.text.toString().trim().takeIf { it.isNotEmpty() }?.let {
+                            prefs.geminiKey = it
+                            if (!prefs.hasActiveCredentials) prefs.provider = "gemini_live"
+                            refresh()
+                        }
+                    }, lp(top = 10))
+                    addView(setupLink(getString(R.string.link_get_free_gemini_key)) {
+                        startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://aistudio.google.com/apikey")))
+                    }, lp(top = 6))
+                } else {
+                    addView(setupLink(getString(R.string.link_use_free_gemini_key)) { showKeyEntry = true; refresh() }, lp(top = 6))
+                }
+            }
+            SetupStep.ACCESS -> {
+                addView(setupDetail(getString(R.string.setup_access_desc)), lp(bottom = 10))
+                addView(pillButton(getString(R.string.btn_open_accessibility), accentBlue) { openAccessibilitySettings() })
+                if (showRestrictedHelp) {
+                    addView(setupDetail(getString(R.string.setup_restricted_desc)), lp(top = 10, bottom = 8))
+                    addView(setupLink(getString(R.string.link_open_app_info)) { openAppInfo() })
+                } else {
+                    addView(setupLink(getString(R.string.link_switch_grey)) { showRestrictedHelp = true; refresh() }, lp(top = 6))
+                }
+            }
+        }
+    }
+
+    private fun batteryTipCard() = card().apply {
+        addView(TextView(this@MainActivity).apply {
+            text = getString(R.string.battery_tip_title); textSize = 15f
+            setTextColor(textPrimary); setTypeface(typeface, Typeface.BOLD)
+        }, lp(bottom = 4))
+        addView(setupDetail(getString(R.string.battery_tip_desc)), lp(bottom = 10))
+        addView(pillButton(getString(R.string.btn_allow), accentBlue) { requestUnrestrictedBattery() })
+        addView(setupLink(getString(R.string.btn_not_now)) { prefs.dismissedBatteryTip = true; refresh() }, lp(top = 6))
+    }
+
+    private fun setupDetail(s: String) = TextView(this).apply {
+        text = s; textSize = 13.5f; setTextColor(textMuted); setLineSpacing(dp(2f).toFloat(), 1f)
+    }
+
+    private fun setupLink(s: String, onClick: () -> Unit) = TextView(this).apply {
+        text = s; textSize = 13f; gravity = Gravity.CENTER
+        setTypeface(typeface, Typeface.BOLD); setTextColor(0xFF38BDF8.toInt())
+        setPadding(dp(8f), dp(8f), dp(8f), dp(8f))
+        setOnClickListener { onClick() }
+    }
+
     private fun renderShortcutTip(access: Boolean, mic: Boolean) {
         shortcutTipBox.removeAllViews()
-        if (!access || !mic || !prefs.hasActiveCredentials || prefs.dismissedShortcutTip) {
+        val batteryCardShows = !isBatteryUnrestricted() && !prefs.dismissedBatteryTip
+        if (!access || !mic || !prefs.hasActiveCredentials || prefs.dismissedShortcutTip || batteryCardShows) {
             shortcutTipBox.visibility = View.GONE
             return
         }
@@ -648,13 +767,13 @@ class MainActivity : Activity() {
             layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(8f) }
         }
         textCol.addView(TextView(this).apply {
-            text = "Start in 1 tap from anywhere"
+            text = getString(R.string.shortcut_tip_title)
             textSize = 13f
             setTypeface(typeface, Typeface.BOLD)
             setTextColor(textPrimary)
         })
         textCol.addView(TextView(this).apply {
-            text = "Add the PhoneDive Quick Settings tile (pull down status bar → Edit) or enable Default Assistant in Settings."
+            text = getString(R.string.shortcut_tip_desc)
             textSize = 12f
             setTextColor(textMuted)
             setPadding(0, dp(2f), 0, 0)
@@ -664,7 +783,7 @@ class MainActivity : Activity() {
             text = "✕"
             textSize = 13f
             setTextColor(textMuted)
-            setPadding(dp(8f), dp(2f), dp(4f), dp(4f))
+            setPaddingRelative(dp(8f), dp(2f), dp(4f), dp(4f))
             setOnClickListener { prefs.dismissedShortcutTip = true; renderShortcutTip(access, mic) }
         })
         tipCard.addView(row)
@@ -673,13 +792,13 @@ class MainActivity : Activity() {
 
     private fun renderStarterChips() {
         starterChipsBox.removeAllViews()
-        val arabic = prefs.languageMode == "ar"
-        starterChipsBox.addView(sectionLabel(if (arabic) "جرّب تحكي أو اضغط" else "TRY SAYING OR TAP"), lp(bottom = 8))
-        val items = if (arabic) {
-            listOf("افتح يوتيوب", "كم البطارية؟", "افتح الإعدادات", "افتح واتساب")
-        } else {
-            listOf("Open YouTube", "What's my battery?", "Open Settings", "Open WhatsApp")
-        }
+        starterChipsBox.addView(sectionLabel(getString(R.string.section_try_saying)), lp(bottom = 8))
+        val items = listOf(
+            getString(R.string.starter_open_youtube),
+            getString(R.string.starter_battery),
+            getString(R.string.starter_open_settings),
+            getString(R.string.starter_open_whatsapp),
+        )
         for (pair in items.chunked(2)) {
             val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
             pair.forEachIndexed { idx, prompt ->
@@ -695,7 +814,7 @@ class MainActivity : Activity() {
                     }
                     setOnClickListener {
                         val svc = AgentService.instance ?: run {
-                            Toast.makeText(this@MainActivity, "Enable Accessibility Controls first", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(this@MainActivity, getString(R.string.toast_enable_accessibility_first), Toast.LENGTH_SHORT).show()
                             startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
                             return@setOnClickListener
                         }
@@ -749,12 +868,12 @@ class MainActivity : Activity() {
     private fun renderProviders() {
         providerChips.removeAllViews()
         val items = listOf(
-            Triple("gemini_live", "Gemini Live", "Free · Voice + Vision"),
-            Triple("openai_realtime", "OpenAI Realtime", if (prefs.openaiKey != null) "Voice + Vision" else "API Key"),
-            Triple("chatgpt", "ChatGPT", if (prefs.chatGptSignedIn) "Connected" else "Your Plan"),
-            Triple("deepseek", "DeepSeek Flash", if (prefs.deepseekKey != null) "Ready" else "API Key"),
-            Triple("gemini_flash", "Gemini 3.8 Flash", "Free API"),
-            Triple("claude", "Claude", "Local Bridge"),
+            Triple("gemini_live", "Gemini Live", getString(R.string.provider_tag_free_voice_vision)),
+            Triple("openai_realtime", "OpenAI Realtime", getString(if (prefs.openaiKey != null) R.string.provider_tag_voice_vision else R.string.provider_tag_api_key)),
+            Triple("chatgpt", "ChatGPT", getString(if (prefs.chatGptSignedIn) R.string.provider_tag_connected else R.string.provider_tag_your_plan)),
+            Triple("deepseek", "DeepSeek Flash", getString(if (prefs.deepseekKey != null) R.string.provider_tag_ready else R.string.provider_tag_api_key)),
+            Triple("gemini_flash", "Gemini 3.8 Flash", getString(R.string.provider_tag_free_api)),
+            Triple("claude", "Claude", getString(R.string.provider_tag_local_bridge)),
         )
         for ((id, title, tag) in items) {
             val active = prefs.provider == id
@@ -810,27 +929,27 @@ class MainActivity : Activity() {
                     })
                 }
                 providerConfig.addView(bar, lp(bottom = 6))
-                providerConfig.addView(mutedText("Official OpenAI Realtime API · 24 kHz full-duplex voice + live screen + tools"), lp(bottom = 10))
-                val key = cleanInput(if (prefs.openaiKey != null) "Key saved · paste to update" else "OpenAI API key (sk-…)", "", secret = true)
-                providerConfig.addView(keySaveRow(key, "Save") {
+                providerConfig.addView(mutedText(getString(R.string.openai_rt_desc)), lp(bottom = 10))
+                val key = cleanInput(getString(if (prefs.openaiKey != null) R.string.hint_key_saved_update else R.string.hint_openai_key), "", secret = true)
+                providerConfig.addView(keySaveRow(key, getString(R.string.btn_save)) {
                     key.text.toString().trim().takeIf { it.isNotEmpty() }?.let {
-                        prefs.openaiKey = it; key.setText(""); key.hint = "Key saved"
+                        prefs.openaiKey = it; key.setText(""); key.hint = getString(R.string.hint_key_saved)
                         AgentService.instance?.applySettings()
-                        Toast.makeText(this, "OpenAI key saved", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(this, getString(R.string.toast_openai_key_saved), Toast.LENGTH_SHORT).show()
                         renderProviders()
                     }
                 })
             }
             "chatgpt" -> {
                 val btn = pillButton(
-                    if (prefs.chatGptSignedIn) "Sign out" else "Sign in with ChatGPT",
+                    getString(if (prefs.chatGptSignedIn) R.string.btn_sign_out else R.string.btn_signin_chatgpt),
                     if (prefs.chatGptSignedIn) 0xFF334155.toInt() else 0xFF10A37F.toInt()
                 ) {
                     if (prefs.chatGptSignedIn) {
                         scope.launch { chatGptAuth.signOut(); refresh() }
                     } else {
                         scope.launch {
-                            Toast.makeText(this@MainActivity, "Opening ChatGPT sign-in…", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(this@MainActivity, getString(R.string.toast_opening_chatgpt), Toast.LENGTH_SHORT).show()
                             runCatching { chatGptAuth.signIn(this@MainActivity) }
                                 .onSuccess { refresh() }
                                 .onFailure { Toast.makeText(this@MainActivity, it.message, Toast.LENGTH_LONG).show() }
@@ -843,7 +962,6 @@ class MainActivity : Activity() {
             }
             "gemini_live", "gemini_flash" -> {
                 if (prefs.provider == "gemini_live") {
-                    // The two Live models. Each connection is one request against the free daily limit.
                     val models = listOf("gemini-live-1", "gemini-4-live")
                     val bar = segmentedContainer()
                     (models + prefs.geminiLiveModel).distinct().forEach { m ->
@@ -854,42 +972,42 @@ class MainActivity : Activity() {
                         })
                     }
                     providerConfig.addView(bar, lp(bottom = 6))
-                    providerConfig.addView(mutedText(when (prefs.geminiLiveModel) {
-                        "gemini-live-1" -> "Newest Live model · free: 20 connections each day"
-                        "gemini-4-live" -> "Free: no daily limit set"
-                        else -> "Custom Live model"
-                    }), lp(bottom = 10))
+                    providerConfig.addView(mutedText(getString(when (prefs.geminiLiveModel) {
+                        "gemini-live-1" -> R.string.gemini_live_model_1_desc
+                        "gemini-4-live" -> R.string.gemini_live_model_4_desc
+                        else -> R.string.gemini_live_model_custom_desc
+                    })), lp(bottom = 10))
                 }
-                val key = cleanInput(if (prefs.geminiKey != null) "Key saved · paste to update" else "AI Studio key (AIza…)", "", secret = true)
-                providerConfig.addView(keySaveRow(key, "Save") {
+                val key = cleanInput(getString(if (prefs.geminiKey != null) R.string.hint_key_saved_update else R.string.hint_gemini_key), "", secret = true)
+                providerConfig.addView(keySaveRow(key, getString(R.string.btn_save)) {
                     key.text.toString().trim().takeIf { it.isNotEmpty() }?.let {
-                        prefs.geminiKey = it; key.setText(""); key.hint = "Key saved"
-                        Toast.makeText(this, "Gemini key saved", Toast.LENGTH_SHORT).show()
+                        prefs.geminiKey = it; key.setText(""); key.hint = getString(R.string.hint_key_saved)
+                        Toast.makeText(this, getString(R.string.toast_gemini_key_saved), Toast.LENGTH_SHORT).show()
                     }
                 })
                 if (prefs.provider == "gemini_flash") addThinkingPicker()
             }
             "deepseek" -> {
-                val key = cleanInput(if (prefs.deepseekKey != null) "Key saved · paste to update" else "DeepSeek key (sk-…)", "", secret = true)
-                providerConfig.addView(keySaveRow(key, "Save") {
+                val key = cleanInput(getString(if (prefs.deepseekKey != null) R.string.hint_key_saved_update else R.string.hint_deepseek_key), "", secret = true)
+                providerConfig.addView(keySaveRow(key, getString(R.string.btn_save)) {
                     key.text.toString().trim().takeIf { it.isNotEmpty() }?.let {
-                        prefs.deepseekKey = it; key.setText(""); key.hint = "Key saved"
-                        Toast.makeText(this, "DeepSeek key saved", Toast.LENGTH_SHORT).show()
+                        prefs.deepseekKey = it; key.setText(""); key.hint = getString(R.string.hint_key_saved)
+                        Toast.makeText(this, getString(R.string.toast_deepseek_key_saved), Toast.LENGTH_SHORT).show()
                     }
                 })
                 addThinkingPicker()
             }
             "claude" -> {
-                val m = cleanInput("Model (sonnet)", prefs.claudeModel)
-                val e = cleanInput("Effort (low)", prefs.claudeEffort)
-                val u = cleanInput("Bridge URL", prefs.bridgeUrl)
+                val m = cleanInput(getString(R.string.hint_claude_model), prefs.claudeModel)
+                val e = cleanInput(getString(R.string.hint_claude_effort), prefs.claudeEffort)
+                val u = cleanInput(getString(R.string.hint_bridge_url), prefs.bridgeUrl)
                 providerConfig.addView(m, lp(bottom = 6))
                 providerConfig.addView(e, lp(bottom = 6))
-                providerConfig.addView(keySaveRow(u, "Save") {
+                providerConfig.addView(keySaveRow(u, getString(R.string.btn_save)) {
                     prefs.claudeModel = m.text.toString().trim().ifEmpty { "sonnet" }
                     prefs.claudeEffort = e.text.toString().trim().ifEmpty { "low" }
                     prefs.bridgeUrl = u.text.toString().trim().ifEmpty { "http://127.0.0.1:8765" }
-                    Toast.makeText(this, "Saved", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this, getString(R.string.toast_saved), Toast.LENGTH_SHORT).show()
                 })
             }
         }
@@ -899,50 +1017,80 @@ class MainActivity : Activity() {
 
     private fun renderVoiceControls() {
         micBar.removeAllViews()
-        listOf("smart" to "Smart", "wake" to "Hey Jarvis", "live" to "Live", "type" to "Type").forEach { (id, label) ->
+        listOf(
+            "smart" to getString(R.string.mic_smart),
+            "wake" to getString(R.string.mic_wake),
+            "live" to getString(R.string.mic_live),
+            "type" to getString(R.string.mic_type),
+        ).forEach { (id, label) ->
             micBar.addView(segmentBtn(label, prefs.micMode == id) {
                 prefs.micMode = id
                 AgentService.instance?.applySettings()
                 renderVoiceControls()
             })
         }
-        micHint.text = when (prefs.micMode) {
-            "wake" -> "Offline \"Hey Jarvis\" wake word · 0 cloud audio until triggered"
-            "live" -> "Always listening with noise gate"
-            "type" -> "Mic muted · tap orb to type"
-            else -> "Mic off at rest · tap orb or hold Vol−"
-        }
+        micHint.text = getString(when (prefs.micMode) {
+            "wake" -> R.string.mic_hint_wake
+            "live" -> R.string.mic_hint_live
+            "type" -> R.string.mic_hint_type
+            else -> R.string.mic_hint_smart
+        })
 
         langBar.removeAllViews()
-        listOf("ar" to "العربية", "en" to "English", "auto" to "Auto").forEach { (id, label) ->
-            langBar.addView(segmentBtn(label, prefs.languageMode == id) {
-                prefs.languageMode = id
-                AgentService.instance?.applySettings()
-                renderVoiceControls()
-            })
-        }
-        langHint.text = when (prefs.languageMode) {
-            "ar" -> "Arabic only · never switches to English even when you say English app names"
-            "en" -> "English only · never switches to Arabic"
-            else -> "Matches each sentence cleanly without mixing languages in one reply"
+        val autoLabel = getString(R.string.lang_auto)
+        val currentLangCode = prefs.languageMode
+        val currentLangDisplay = VoiceLanguages.displayName(currentLangCode, autoLabel)
+        langBar.addView(pickerField(currentLangDisplay) {
+            val presets = VoiceLanguages.presets
+            val labels = presets.map { opt ->
+                when {
+                    opt.code == VoiceLanguages.AUTO_CODE -> autoLabel
+                    opt.nativeName.equals(opt.englishName, ignoreCase = true) -> opt.nativeName
+                    else -> "${opt.nativeName} (${opt.englishName})"
+                }
+            } + getString(R.string.option_other_language)
+            val checked = presets.indexOfFirst { it.code == currentLangCode }
+            AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle(getString(R.string.dialog_voice_language_title))
+                .setSingleChoiceItems(labels.toTypedArray(), checked) { d, which ->
+                    d.dismiss()
+                    if (which < presets.size) {
+                        prefs.languageMode = presets[which].code
+                        AgentService.instance?.applySettings()
+                        refresh()
+                    } else {
+                        askCustomVoiceLanguage()
+                    }
+                }
+                .setNegativeButton(getString(R.string.btn_cancel), null)
+                .show()
+        })
+        langHint.text = if (currentLangCode == VoiceLanguages.AUTO_CODE) {
+            getString(R.string.lang_hint_auto)
+        } else {
+            getString(R.string.lang_hint_locked_fmt, currentLangDisplay)
         }
 
         pauseBar.removeAllViews()
         val pauses = listOf(800, 1200, 1800, 2500)
         (pauses + prefs.pauseMs).distinct().sorted().forEach { ms ->
-            pauseBar.addView(segmentBtn("${"%.1f".format(Locale.US, ms / 1000f)} s", prefs.pauseMs == ms) {
+            pauseBar.addView(segmentBtn(getString(R.string.pause_seconds_fmt, ms / 1000f), prefs.pauseMs == ms) {
                 prefs.pauseMs = ms
                 renderVoiceControls()
             })
         }
-        pauseHint.text = when {
-            prefs.geminiKey.isNullOrBlank() -> "Android speech is in use. Add a Gemini key for Arabic + English, and for this pause."
-            AgentService.instance?.voice?.engineName == "android" -> "Gemini speech is not available now. Android speech is in use."
-            else -> "Gemini speech · Arabic + English · a longer pause lets you stop and think"
-        }
+        pauseHint.text = getString(when {
+            prefs.geminiKey.isNullOrBlank() -> R.string.pause_hint_no_key
+            AgentService.instance?.voice?.engineName == "android" -> R.string.pause_hint_android_fallback
+            else -> R.string.pause_hint_gemini
+        })
 
         ttsBar.removeAllViews()
-        listOf("off" to "Off", "gemini_tts" to "Gemini", "system" to "System").forEach { (id, label) ->
+        listOf(
+            "off" to getString(R.string.tts_off),
+            "gemini_tts" to getString(R.string.tts_gemini),
+            "system" to getString(R.string.tts_system),
+        ).forEach { (id, label) ->
             ttsBar.addView(segmentBtn(label, prefs.ttsMode == id) {
                 prefs.ttsMode = id
                 renderVoiceControls()
@@ -951,10 +1099,10 @@ class MainActivity : Activity() {
         ttsExtra.removeAllViews()
         if (prefs.ttsMode == "system") {
             ttsExtra.addView(TextView(this).apply {
-                text = "Get offline Jordanian voice (Sherpa-ONNX) ↗"
+                text = getString(R.string.link_offline_voice)
                 textSize = 12.5f
                 setTextColor(0xFF60A5FA.toInt())
-                setPadding(dp(2f), dp(4f), 0, dp(4f))
+                setPaddingRelative(dp(2f), dp(4f), 0, dp(4f))
                 setOnClickListener {
                     startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://k2-fsa.github.io/sherpa/onnx/tts/apk-engine.html")))
                 }
@@ -973,26 +1121,26 @@ class MainActivity : Activity() {
         val assist = getSystemService(RoleManager::class.java)?.isRoleHeld(RoleManager.ROLE_ASSISTANT) == true
         val notif = PhoneBrain.isEnabled(this)
 
-        permList.addView(accessRow("Accessibility Controls", access) {
+        permList.addView(accessRow(getString(R.string.perm_accessibility), access) {
             startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
         })
         permList.addView(divider())
-        permList.addView(accessRow("Microphone", mic) {
+        permList.addView(accessRow(getString(R.string.perm_microphone), mic) {
             requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.POST_NOTIFICATIONS), 1)
         })
         permList.addView(divider())
-        permList.addView(accessRow("Unrestricted Battery (keep alive)", battery) {
+        permList.addView(accessRow(getString(R.string.perm_battery), battery) {
             requestUnrestrictedBattery()
         })
 
-        optionalPermList.addView(accessRow("Default Assistant (Power Button)", assist) {
+        optionalPermList.addView(accessRow(getString(R.string.perm_assistant), assist) {
             val rm = getSystemService(RoleManager::class.java)
             if (rm != null && rm.isRoleAvailable(RoleManager.ROLE_ASSISTANT)) {
                 startActivityForResult(rm.createRequestRoleIntent(RoleManager.ROLE_ASSISTANT), 42)
             } else startActivity(Intent(Settings.ACTION_VOICE_INPUT_SETTINGS))
         })
         optionalPermList.addView(divider())
-        optionalPermList.addView(accessRow("Notifications Access (OTPs)", notif) {
+        optionalPermList.addView(accessRow(getString(R.string.perm_notifications), notif) {
             startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
         })
     }
@@ -1000,7 +1148,7 @@ class MainActivity : Activity() {
     private fun renderMemory() {
         macrosContainer.removeAllViews()
         val macros = memory.allMacros()
-        if (macros.isEmpty()) macrosContainer.addView(mutedText("No routines yet"))
+        if (macros.isEmpty()) macrosContainer.addView(mutedText(getString(R.string.empty_routines)))
         else macros.take(8).forEach { m ->
             val r = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(0, dp(4f), 0, dp(4f)) }
             r.addView(TextView(this).apply {
@@ -1008,7 +1156,7 @@ class MainActivity : Activity() {
                 layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
             })
             r.addView(TextView(this).apply {
-                text = "✕"; textSize = 13f; setTextColor(accentRed); setPadding(dp(8f), dp(2f), dp(4f), dp(2f))
+                text = "✕"; textSize = 13f; setTextColor(accentRed); setPaddingRelative(dp(8f), dp(2f), dp(4f), dp(2f))
                 setOnClickListener { memory.deleteMacro(m.name); renderMemory() }
             })
             macrosContainer.addView(r)
@@ -1016,7 +1164,7 @@ class MainActivity : Activity() {
 
         notesContainer.removeAllViews()
         val notes = memory.allAppNotes()
-        if (notes.isEmpty()) notesContainer.addView(mutedText("No notes yet"))
+        if (notes.isEmpty()) notesContainer.addView(mutedText(getString(R.string.empty_notes)))
         else notes.forEach { (k, v) ->
             val r = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(0, dp(4f), 0, dp(4f)) }
             r.addView(TextView(this).apply {
@@ -1024,7 +1172,7 @@ class MainActivity : Activity() {
                 layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
             })
             r.addView(TextView(this).apply {
-                text = "✕"; textSize = 13f; setTextColor(accentRed); setPadding(dp(8f), dp(2f), dp(4f), dp(2f))
+                text = "✕"; textSize = 13f; setTextColor(accentRed); setPaddingRelative(dp(8f), dp(2f), dp(4f), dp(2f))
                 setOnClickListener { memory.setAppNote(k, ""); renderMemory() }
             })
             notesContainer.addView(r)
@@ -1046,14 +1194,18 @@ class MainActivity : Activity() {
 
     private fun sectionLabel(s: String) = TextView(this).apply {
         text = s; textSize = 11.5f; letterSpacing = 0.08f; setTextColor(0xFF64748B.toInt())
-        setTypeface(typeface, Typeface.BOLD); setPadding(dp(4f), 0, 0, 0)
+        setTypeface(typeface, Typeface.BOLD); setPaddingRelative(dp(4f), 0, 0, 0)
     }
 
-    /** The ChatGPT model and reasoning pickers. The list comes from the signed-in account. */
+    /** Adaptive reasoning selector for turn-based models. */
     private fun addThinkingPicker() {
-        providerConfig.addView(rowLabel("Thinking"), lp(top = 10, bottom = 6))
+        providerConfig.addView(rowLabel(getString(R.string.label_thinking)), lp(top = 10, bottom = 6))
         val bar = segmentedContainer()
-        val options = listOf("auto" to "Adaptive", "off" to "Off", "low" to "Always Low")
+        val options = listOf(
+            "auto" to getString(R.string.thinking_auto),
+            "off" to getString(R.string.thinking_off),
+            "low" to getString(R.string.thinking_low),
+        )
         for ((value, label) in options) {
             bar.addView(segmentBtn(label, prefs.thinkingMode == value) {
                 prefs.thinkingMode = value
@@ -1061,11 +1213,11 @@ class MainActivity : Activity() {
             })
         }
         providerConfig.addView(bar, lp(bottom = 4))
-        providerConfig.addView(mutedText(when (prefs.thinkingMode) {
-            "off" -> "Thinking always disabled for lowest latency on every turn."
-            "low" -> "Light reasoning enabled on every turn (slightly slower, smarter on complex screens)."
-            else -> "0-thinking speed on routine taps; auto-enables light reasoning when stuck, sparse, or multi-step."
-        }), lp(bottom = 6))
+        providerConfig.addView(mutedText(getString(when (prefs.thinkingMode) {
+            "off" -> R.string.thinking_hint_off
+            "low" -> R.string.thinking_hint_low
+            else -> R.string.thinking_hint_auto
+        })), lp(bottom = 6))
     }
 
     private fun addChatGptModelPickers() {
@@ -1075,11 +1227,11 @@ class MainActivity : Activity() {
         val efforts = info?.efforts?.ifEmpty { null } ?: ChatGptModelInfo.STANDARD_EFFORTS
         val effort = prefs.chatGptEffectiveEffort(model)
 
-        providerConfig.addView(rowLabel("Model"), lp(top = 4, bottom = 6))
+        providerConfig.addView(rowLabel(getString(R.string.label_model)), lp(top = 4, bottom = 6))
         providerConfig.addView(pickerField(info?.name ?: model) {
-            val names = models.map { it.name } + "Other model…"
+            val names = models.map { it.name } + getString(R.string.option_other_model)
             AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-                .setTitle("ChatGPT model")
+                .setTitle(getString(R.string.dialog_chatgpt_model_title))
                 .setSingleChoiceItems(names.toTypedArray(), models.indexOfFirst { it.id == model }) { d, which ->
                     d.dismiss()
                     if (which < models.size) {
@@ -1088,41 +1240,41 @@ class MainActivity : Activity() {
                         renderProviders()
                     } else askCustomChatGptModel()
                 }
-                .setNegativeButton("Cancel", null)
+                .setNegativeButton(getString(R.string.btn_cancel), null)
                 .show()
         }, lp(bottom = 4))
         val hint = when {
-            models.isEmpty() && prefs.chatGptSignedIn -> "No model list yet. Tap Refresh list."
-            models.isEmpty() -> "Sign in to load your model list."
-            info == null -> "This model is not in your list."
+            models.isEmpty() && prefs.chatGptSignedIn -> getString(R.string.hint_no_model_list_refresh)
+            models.isEmpty() -> getString(R.string.hint_signin_model_list)
+            info == null -> getString(R.string.hint_model_not_in_list)
             else -> info.description
         }
         if (hint.isNotBlank()) providerConfig.addView(mutedText(hint), lp(bottom = 10))
 
-        providerConfig.addView(rowLabel("Reasoning"), lp(bottom = 6))
+        providerConfig.addView(rowLabel(getString(R.string.label_reasoning)), lp(bottom = 6))
         providerConfig.addView(pickerField(effortLabel(effort)) {
             AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-                .setTitle("Reasoning level")
+                .setTitle(getString(R.string.dialog_reasoning_title))
                 .setSingleChoiceItems(efforts.map { effortLabel(it) }.toTypedArray(), efforts.indexOf(effort)) { d, which ->
                     d.dismiss()
                     prefs.setChatGptEffort(model, efforts[which])
                     AgentService.instance?.applySettings()
                     renderProviders()
                 }
-                .setNegativeButton("Cancel", null)
+                .setNegativeButton(getString(R.string.btn_cancel), null)
                 .show()
         }, lp(bottom = 4))
-        providerConfig.addView(mutedText("Higher levels think longer, so each phone step takes more time."), lp(bottom = 8))
+        providerConfig.addView(mutedText(getString(R.string.hint_reasoning_slower)), lp(bottom = 8))
 
         if (prefs.chatGptSignedIn) {
             providerConfig.addView(TextView(this).apply {
-                text = "Refresh list"; textSize = 13f; setTypeface(typeface, Typeface.BOLD)
+                text = getString(R.string.btn_refresh_list); textSize = 13f; setTypeface(typeface, Typeface.BOLD)
                 setTextColor(0xFF60A5FA.toInt()); setPadding(0, dp(6f), 0, dp(6f))
                 setOnClickListener {
-                    text = "Refreshing…"; isEnabled = false
+                    text = getString(R.string.btn_refreshing); isEnabled = false
                     scope.launch {
                         runCatching { chatGptAuth.refreshModels() }
-                            .onSuccess { Toast.makeText(this@MainActivity, "${it.size} models", Toast.LENGTH_SHORT).show() }
+                            .onSuccess { Toast.makeText(this@MainActivity, getString(R.string.toast_models_count, it.size), Toast.LENGTH_SHORT).show() }
                             .onFailure { Toast.makeText(this@MainActivity, it.message, Toast.LENGTH_LONG).show() }
                         renderProviders()
                     }
@@ -1131,12 +1283,30 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun askCustomChatGptModel() {
-        val field = cleanInput("Model id, for example gpt-6.1-terra", prefs.chatGptModel)
+    private fun askCustomVoiceLanguage() {
+        val initial = if (prefs.languageMode == VoiceLanguages.AUTO_CODE) "" else prefs.languageMode
+        val field = cleanInput(getString(R.string.hint_custom_language_code), initial)
         AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-            .setTitle("Other model")
+            .setTitle(getString(R.string.dialog_other_language_title))
             .setView(field)
-            .setPositiveButton("Use") { _, _ ->
+            .setPositiveButton(getString(R.string.btn_use)) { _, _ ->
+                val raw = field.text.toString().trim()
+                if (raw.isNotEmpty()) {
+                    prefs.languageMode = VoiceLanguages.normalize(raw)
+                    AgentService.instance?.applySettings()
+                    refresh()
+                }
+            }
+            .setNegativeButton(getString(R.string.btn_cancel), null)
+            .show()
+    }
+
+    private fun askCustomChatGptModel() {
+        val field = cleanInput(getString(R.string.hint_custom_model_id), prefs.chatGptModel)
+        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle(getString(R.string.dialog_other_model_title))
+            .setView(field)
+            .setPositiveButton(getString(R.string.btn_use)) { _, _ ->
                 val id = field.text.toString().trim()
                 if (id.isNotEmpty()) {
                     prefs.chatGptModel = id
@@ -1144,12 +1314,17 @@ class MainActivity : Activity() {
                     renderProviders()
                 }
             }
-            .setNegativeButton("Cancel", null)
+            .setNegativeButton(getString(R.string.btn_cancel), null)
             .show()
     }
 
-    private fun effortLabel(e: String) = when (e) {
-        "xhigh" -> "Extra high"
+    private fun effortLabel(e: String) = when (e.lowercase(Locale.US)) {
+        "xhigh" -> getString(R.string.effort_xhigh)
+        "high" -> getString(R.string.effort_high)
+        "medium" -> getString(R.string.effort_medium)
+        "low" -> getString(R.string.effort_low)
+        "minimal" -> getString(R.string.effort_minimal)
+        "none" -> getString(R.string.effort_none)
         else -> e.replaceFirstChar { it.uppercase() }
     }
 
@@ -1204,7 +1379,7 @@ class MainActivity : Activity() {
             layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
         })
         addView(TextView(this@MainActivity).apply {
-            text = if (enabled) "On" else "Enable"
+            text = getString(if (enabled) R.string.status_on else R.string.btn_enable)
             textSize = 12.5f
             setTypeface(typeface, Typeface.BOLD)
             setTextColor(if (enabled) accentGreen else 0xFF60A5FA.toInt())
@@ -1257,5 +1432,7 @@ class MainActivity : Activity() {
 
     private companion object {
         const val REQ_MIC_AND_START = 101
+        const val REQ_SETUP_MIC = 102
+        const val STATE_SHOWING_SETTINGS = "showing_settings"
     }
 }

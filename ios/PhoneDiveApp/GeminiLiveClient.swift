@@ -97,14 +97,14 @@ final class GeminiLiveClient: LiveSessionClient {
             actionMode = false
             stopPlayback()
             ensureConnected()
-            onPhase?(.listening, "Listening…")
+            onPhase?(.listening, L10n.t("status.listening"))
             pushScreenIfChanged(force: true)
             Task { @MainActor [weak self] in
                 guard let self, self.micStreaming, !self.closed else { return }
                 let granted = await AVAudioApplication.requestRecordPermission()
                 guard granted else {
                     self.micStreaming = false
-                    self.onError?("Microphone permission denied. Allow mic access in Settings → PhoneDive.")
+                    self.onError?(L10n.t("error.mic_denied"))
                     return
                 }
                 guard self.micStreaming, !self.closed else { return }
@@ -114,7 +114,7 @@ final class GeminiLiveClient: LiveSessionClient {
             stopMicCapture()
             sendJSON(["realtimeInput": ["audioStreamEnd": true]])
             if !modelBusy && toolsRunning == 0 {
-                onPhase?(.idle, "Ready")
+                onPhase?(.idle, L10n.t("status.ready"))
             }
         }
     }
@@ -129,7 +129,7 @@ final class GeminiLiveClient: LiveSessionClient {
         lastActivityAt = Date()
         modelBusy = true
         actionMode = false
-        onPhase?(.thinking, "Thinking…")
+        onPhase?(.thinking, L10n.t("status.thinking"))
         let initialFrame = controller.latestFrame
         Task { @MainActor [weak self] in
             guard let self, !self.closed else { return }
@@ -156,6 +156,43 @@ final class GeminiLiveClient: LiveSessionClient {
 
     /// Background idle/listening screen stream. Gated while a command is executing or animating so
     /// mid-animation frames are never pushed out of order ahead of a settled tool response.
+    /// True after the log has the text of the current user turn.
+    private var userTurnLogged = false
+
+    private func logUserTurnOnce() {
+        guard !userTurnLogged else { return }
+        let said = userTurn.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !said.isEmpty else { return }
+        userTurnLogged = true
+        onLog?("live: user said: \"\(said)\"")
+    }
+
+    /// Text elements in the content area: not the status bar, the search bar or the tab bar.
+    private static func contentCount(_ obs: ScreenObservation) -> Int {
+        obs.elements.filter { $0.gridY > 150 && $0.gridY < 900 }.count
+    }
+
+    /// Splits a batch into commands at new lines, and at `|` or `;` outside quotes.
+    /// Models often write `back | tap 951 525` on one line.
+    static func splitCommands(_ raw: String) -> [String] {
+        var out: [String] = []
+        var current = ""
+        var inQuote = false
+        for ch in raw {
+            if ch == "\"" || ch == "“" || ch == "”" { inQuote.toggle() }
+            if !inQuote && (ch == "\n" || ch == "|" || ch == ";") {
+                let t = current.trimmingCharacters(in: .whitespaces)
+                if !t.isEmpty { out.append(t) }
+                current = ""
+            } else {
+                current.append(ch)
+            }
+        }
+        let t = current.trimmingCharacters(in: .whitespaces)
+        if !t.isEmpty { out.append(t) }
+        return out
+    }
+
     func pushScreenIfChanged(force: Bool = false) {
         guard setupReady, !closed else { return }
         guard toolsRunning == 0 && !isProcessingToolQueue else { return }
@@ -174,6 +211,7 @@ final class GeminiLiveClient: LiveSessionClient {
                 guard let self, self.setupReady, !self.closed else { return }
                 guard self.toolsRunning == 0 && !self.isProcessingToolQueue else { return }
                 if sampleHash != 0 { self.lastViewportHash = sampleHash }
+                DiagnosticsLog.shared.traceFrame(base64: encoded.base64, tag: "idle")
                 self.sendJSON([
                     "realtimeInput": [
                         "video": ["mimeType": "image/jpeg", "data": encoded.base64]
@@ -194,6 +232,7 @@ final class GeminiLiveClient: LiveSessionClient {
         if let visualHash, visualHash != 0 {
             lastViewportHash = visualHash
         }
+        DiagnosticsLog.shared.traceFrame(base64: encoded.base64, tag: "settled")
         let wsMs = await sendJSONAwait([
             "realtimeInput": [
                 "video": ["mimeType": "image/jpeg", "data": encoded.base64]
@@ -230,7 +269,7 @@ final class GeminiLiveClient: LiveSessionClient {
         guard !closed else { return }
         let key = prefs.geminiKey
         guard !key.isEmpty else {
-            onError?("Add your Gemini API key in Settings first.")
+            onError?(L10n.t("error.gemini_key_missing"))
             return
         }
         sockID += 1
@@ -307,11 +346,11 @@ final class GeminiLiveClient: LiveSessionClient {
                     self.userSpeaking = false
                 }
                 let idleFor = now.timeIntervalSince(max(self.lastActivityAt, self.playbackEndsAt))
-                // A lost "turn complete" must not leave "Thinking…" on the screen for all time.
+                // A lost "turn complete" must not leave L10n.t("status.thinking") on the screen for all time.
                 if self.modelBusy && self.toolsRunning == 0 && !self.awaitingConfirm && idleFor > 20 {
                     self.onLog?("live: no answer from the model for \(Int(idleFor)) s, back to ready")
                     self.modelBusy = false
-                    self.onPhase?(self.micStreaming ? .listening : .idle, self.micStreaming ? "Listening…" : "Ready")
+                    self.onPhase?(self.micStreaming ? .listening : .idle, self.micStreaming ? L10n.t("status.listening") : L10n.t("status.ready"))
                 }
                 let quiet = !self.userSpeaking && !self.modelBusy && self.toolsRunning == 0 && !self.awaitingConfirm
 
@@ -359,7 +398,7 @@ final class GeminiLiveClient: LiveSessionClient {
                     "parameters": [
                         "type": "OBJECT",
                         "properties": [
-                            "query": ["type": "STRING", "description": "Optional app name or Arabic alias to search (e.g. 'المسافر' or 'Almusafer')."]
+                            "query": ["type": "STRING", "description": "Optional app name to search, in any language or script."]
                         ]
                     ]
                 ],
@@ -568,6 +607,7 @@ final class GeminiLiveClient: LiveSessionClient {
             if freshUtterance { freshUtterance = false; actionMode = false }
             if turnEnded || userTurn.isEmpty {
                 userTurn = ""
+                userTurnLogged = false
                 turnEnded = false
                 loopGuard.reset()
                 onNewUserTurn?()
@@ -607,6 +647,7 @@ final class GeminiLiveClient: LiveSessionClient {
         }
 
         if (sc["turnComplete"] as? Bool) == true {
+            logUserTurnOnce()
             modelBusy = false
             lastActivityAt = now
             turnEnded = true
@@ -619,7 +660,7 @@ final class GeminiLiveClient: LiveSessionClient {
             }
             agentTurn = ""
             if toolsRunning == 0 && !awaitingConfirm {
-                onPhase?(micStreaming ? .listening : .idle, micStreaming ? "Listening…" : "Ready")
+                onPhase?(micStreaming ? .listening : .idle, micStreaming ? L10n.t("status.listening") : L10n.t("status.ready"))
             }
         }
     }
@@ -642,7 +683,7 @@ final class GeminiLiveClient: LiveSessionClient {
             failures = 0
             resumptionHandle = nil
             if micStreaming { setMicActive(false); onMicSleep?() }
-            onError?("Gemini Live: \(detail)")
+            onError?(L10n.f("error.gemini_live", detail))
         }
     }
 
@@ -679,7 +720,7 @@ final class GeminiLiveClient: LiveSessionClient {
             lastActivityAt = Date()
             if toolsRunning == 0 {
                 onPhase?(modelBusy ? .thinking : (micStreaming ? .listening : .idle),
-                         modelBusy ? "Thinking…" : (micStreaming ? "Listening…" : "Ready"))
+                         modelBusy ? L10n.t("status.thinking") : (micStreaming ? L10n.t("status.listening") : L10n.t("status.ready")))
             }
         }
         while !queuedToolCalls.isEmpty && !closed {
@@ -698,8 +739,10 @@ final class GeminiLiveClient: LiveSessionClient {
                 }
                 activeToolCallID = id
                 defer { if activeToolCallID == id { activeToolCallID = nil } }
+                logUserTurnOnce()
                 onLog?("live: tool call: \(name)(\(String(describing: args).prefix(200)))")
-                onPhase?(.acting, name == "run_commands" ? "Acting…" : "Reading screen…")
+                DiagnosticsLog.shared.traceText("call-\(name)", (args["commands"] as? String) ?? String(describing: args))
+                onPhase?(.acting, name == "run_commands" ? L10n.t("status.acting") : L10n.t("status.reading_screen"))
 
                 let resultText: String
                 switch name {
@@ -745,6 +788,7 @@ final class GeminiLiveClient: LiveSessionClient {
                     continue
                 }
                 onLog?("live: tool result: \(resultText.replacingOccurrences(of: "\n", with: " | ").prefix(260))")
+                DiagnosticsLog.shared.traceText("result-\(name)", resultText)
                 responses.append([
                     "id": id,
                     "name": name,
@@ -798,7 +842,7 @@ final class GeminiLiveClient: LiveSessionClient {
 
     private func runLiveCommands(_ raw: String, callID: String = "") async -> String {
         let tTotal0 = CFAbsoluteTimeGetCurrent()
-        let lines = raw.split(separator: "\n").map(String.init)
+        let lines = Self.splitCommands(raw)
         var parsedCmds: [Cmd] = []
         var parseErrors: [String] = []
         for line in lines {
@@ -919,18 +963,36 @@ final class GeminiLiveClient: LiveSessionClient {
             settleResult = nil
         }
 
-        let finalFrame = settleResult?.frame ?? controller.latestFrame
+        var finalFrame = settleResult?.frame ?? controller.latestFrame
         let afterSample = settleResult?.sample ?? finalFrame.flatMap { ViewportSample.from($0.image) }
         let afterHash = afterSample?.visualHash ?? beforeHash
         let didChange = settleResult?.didChange ?? (afterHash != beforeHash)
 
         // Single OCR pass on the settled frame + synchronous masked JPEG send BEFORE toolResponse.
         let tOcr0 = CFAbsoluteTimeGetCurrent()
-        let afterObs: ScreenObservation?
+        var afterObs: ScreenObservation?
         if let frame = finalFrame {
             afterObs = await controller.observe(frame: frame, includeImage: false, annotateSoM: false)
         } else {
             afterObs = nil
+        }
+        // A screen that loads from the network (App Store results, a web page) is still empty when the
+        // pixels settle. Wait for its content, so the model does not act on a blank screen.
+        if didChange, let obs = afterObs, Self.contentCount(obs) < 3 {
+            let deadline = ContinuousClock.now.advanced(by: .seconds(4))
+            var waitedMs = 0
+            while ContinuousClock.now < deadline {
+                try? await Task.sleep(for: .milliseconds(250))
+                waitedMs += 250
+                guard let frame = controller.latestFrame else { continue }
+                let next = await controller.observe(frame: frame, includeImage: false, annotateSoM: false)
+                if Self.contentCount(next) >= 3 {
+                    finalFrame = frame
+                    afterObs = next
+                    break
+                }
+            }
+            onLog?("content wait: \(waitedMs) ms, content elements \(afterObs.map(Self.contentCount) ?? 0)")
         }
         let ocrMs = Int(round((CFAbsoluteTimeGetCurrent() - tOcr0) * 1000.0))
 
@@ -984,10 +1046,10 @@ final class GeminiLiveClient: LiveSessionClient {
     private func requestConfirmation(risk: String) async -> Bool {
         let riskCategory = SafetyGuard.category(for: risk)
         if riskCategory == approvedRisk && Date() < approvedUntil { return true }
-        let arabic = prefs.languageMode == .arabic || (prefs.languageMode == .auto && Words.hasArabic(userTurn))
+        let promptLang = (Words.hasArabic(userTurn) || VoiceLanguages.iso639Code(for: prefs.languageMode) == "ar") ? "ar" : prefs.appLanguage.rawValue
         let question = risk.hasPrefix("!")
-            ? Prompt.confirmQuestion(arabic: arabic, what: String(risk.dropFirst()))
-            : Prompt.riskyTap(arabic: arabic, label: risk)
+            ? Prompt.confirmQuestion(lang: promptLang, what: String(risk.dropFirst()))
+            : Prompt.riskyTap(lang: promptLang, label: risk)
         awaitingConfirm = true
         confirmHeardStart = false
         confirmShownAt = Date()
@@ -1054,7 +1116,7 @@ final class GeminiLiveClient: LiveSessionClient {
                 }
             }
             guard ok else {
-                onError?("Could not configure microphone format (\(hwFormat.sampleRate)Hz / \(hwFormat.channelCount)ch)")
+                onError?(L10n.f("error.mic_format", hwFormat.sampleRate, hwFormat.channelCount))
                 return
             }
 
@@ -1066,7 +1128,7 @@ final class GeminiLiveClient: LiveSessionClient {
             if !player.isPlaying { player.play() }
             onLog?("live: mic streaming (\(Int(hwFormat.sampleRate))Hz -> 16kHz)")
         } catch {
-            onError?("Live audio failed at \(stage): \(error.localizedDescription)")
+            onError?(L10n.f("error.live_audio_failed", stage, error.localizedDescription))
         }
     }
 

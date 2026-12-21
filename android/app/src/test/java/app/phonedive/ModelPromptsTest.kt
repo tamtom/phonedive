@@ -11,14 +11,14 @@ class ModelPromptsTest {
     @Test
     fun allSixProfilesProduceDistinctAndroidPromptsWithoutIosLeakage() {
         val prompts = ModelPromptProfile.entries.associateWith {
-            ModelPrompts.systemPrompt(it, languageMode = "ar", quietAfterActions = true)
+            ModelPrompts.systemPrompt(it, languageMode = "en", quietAfterActions = true)
         }
 
         // All 6 prompts must be distinct
         assertEquals(6, prompts.values.toSet().size)
 
-        // Architecture-specific contracts
-        assertTrue(prompts[ModelPromptProfile.GEMINI_LIVE]!!.contains("قواعد اللغة"))
+        // Architecture-specific contracts (zero hardcoded Arabic!)
+        assertTrue(prompts[ModelPromptProfile.GEMINI_LIVE]!!.contains("LANGUAGE LOCK (STRICT ENGLISH"))
         assertTrue(prompts[ModelPromptProfile.GEMINI_LIVE]!!.contains("[Screen #N]"))
         assertTrue(prompts[ModelPromptProfile.GEMINI_LIVE]!!.contains("STALE SCREEN"))
         assertTrue(prompts[ModelPromptProfile.OPENAI_REALTIME]!!.contains("# Role & Objective"))
@@ -28,6 +28,13 @@ class ModelPromptsTest {
         assertTrue(prompts[ModelPromptProfile.GEMINI_FLASH]!!.contains("NEVER wrap in ``` markdown fences"))
         assertTrue(prompts[ModelPromptProfile.CLAUDE]!!.contains("<output_contract>"))
         assertTrue(prompts[ModelPromptProfile.CLAUDE]!!.contains("Reply with the single word: ready"))
+
+        // Zero hardcoded Arabic script in any prompt or Live tool description
+        val arabicRegex = Regex("[\\u0600-\\u06FF]")
+        for ((profile, prompt) in prompts) {
+            assertFalse("Android prompt $profile should not contain hardcoded Arabic", arabicRegex.containsMatchIn(prompt))
+        }
+        assertFalse(arabicRegex.containsMatchIn(ModelPrompts.LIST_APPS_DESC))
 
         // Zero iOS-only verb leakage in any Android prompt or Live tool description
         val iosOnly = listOf("appstore", "shortcut \"", "spotlight", "App Library", "iPhone")
@@ -42,18 +49,25 @@ class ModelPromptsTest {
     }
 
     @Test
-    fun languageLocksAndQuietToggleDifferentiateOutputs() {
+    fun languageLocksSupportAnyLanguageAndQuietToggleDifferentiatesOutputs() {
         for (profile in ModelPromptProfile.entries) {
-            val ar = ModelPrompts.systemPrompt(profile, "ar", quietAfterActions = true)
             val en = ModelPrompts.systemPrompt(profile, "en", quietAfterActions = true)
+            val ar = ModelPrompts.systemPrompt(profile, "ar", quietAfterActions = true)
+            val es = ModelPrompts.systemPrompt(profile, "es", quietAfterActions = true)
+            val fr = ModelPrompts.systemPrompt(profile, "fr", quietAfterActions = true)
             val auto = ModelPrompts.systemPrompt(profile, "auto", quietAfterActions = true)
-            assertNotEquals(ar, en)
-            assertNotEquals(en, auto)
-            assertNotEquals(ar, auto)
+            assertEquals(5, setOf(en, ar, es, fr, auto).size)
+            assertTrue(es.contains("Spanish", ignoreCase = true))
+            assertTrue(fr.contains("French", ignoreCase = true))
+            assertTrue(ar.contains("Arabic", ignoreCase = true))
         }
+        assertEquals("es", VoiceLanguages.iso639Code("es-MX"))
+        assertEquals("es-ES", VoiceLanguages.bcp47Locale("es"))
+        assertEquals(null, VoiceLanguages.iso639Code("auto"))
+        assertEquals("en", VoiceLanguages.normalize(null))
         for (live in listOf(ModelPromptProfile.GEMINI_LIVE, ModelPromptProfile.OPENAI_REALTIME)) {
-            val quiet = ModelPrompts.systemPrompt(live, "ar", quietAfterActions = true)
-            val talk = ModelPrompts.systemPrompt(live, "ar", quietAfterActions = false)
+            val quiet = ModelPrompts.systemPrompt(live, "en", quietAfterActions = true)
+            val talk = ModelPrompts.systemPrompt(live, "en", quietAfterActions = false)
             assertNotEquals(quiet, talk)
             assertTrue(quiet.contains("ZERO"))
             assertTrue(talk.contains("ONE"))

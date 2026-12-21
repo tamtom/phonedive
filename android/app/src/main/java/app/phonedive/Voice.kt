@@ -170,18 +170,21 @@ class Voice(private val context: Context, private val prefs: Prefs, private val 
 
     private fun intent() = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
         putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-        val primaryLang = when (prefs.languageMode) {
-            "ar" -> prefs.languageList.firstOrNull { it.startsWith("ar", ignoreCase = true) } ?: "ar-JO"
-            "en" -> prefs.languageList.firstOrNull { it.startsWith("en", ignoreCase = true) } ?: "en-US"
-            else -> prefs.language
+        val mode = prefs.languageMode
+        val iso = VoiceLanguages.iso639Code(mode)
+        val primaryLang = if (mode == VoiceLanguages.AUTO_CODE) {
+            prefs.language
+        } else {
+            prefs.languageList.firstOrNull { iso != null && it.startsWith(iso, ignoreCase = true) }
+                ?: VoiceLanguages.bcp47Locale(mode, fallback = prefs.language)
         }
         putExtra(RecognizerIntent.EXTRA_LANGUAGE, primaryLang)
         putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
         putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
         putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, onDevice)
         putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, context.packageName)
-        // Only enable multi-language switching in Auto mode; Arabic/English locks prevent random language flips!
-        if (prefs.languageMode == "auto") {
+        // Only enable multi-language switching in Auto mode; locked languages stay strictly on their selected locale.
+        if (mode == VoiceLanguages.AUTO_CODE) {
             val langs = ArrayList(prefs.languageList)
             putExtra("android.speech.extra.EXTRA_ADDITIONAL_LANGUAGES", langs.drop(1).toTypedArray())
             if (Build.VERSION.SDK_INT >= 34 && langs.size > 1) {
@@ -290,7 +293,7 @@ class Voice(private val context: Context, private val prefs: Prefs, private val 
         L.w(TAG, "stt gemini failed ($reason) -> Android recognizer for ${GEMINI_BLOCK_MS / 1000} s")
         geminiBlockedUntil = SystemClock.elapsedRealtime() + GEMINI_BLOCK_MS
         testDry = false
-        listener.onVoiceProblem("Gemini transcription failed. PhoneDive uses Android speech for now.")
+        listener.onVoiceProblem(Strings.of(context, prefs).getString(R.string.voice_gemini_failed))
         if (wanted) begin()
     }
 
@@ -363,7 +366,7 @@ class Voice(private val context: Context, private val prefs: Prefs, private val 
                 SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> if (wanted) restart(250, recreate = true)
                 SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> {
                     stop()
-                    listener.onVoiceProblem("Microphone permission is missing. Allow microphone in PhoneDive.")
+                    listener.onVoiceProblem(Strings.of(context, prefs).getString(R.string.voice_mic_missing))
                 }
                 SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED, SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE,
                 SpeechRecognizer.ERROR_SERVER_DISCONNECTED -> {

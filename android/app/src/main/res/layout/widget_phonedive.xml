@@ -19,7 +19,7 @@
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:layout_marginStart="10dp"
-        android:text="Ask PhoneDive"
+        android:text="@string/widget_ask_phonedive"
         android:textColor="#FFFFFF"
         android:textSize="14sp"
         android:textStyle="bold" />

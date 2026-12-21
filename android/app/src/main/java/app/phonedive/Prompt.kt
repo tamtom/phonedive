@@ -1,5 +1,7 @@
 package app.phonedive
 
+import android.content.Context
+
 /** One request and its execution history, dedup set, and learned macro trace. */
 class Task(val id: String, var text: String) {
     val added = ArrayList<String>()
@@ -62,17 +64,24 @@ object Prompt {
         append("Turn ").append(n).append(". Output next command lines:")
     }
 
-    fun confirmQuestion(arabic: Boolean, what: String): String {
+    fun confirmQuestion(ctx: Context, arabic: Boolean, what: String): String {
         val clean = what.trim().trimEnd('?', '؟').trim()
-        return if (arabic) "$clean؟" else "$clean?"
+        return Strings.of(ctx, arabic).getString(R.string.prompt_confirm_question_fmt, clean)
     }
-    fun riskyTap(arabic: Boolean, label: String) = if (arabic) "تأكيد «$label»؟" else "Confirm \"$label\"?"
-    fun stopped(arabic: Boolean) = if (arabic) "تم الإيقاف" else "Stopped"
-    fun declined(arabic: Boolean) = if (arabic) "تم الإلغاء" else "Cancelled"
-    fun tookOver(arabic: Boolean) = if (arabic) "بانتظار انتهائك" else "Paused"
-    fun problem(arabic: Boolean, msg: String) = if (arabic) "خطأ: $msg" else "Error: $msg"
-    fun yes(arabic: Boolean) = if (arabic) "نعم" else "Yes"
-    fun no(arabic: Boolean) = if (arabic) "لا" else "No"
+    fun riskyTap(ctx: Context, arabic: Boolean, label: String): String =
+        Strings.of(ctx, arabic).getString(R.string.prompt_risky_tap_fmt, label)
+    fun stopped(ctx: Context, arabic: Boolean): String =
+        Strings.of(ctx, arabic).getString(R.string.prompt_stopped)
+    fun declined(ctx: Context, arabic: Boolean): String =
+        Strings.of(ctx, arabic).getString(R.string.prompt_cancelled)
+    fun tookOver(ctx: Context, arabic: Boolean): String =
+        Strings.of(ctx, arabic).getString(R.string.prompt_paused)
+    fun problem(ctx: Context, arabic: Boolean, msg: String): String =
+        Strings.of(ctx, arabic).getString(R.string.prompt_error_fmt, msg)
+    fun yes(ctx: Context, arabic: Boolean): String =
+        Strings.of(ctx, arabic).getString(R.string.prompt_yes)
+    fun no(ctx: Context, arabic: Boolean): String =
+        Strings.of(ctx, arabic).getString(R.string.prompt_no)
 
     private val visual = Regex("(?i)\\b(see|look|image|photo|picture|color|colour|icon|screen|video|draw|sketch)\\b|صوره|صورة|شوف|شكل|لون|الشاشه|الشاشة|فيديو|ارسم")
     fun visual(text: String) = visual.containsMatchIn(text)

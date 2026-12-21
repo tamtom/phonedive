@@ -10,7 +10,7 @@ import UIKit
 @MainActor
 @Observable
 final class PhoneDiveAgent {
-    nonisolated static let osLog = Logger(subsystem: "com.omartamimi.phonedive", category: "agent")
+    nonisolated static let osLog = Logger(subsystem: Bundle.main.bundleIdentifier ?? "app.phonedive", category: "agent")
     var prefs: PhoneDivePrefs
     let controller = PhoneController()
     let memory = MemoryStore()
@@ -20,7 +20,7 @@ final class PhoneDiveAgent {
 
     private(set) var sessionActive = false
     private(set) var phase: PhoneDiveAttributes.ContentState.Phase = .idle
-    private(set) var statusText = "Ready"
+    private(set) var statusText = L10n.t("status.ready")
     private(set) var liveTranscript = ""
     private(set) var answerText: String?
     private(set) var errorBanner: String?
@@ -81,7 +81,7 @@ final class PhoneDiveAgent {
         transcriber.onAutoSleep = { [weak self] in
             guard let self, self.sessionActive, !self.prefs.provider.isLive else { return }
             if self.runTask == nil && self.pendingConfirmQuestion == nil {
-                self.setPhase(.idle, status: "Ready")
+                self.setPhase(.idle, status: self.loc("status.ready"))
             }
         }
         transcriber.onError = { [weak self] msg in
@@ -115,7 +115,9 @@ final class PhoneDiveAgent {
             return
         }
         // Pre-warm paired iPhone control immediately on launch so tapping Start Diving is instant!
-        if !controller.devices.isEmpty && !controller.hasSession && prefs.useEmbeddedTunnel {
+        // With no VPN profile, a connection attempt shows the system question. Wait for the user to start.
+        if !controller.devices.isEmpty && !controller.hasSession && prefs.useEmbeddedTunnel
+            && !controller.tunnelProfileMissing {
             if prefs.autoStartOnOpen {
                 await startSession(listenNow: prefs.micMode != .type)
             } else {
@@ -139,7 +141,7 @@ final class PhoneDiveAgent {
         defer { starting = false }
         errorBanner = nil
         if !controller.hasSession {
-            setPhase(.thinking, status: "Connecting to iPhone…")
+            setPhase(.thinking, status: loc("status.connecting_iphone"))
             let connected = await controller.connect()
             if !connected {
                 appendLog("control not connected yet: \(controller.lastError ?? "unpaired")")
@@ -149,7 +151,7 @@ final class PhoneDiveAgent {
         // PhoneDive opens other apps, so it is often in the background during a task.
         // Without this, iOS suspends it after about 30 s and the task stops on "Acting…".
         BackgroundKeepAlive.shared.acquire("session")
-        setPhase(.idle, status: controller.hasSession ? "Ready" : "Ready (no phone control)")
+        setPhase(.idle, status: controller.hasSession ? loc("status.ready") : loc("status.ready_no_control"))
         startLiveActivity()
 
         if prefs.provider.isLive {
@@ -162,7 +164,7 @@ final class PhoneDiveAgent {
             if prefs.micMode == .live || (listenNow && prefs.micMode != .type) {
                 startListeningTurn(followUp: false)
             } else {
-                setPhase(.idle, status: "Ready")
+                setPhase(.idle, status: loc("status.ready"))
             }
         }
         appendLog("session started (\(prefs.provider.displayName))")
@@ -177,7 +179,7 @@ final class PhoneDiveAgent {
         speaker.stop()
         liveClient?.close(); liveClient = nil
         resolveConfirm(false)
-        setPhase(.idle, status: "Stopped")
+        setPhase(.idle, status: loc("status.stopped"))
         endLiveActivity()
         if !prefs.keepTunnelWhenStopped {
             await controller.stopTunnel()
@@ -198,12 +200,12 @@ final class PhoneDiveAgent {
             if prefs.micMode == .live {
                 liveClient?.setMicActive(true)
             } else {
-                setPhase(.idle, status: "Ready")
+                setPhase(.idle, status: loc("status.ready"))
             }
         } else if prefs.micMode == .live {
             startListeningTurn(followUp: false)
         } else {
-            setPhase(.idle, status: "Ready")
+            setPhase(.idle, status: loc("status.ready"))
         }
         appendLog("settings applied (\(prefs.provider.displayName), \(prefs.micMode.title))")
     }
@@ -226,7 +228,7 @@ final class PhoneDiveAgent {
         } else {
             if transcriber.listening {
                 transcriber.stop()
-                setPhase(.idle, status: "Ready")
+                setPhase(.idle, status: loc("status.ready"))
             } else {
                 startListeningTurn(followUp: false)
             }
@@ -239,7 +241,7 @@ final class PhoneDiveAgent {
         earlyOpenedBundle = nil
         let continuous = prefs.micMode == .live
         let windowSec: Int? = continuous ? nil : (followUp ? max(4, prefs.followUpSeconds) : max(10, prefs.followUpSeconds))
-        setPhase(.listening, status: followUp ? "Listening (follow-up)…" : "Listening…")
+        setPhase(.listening, status: followUp ? loc("status.listening_followup") : loc("status.listening"))
         transcriber.start(continuous: continuous, followUpSeconds: windowSec)
     }
 
@@ -258,14 +260,14 @@ final class PhoneDiveAgent {
         lc.onStep = { [weak self] raw in self?.noteStep(raw) }
         lc.onAgentTranscript = { [weak self] t in
             self?.answerText = t
-            self?.setPhase(.answering, status: "Reply", detail: t)
+            self?.setPhase(.answering, status: self?.loc("status.reply") ?? "", detail: t)
         }
         lc.onRms = { [weak self] r in self?.micLevel = r }
-        lc.onMicSleep = { [weak self] in self?.setPhase(.idle, status: "Sleeping") }
+        lc.onMicSleep = { [weak self] in self?.setPhase(.idle, status: self?.loc("status.sleeping") ?? "") }
         lc.onError = { [weak self] e in
             self?.errorBanner = e
             self?.appendLog("live error: \(e)")
-            self?.setPhase(.error, status: "Error", detail: e)
+            self?.setPhase(.error, status: self?.loc("status.error") ?? "", detail: e)
         }
         lc.onLog = { [weak self] l in self?.appendLog(l) }
         lc.onConfirmRequest = { [weak self] q in
@@ -293,7 +295,7 @@ final class PhoneDiveAgent {
             runTask?.cancel(); runTask = nil
             speaker.stop()
             resolveConfirm(false)
-            setPhase(.idle, status: Prompt.stopped(arabic: Words.hasArabic(text)))
+            setPhase(.idle, status: Prompt.stopped(lang: uiLang(for: text)))
             return
         }
 
@@ -339,11 +341,11 @@ final class PhoneDiveAgent {
 
         // 3a. Instant bilingual Teleportation (0 LLM calls!)
         if prefs.teleportEnabled, let match = Teleport.matchInstant(text, installedApps: controller.launcher.installedApps()), let cmd = Grammar.parse(match.cmdLine) {
-            setPhase(.acting, status: "Teleporting…", detail: match.cmdLine)
+            setPhase(.acting, status: loc("status.teleporting"), detail: match.cmdLine)
             let out = await controller.execute(cmd, observation: nil)
             appendLog("teleport: \(cmd.raw) -> \(out.note)")
             if out.ok && match.completesTask {
-                setPhase(.idle, status: "Done")
+                setPhase(.idle, status: loc("status.done"))
                 scheduleFollowUpIfNeeded()
                 return
             }
@@ -351,11 +353,11 @@ final class PhoneDiveAgent {
 
         // 3b. Learned Skill Macro replay (0 LLM calls!)
         if prefs.macroReplayEnabled, let macro = memory.matchMacro(text) {
-            setPhase(.acting, status: "Replaying \(macro.name)…")
+            setPhase(.acting, status: locf("status.replaying", macro.name))
             appendLog("macro replay: \(macro.name) (\(macro.steps.count) steps)")
             if await replayMacro(macro) {
                 memory.bumpRuns(id: macro.id)
-                setPhase(.idle, status: "Done")
+                setPhase(.idle, status: loc("status.done"))
                 scheduleFollowUpIfNeeded()
                 return
             }
@@ -367,9 +369,9 @@ final class PhoneDiveAgent {
         }
 
         guard let planner = makePlanner() else {
-            let msg = "Configure your \(prefs.provider.displayName) credentials in Settings first."
+            let msg = locf("error.configure_credentials", prefs.provider.displayName)
             errorBanner = msg
-            setPhase(.error, status: "Missing key", detail: msg)
+            setPhase(.error, status: loc("status.missing_key"), detail: msg)
             return
         }
 
@@ -383,7 +385,7 @@ final class PhoneDiveAgent {
 
         while !Task.isCancelled && turnNum < maxTurns && Date().timeIntervalSince(taskStartedAt) < maxTaskSeconds {
             turnNum += 1
-            setPhase(.thinking, status: "Thinking (\(turnNum))…")
+            setPhase(.thinking, status: locf("status.thinking_n", turnNum))
             let beforeSample = controller.currentViewportSample()
             // Fast OCR-first observation: in "auto" mode, skip heavy 960px JPEG when OCR already has >= 6 elements
             // (makes DeepSeek & ChatGPT turns 3-4x faster while still attaching images on sparse/stuck/visual turns).
@@ -471,7 +473,7 @@ final class PhoneDiveAgent {
                 let msg = error.localizedDescription
                 errorBanner = msg
                 appendLog("planner error: \(msg)")
-                setPhase(.error, status: "Error", detail: msg)
+                setPhase(.error, status: loc("status.error"), detail: msg)
                 return
             }
 
@@ -497,12 +499,12 @@ final class PhoneDiveAgent {
                         task.stuck = max(task.stuck, 2)
                         if case .oscillating = verdict {
                             await planner.end(taskID: task.id)
-                            setPhase(.idle, status: "Stopped (oscillating)")
+                            setPhase(.idle, status: loc("status.stopped_oscillating"))
                             return
                         }
                         if task.stuck >= 3 {
                             await planner.end(taskID: task.id)
-                            setPhase(.idle, status: "Stopped (no progress)")
+                            setPhase(.idle, status: loc("status.stopped_no_progress"))
                             return
                         }
                     }
@@ -512,11 +514,11 @@ final class PhoneDiveAgent {
         if !Task.isCancelled && (turnNum >= maxTurns || Date().timeIntervalSince(taskStartedAt) >= maxTaskSeconds) {
             appendLog("task stopped: reached limit (\(turnNum) turns, \(Int(Date().timeIntervalSince(taskStartedAt)))s)")
             await planner.end(taskID: task.id)
-            setPhase(.idle, status: "Stopped (turn limit)")
+            setPhase(.idle, status: loc("status.stopped_turn_limit"))
         }
 
         await planner.end(taskID: task.id)
-        setPhase(.idle, status: "Stopped")
+        setPhase(.idle, status: loc("status.stopped"))
     }
 
     private func processStreamedLine(_ line: String, task: AgentTask, obs: ScreenObservation, arabic: Bool) async -> (done: Bool, stopTurn: Bool, mutated: Bool, actionKind: ScreenSettleTracker.ActionKind?) {
@@ -525,12 +527,12 @@ final class PhoneDiveAgent {
 
         switch cmd.verb {
         case "ignore":
-            setPhase(.idle, status: "Ignored")
+            setPhase(.idle, status: loc("status.ignored"))
             return (true, true, false, nil)
 
         case "done":
             if phase != .answering {
-                setPhase(.idle, status: "Done")
+                setPhase(.idle, status: loc("status.done"))
             }
             return (true, true, false, nil)
 
@@ -541,7 +543,7 @@ final class PhoneDiveAgent {
         case "ask":
             if let q = cmd.text {
                 answerText = q
-                setPhase(.answering, status: "Question", detail: q)
+                setPhase(.answering, status: loc("status.question"), detail: q)
                 speaker.speak(q)
                 scheduleFollowUpIfNeeded(forceListen: true)
             }
@@ -571,19 +573,20 @@ final class PhoneDiveAgent {
         default:
             // Safety confirmation gate
             if !task.approved, let risk = SafetyGuard.risk(for: cmd, observation: obs) {
+                let promptLang = arabic ? "ar" : prefs.appLanguage.rawValue
                 let question = risk.hasPrefix("!")
-                    ? Prompt.confirmQuestion(arabic: arabic, what: String(risk.dropFirst()))
-                    : Prompt.riskyTap(arabic: arabic, label: risk)
+                    ? Prompt.confirmQuestion(lang: promptLang, what: String(risk.dropFirst()))
+                    : Prompt.riskyTap(lang: promptLang, label: risk)
                 let ok = await askUserConfirm(question: question)
                 if !ok {
-                    setPhase(.idle, status: Prompt.declined(arabic: arabic))
+                    setPhase(.idle, status: Prompt.declined(lang: promptLang))
                     return (true, true, false, nil)
                 }
                 task.approved = true
             }
 
             noteStep(cmd.raw)
-            setPhase(.acting, status: "Acting…")
+            setPhase(.acting, status: loc("status.acting"))
             let out = await controller.execute(cmd, observation: obs)
             task.log.append("\(cmd.raw) -> \(out.note)")
             if out.ok {
@@ -675,7 +678,7 @@ final class PhoneDiveAgent {
 
     func presentAnswer(_ text: String) {
         answerText = text
-        setPhase(.answering, status: "Answer", detail: text)
+        setPhase(.answering, status: loc("status.answer"), detail: text)
         if prefs.ttsMode != .off {
             transcriber.setPaused(true)
         }
@@ -683,9 +686,9 @@ final class PhoneDiveAgent {
     }
 
     func askUserConfirm(question: String) async -> Bool {
-        let arabic = prefs.languageMode == .arabic || (prefs.languageMode == .auto && Words.hasArabic(question))
+        let lang = uiLang(for: question)
         pendingConfirmQuestion = question
-        setPhase(.waitingConfirm, status: "Confirm", detail: nil, confirm: (question, Prompt.yes(arabic: arabic), Prompt.no(arabic: arabic)))
+        setPhase(.waitingConfirm, status: loc("status.confirm"), detail: nil, confirm: (question, Prompt.yes(lang: lang), Prompt.no(lang: lang)))
         // Speak a crisp offline cue so the user immediately hears PhoneDive paused for Yes/No
         // without changing AVAudioSession category or interrupting Live mic streaming.
         speaker.speakCue(question)
@@ -831,8 +834,32 @@ final class PhoneDiveAgent {
             userText: islandUserText,
             stepText: islandStep,
             stepCount: islandStepCount,
-            phaseSince: phaseSince
+            phaseSince: phaseSince,
+            appLanguage: prefs.appLanguage.rawValue
         )
+    }
+
+    // MARK: - Localization
+
+    /// The text for a key in the interface language.
+    func loc(_ key: String) -> String {
+        L10n.t(key, lang: prefs.appLanguage.rawValue)
+    }
+
+    /// The text for a key in the interface language, with format arguments.
+    func locf(_ key: String, _ args: CVarArg...) -> String {
+        String(format: loc(key), arguments: args)
+    }
+
+    /// Arabic text keeps an Arabic answer. Other text follows the interface language.
+    func uiLang(for text: String) -> String {
+        Words.hasArabic(text) ? "ar" : prefs.appLanguage.rawValue
+    }
+
+    /// Call after the interface language changes. It refreshes the idle status and the Live Activity.
+    func appLanguageDidChange() {
+        if phase == .idle { statusText = loc("status.ready") }
+        updateLiveActivity()
     }
 
     func appendLog(_ line: String) {

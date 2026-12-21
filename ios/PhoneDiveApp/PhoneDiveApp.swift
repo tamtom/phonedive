@@ -8,6 +8,7 @@ struct PhoneDiveApp: App {
         WindowGroup {
             ContentView(agent: agent)
                 .preferredColorScheme(.dark)
+                .environment(\.layoutDirection, agent.prefs.appLanguage.isRTL ? .rightToLeft : .leftToRight)
                 .task {
                     await agent.boot()
                     if let q = PhoneDiveIntentBridge.shared.consumeQuery() {

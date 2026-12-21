@@ -1,4 +1,5 @@
 import AVFoundation
+import NaturalLanguage
 import Foundation
 import Speech
 
@@ -166,7 +167,7 @@ final class SpeechTranscriber {
             guard let self else { return }
             let granted = await AVAudioApplication.requestRecordPermission()
             guard granted else {
-                self.onError?("Microphone permission denied. Allow mic access in Settings → PhoneDive.")
+                self.onError?(L10n.t("error.mic_denied"))
                 return
             }
             let useGemini = self.prefs.sttEngine == .gemini && !self.prefs.geminiKey.isEmpty
@@ -447,14 +448,10 @@ final class SpeechTranscriber {
     // MARK: - Apple On-Device Speech Fallback (`SFSpeechRecognizer`)
 
     private func startAppleSpeech() {
-        let localeId: String = switch prefs.languageMode {
-        case .arabic: "ar-SA"
-        case .english: "en-US"
-        case .auto: prefs.languageList.first ?? "ar-SA"
-        }
+        let localeId = VoiceLanguages.bcp47Locale(for: prefs.languageMode, fallback: prefs.primaryLanguage)
         guard let recognizer = SFSpeechRecognizer(locale: Locale(identifier: localeId)) ?? SFSpeechRecognizer(locale: Locale(identifier: "en-US")),
               recognizer.isAvailable else {
-            onError?("Speech recognizer unavailable")
+            onError?(L10n.t("voice.err_recognizer"))
             return
         }
         listening = true
@@ -531,12 +528,12 @@ final class SpeechTranscriber {
                     }
                 }
             }
-            guard ok else { stop(); onError?("Audio format unavailable"); return }
+            guard ok else { stop(); onError?(L10n.t("voice.err_format")); return }
             engine.prepare()
             try engine.start()
         } catch {
             stop()
-            onError?("Mic failed: \(error.localizedDescription)")
+            onError?(L10n.f("voice.err_mic_failed", error.localizedDescription))
         }
     }
 
@@ -556,14 +553,14 @@ final class SpeechTranscriber {
             }
             guard ok else {
                 stop()
-                onError?("Audio converter unavailable")
+                onError?(L10n.t("voice.err_converter"))
                 return
             }
             engine.prepare()
             try engine.start()
         } catch {
             stop()
-            onError?("Could not start mic: \(error.localizedDescription)")
+            onError?(L10n.f("voice.err_mic_start", error.localizedDescription))
         }
     }
 
@@ -648,10 +645,25 @@ final class SpeechSpeaker: NSObject, AVSpeechSynthesizerDelegate {
         speaking = false
     }
 
+    /// The voice locale for a text. A chosen language wins. In Auto mode the script of the text decides.
+    private func voiceLocale(for text: String) -> String {
+        let chosen = VoiceLanguages.normalize(prefs.languageMode)
+        if chosen != VoiceLanguages.autoCode {
+            let locale = VoiceLanguages.bcp47Locale(for: chosen, fallback: prefs.primaryLanguage)
+            // Arabic text in a non-Arabic mode still needs an Arabic voice.
+            if Words.hasArabic(text) && !locale.hasPrefix("ar") { return "ar-SA" }
+            return locale
+        }
+        if Words.hasArabic(text) { return "ar-SA" }
+        if let code = NLLanguageRecognizer.dominantLanguage(for: text)?.rawValue {
+            return VoiceLanguages.bcp47Locale(for: code, fallback: prefs.primaryLanguage)
+        }
+        return prefs.primaryLanguage
+    }
+
     private func speakSystem(_ text: String) {
         let utt = AVSpeechUtterance(string: text)
-        let lang = Words.hasArabic(text) ? "ar-SA" : "en-US"
-        utt.voice = AVSpeechSynthesisVoice(language: lang)
+        utt.voice = AVSpeechSynthesisVoice(language: voiceLocale(for: text))
         utt.rate = 0.52
         synth.speak(utt)
     }

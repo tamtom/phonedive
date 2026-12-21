@@ -55,8 +55,9 @@ class Agent(private val svc: AgentService) {
 
     val busy get() = taskRunning && taskJob?.isActive == true
     val waiting get() = reply != null
-    var userArabic = true
+    var userArabic = svc.prefs.languageMode == "ar"
         private set
+    private val uiRes get() = Strings.of(svc, prefs)
 
     private enum class End { CONTINUE, DONE, STOPPED, IGNORED }
 
@@ -95,7 +96,7 @@ class Agent(private val svc: AgentService) {
         if (isOpenAI) {
             val key = prefs.openaiKey
             if (key.isNullOrBlank()) {
-                svc.overlay.agentText(if (userArabic) "أضف مفتاح OpenAI في الإعدادات." else "Add an OpenAI API key in Settings.", 4500)
+                svc.overlay.agentText(uiRes.getString(R.string.err_add_openai_key), 4500)
                 return false
             }
             stopLive()
@@ -118,7 +119,7 @@ class Agent(private val svc: AgentService) {
 
         val key = prefs.geminiKey
         if (key.isNullOrBlank()) {
-            svc.overlay.agentText(if (userArabic) "أضف مفتاح Gemini في الإعدادات." else "Add a Gemini API key in Settings.", 4500)
+            svc.overlay.agentText(uiRes.getString(R.string.err_add_gemini_key), 4500)
             return false
         }
         stopLive()
@@ -278,8 +279,8 @@ class Agent(private val svc: AgentService) {
         if (svc.memory.isRecording) {
             val saved = svc.memory.stopRecording(save = true)
             svc.overlay.agentText(
-                if (saved != null) (if (userArabic) "تم حفظ «${saved.name}» (${saved.steps.size} خطوات)" else "Saved \"${saved.name}\" (${saved.steps.size} steps)")
-                else (if (userArabic) "تم إلغاء التسجيل" else "Cancelled"),
+                if (saved != null) uiRes.getString(R.string.macro_saved_fmt, saved.name, saved.steps.size)
+                else uiRes.getString(R.string.macro_cancelled),
                 2500
             )
             svc.overlay.state(AgentState.IDLE)
@@ -340,7 +341,7 @@ class Agent(private val svc: AgentService) {
         lastUserTouch = now
         if (first) {
             log("user took over")
-            svc.overlay.agentText(Prompt.tookOver(userArabic), 2000)
+            svc.overlay.agentText(Prompt.tookOver(svc, userArabic), 2000)
             turnJob?.cancel(CancellationException("touch"))
         }
     }
@@ -368,7 +369,7 @@ class Agent(private val svc: AgentService) {
         } else {
             svc.overlay.state(restState())
         }
-        if (wasBusy) svc.overlay.agentText(Prompt.stopped(userArabic), 1500)
+        if (wasBusy) svc.overlay.agentText(Prompt.stopped(svc, userArabic), 1500)
     }
 
     fun shutdown() {
@@ -450,7 +451,7 @@ class Agent(private val svc: AgentService) {
                 val t0 = SystemClock.uptimeMillis()
                 log("replaying macro '${macro.name}' (${macro.steps.size} steps)")
                 svc.overlay.state(AgentState.ACTING)
-                svc.overlay.detail(if (userArabic) "اختصار «${macro.name.take(14)}»" else "Macro \"${macro.name.take(14)}\"")
+                svc.overlay.detail(uiRes.getString(R.string.macro_detail_fmt, macro.name.take(14)))
                 for ((idx, step) in macro.steps.withIndex()) {
                     val obs = svc.screen.tree()
                     val cmd: Cmd? = when (step.verb) {
@@ -476,7 +477,7 @@ class Agent(private val svc: AgentService) {
                         return@launch
                     }
                     Safety.risk(cmd, obs, svc)?.let { label ->
-                        val decision = confirmWithUser(Prompt.riskyTap(userArabic, label))
+                        val decision = confirmWithUser(Prompt.riskyTap(svc, userArabic, label))
                         if (decision != ConfirmOutcome.APPROVED) {
                             taskRunning = false
                             if (prefs.micMode == "wake" && svc.sessionOn) svc.armWakeIfEnabled() else svc.overlay.state(restState())
@@ -517,9 +518,9 @@ class Agent(private val svc: AgentService) {
     private fun startTask(text: String, openFirst: String? = null) {
         val p = makePlanner() ?: run {
             val hint = when (prefs.provider) {
-                "chatgpt" -> if (userArabic) "سجّل الدخول إلى ChatGPT في الإعدادات." else "Sign in with ChatGPT in Settings."
-                "gemini_flash", "gemini_live" -> if (userArabic) "أضف مفتاح Gemini في الإعدادات." else "Add a Gemini API key in Settings."
-                else -> if (userArabic) "أضف مفتاح DeepSeek في الإعدادات." else "Add a DeepSeek key in Settings."
+                "chatgpt" -> uiRes.getString(R.string.err_signin_chatgpt)
+                "gemini_flash", "gemini_live" -> uiRes.getString(R.string.err_add_gemini_key)
+                else -> uiRes.getString(R.string.err_add_deepseek_key)
             }
             svc.overlay.agentText(hint, 4500)
             if (prefs.micMode == "wake" && svc.sessionOn) svc.armWakeIfEnabled()
@@ -570,7 +571,7 @@ class Agent(private val svc: AgentService) {
                 throw e
             } catch (e: Exception) {
                 log("task failed: ${e.message}")
-                svc.overlay.agentText(Prompt.problem(userArabic, e.message ?: e.javaClass.simpleName), 8000)
+                svc.overlay.agentText(Prompt.problem(svc, userArabic, e.message ?: e.javaClass.simpleName), 8000)
             } finally {
                 // Mark NOT busy BEFORE updating pill or re-arming WakeWord (fixes pill stuck on WAITING & WakeWord not re-arming!).
                 if (current === task) current = null
@@ -771,7 +772,7 @@ class Agent(private val svc: AgentService) {
             }
             "confirm" -> {
                 val what = cmd.text ?: return null
-                when (val outcome = confirmWithUser(Prompt.confirmQuestion(arabic, what))) {
+                when (val outcome = confirmWithUser(Prompt.confirmQuestion(svc, arabic, what))) {
                     is ConfirmOutcome.APPROVED -> {
                         task.log += "confirm ${Observation.quote(what)} -> approved"
                         task.approved = true
@@ -785,7 +786,7 @@ class Agent(private val svc: AgentService) {
                     }
                     is ConfirmOutcome.DECLINED -> {
                         task.log += "confirm ${Observation.quote(what)} -> declined"
-                        svc.overlay.agentText(Prompt.declined(arabic), 1800)
+                        svc.overlay.agentText(Prompt.declined(svc, arabic), 1800)
                         return End.STOPPED
                     }
                 }
@@ -830,7 +831,7 @@ class Agent(private val svc: AgentService) {
         // Device action: run safety check first.
         Safety.risk(cmd, obs, svc)?.let { label ->
             if (!task.approved) {
-                val q = if (label.startsWith("!")) Prompt.confirmQuestion(arabic, label.drop(1)) else Prompt.riskyTap(arabic, label)
+                val q = if (label.startsWith("!")) Prompt.confirmQuestion(svc, arabic, label.drop(1)) else Prompt.riskyTap(svc, arabic, label)
                 when (val outcome = confirmWithUser(q)) {
                     is ConfirmOutcome.APPROVED -> task.log += "safety check for ${Observation.quote(label)} -> approved"
                     is ConfirmOutcome.STEERED -> {
@@ -840,7 +841,7 @@ class Agent(private val svc: AgentService) {
                     }
                     is ConfirmOutcome.DECLINED -> {
                         task.log += "safety check for ${Observation.quote(label)} -> declined"
-                        svc.overlay.agentText(Prompt.declined(arabic), 1800)
+                        svc.overlay.agentText(Prompt.declined(svc, arabic), 1800)
                         return End.STOPPED
                     }
                 }
@@ -867,37 +868,37 @@ class Agent(private val svc: AgentService) {
     }
 
     private fun step(cmd: Cmd, obs: Observation): String? {
-        val ar = userArabic
+        val res = uiRes
         val what = cmd.ref?.let { obs.element(it)?.label }?.takeIf { it.isNotBlank() } ?: cmd.text
         val verb = when (cmd.verb) {
-            "tap", "double" -> if (ar) "ضغط" else "Tap"
-            "long" -> if (ar) "ضغط مطوّل" else "Hold"
-            "drag" -> if (ar) "سحب" else "Drag"
-            "type", "type_enter" -> if (ar) "كتابة" else "Type"
-            "replace" -> if (ar) "استبدال" else "Replace"
-            "search", "appsearch" -> if (ar) "بحث" else "Search"
-            "scroll", "scroll_until" -> if (ar) "تمرير" else "Scroll"
-            "wait_for" -> if (ar) "انتظار" else "Wait"
-            "swipe" -> if (ar) "سحب" else "Swipe"
-            "open", "settings", "default" -> if (ar) "فتح" else "Open"
-            "maps", "navigate" -> if (ar) "خرائط" else "Maps"
-            "yt" -> if (ar) "يوتيوب" else "YouTube"
-            "playstore" -> if (ar) "المتجر" else "Store"
-            "whatsapp" -> if (ar) "واتساب" else "WhatsApp"
-            "sms" -> if (ar) "رسالة" else "SMS"
-            "mail" -> if (ar) "بريد" else "Email"
-            "call" -> if (ar) "اتصال" else "Call"
-            "volume" -> if (ar) "الصوت" else "Volume"
-            "set_clip" -> if (ar) "نسخ" else "Copy"
-            "hide_keyboard" -> return if (ar) "إخفاء الكيبورد" else "Hide keyboard"
-            "timer" -> if (ar) "مؤقت" else "Timer"
-            "alarm" -> if (ar) "منبه" else "Alarm"
-            "back" -> return if (ar) "رجوع" else "Back"
-            "enter" -> return if (ar) "إرسال" else "Enter"
-            "home" -> return if (ar) "الرئيسية" else "Home"
+            "tap", "double" -> res.getString(R.string.step_tap)
+            "long" -> res.getString(R.string.step_hold)
+            "drag" -> res.getString(R.string.step_drag)
+            "type", "type_enter" -> res.getString(R.string.step_type)
+            "replace" -> res.getString(R.string.step_replace)
+            "search", "appsearch" -> res.getString(R.string.step_search)
+            "scroll", "scroll_until" -> res.getString(R.string.step_scroll)
+            "wait_for" -> res.getString(R.string.step_wait)
+            "swipe" -> res.getString(R.string.step_swipe)
+            "open", "settings", "default" -> res.getString(R.string.step_open)
+            "maps", "navigate" -> res.getString(R.string.step_maps)
+            "yt" -> res.getString(R.string.step_youtube)
+            "playstore" -> res.getString(R.string.step_store)
+            "whatsapp" -> res.getString(R.string.step_whatsapp)
+            "sms" -> res.getString(R.string.step_sms)
+            "mail" -> res.getString(R.string.step_email)
+            "call" -> res.getString(R.string.step_call)
+            "volume" -> res.getString(R.string.step_volume)
+            "set_clip" -> res.getString(R.string.step_copy)
+            "hide_keyboard" -> return res.getString(R.string.step_hide_keyboard)
+            "timer" -> res.getString(R.string.step_timer)
+            "alarm" -> res.getString(R.string.step_alarm)
+            "back" -> return res.getString(R.string.step_back)
+            "enter" -> return res.getString(R.string.step_enter)
+            "home" -> return res.getString(R.string.step_home)
             else -> return null
         }
-        return what?.let { "$verb «${it.take(16)}»" } ?: verb
+        return what?.let { res.getString(R.string.step_with_target_fmt, verb, it.take(16)) } ?: verb
     }
 
     private sealed interface ConfirmOutcome {
@@ -915,7 +916,7 @@ class Agent(private val svc: AgentService) {
         svc.overlay.state(AgentState.WAITING)
         val box = CompletableDeferred<String>()
         reply = box
-        if (confirm) svc.overlay.showConfirm(question, Prompt.yes(userArabic), Prompt.no(userArabic))
+        if (confirm) svc.overlay.showConfirm(question, Prompt.yes(svc, userArabic), Prompt.no(svc, userArabic))
         else svc.overlay.agentText(question, 30000)
         svc.wake.stop()
         // Speak question if TTS is on, then ALWAYS start continuous hands-free listening until answered!
@@ -975,7 +976,8 @@ object Safety {
     }
 
     fun risk(cmd: Cmd, obs: Observation, svc: AgentService): String? {
-        if (obs.sensitiveSystemDialog) return if (svc.agent.userArabic) "!التحكم بنافذة صلاحيات النظام" else "!Interact with system permission dialog"
+        val res = Strings.of(svc, svc.agent.userArabic)
+        if (obs.sensitiveSystemDialog) return "!" + res.getString(R.string.risk_system_permission)
         when (cmd.verb) {
             "tap", "long", "double" -> {
                 val element = cmd.ref?.let { obs.element(it) }
@@ -989,13 +991,13 @@ object Safety {
                 val field = cmd.ref?.let { obs.element(it) }
                     ?: cmd.word?.takeIf { it.isNotBlank() }?.let { obs.findByLabel(it) }
                     ?: obs.elements.firstOrNull { it.editable && "focused" in it.flags }
-                if (field?.password == true) return if (svc.agent.userArabic) "!إدخال كلمة المرور" else "!Enter password"
-                if (cmd.verb == "type_enter" && obs.pkg in messaging) return if (svc.agent.userArabic) "!إرسال الرسالة" else "!Send message"
+                if (field?.password == true) return "!" + res.getString(R.string.risk_enter_password)
+                if (cmd.verb == "type_enter" && obs.pkg in messaging) return "!" + res.getString(R.string.risk_send_message)
             }
-            "enter" -> if (obs.pkg in messaging) return if (svc.agent.userArabic) "!إرسال الرسالة" else "!Send message"
+            "enter" -> if (obs.pkg in messaging) return "!" + res.getString(R.string.risk_send_message)
             "call" -> {
                 val num = cmd.text.orEmpty()
-                return if (svc.agent.userArabic) "!الاتصال بـ $num" else "!Call $num"
+                return "!" + res.getString(R.string.risk_call_fmt, num)
             }
         }
         return null

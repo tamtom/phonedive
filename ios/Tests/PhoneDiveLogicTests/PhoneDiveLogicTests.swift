@@ -108,14 +108,14 @@ struct ModelPromptsTests {
     @Test("All 6 model profiles produce distinct, model-tailored prompts with zero Android leakage")
     func distinctTailoredPrompts() {
         let prompts = Dictionary(uniqueKeysWithValues: ModelPromptProfile.allCases.map {
-            ($0, ModelPrompts.systemPrompt(for: $0, languageMode: "ar", quietAfterActions: true))
+            ($0, ModelPrompts.systemPrompt(for: $0, languageMode: "en", quietAfterActions: true))
         })
 
         // All 6 prompts must be unique
         #expect(Set(prompts.values).count == 6)
 
-        // Architecture-specific contracts
-        #expect(prompts[.geminiLive]!.contains("قواعد اللغة"))
+        // Architecture-specific contracts (zero hardcoded Arabic!)
+        #expect(prompts[.geminiLive]!.contains("LANGUAGE LOCK (STRICT ENGLISH"))
         #expect(prompts[.geminiLive]!.contains("[Screen #N]"))
         #expect(prompts[.geminiLive]!.contains("STALE SCREEN"))
         #expect(prompts[.openaiRealtime]!.contains("# Role & Objective"))
@@ -125,6 +125,12 @@ struct ModelPromptsTests {
         #expect(prompts[.geminiFlash]!.contains("NEVER wrap in ``` markdown fences"))
         #expect(prompts[.claude]!.contains("<output_contract>"))
         #expect(prompts[.claude]!.contains("Reply with the single word: ready"))
+
+        // Zero hardcoded Arabic script in any prompt or Live tool description
+        for (profile, prompt) in prompts {
+            #expect(!Words.hasArabic(prompt), "iOS prompt \(profile) should not contain hardcoded Arabic")
+        }
+        #expect(!Words.hasArabic(ModelPrompts.listAppsDescription))
 
         // Zero Android-only verb leakage in any iOS prompt or Live tool description
         let androidOnly = ["playstore", "read_notifs", "volume up", "point #N", "App Drawer"]
@@ -138,19 +144,26 @@ struct ModelPromptsTests {
         }
     }
 
-    @Test("Language locks and quietAfterActions toggle work across all profiles")
+    @Test("Language locks support any language (en, ar, es, fr, auto) and quietAfterActions toggle")
     func languageAndQuietToggles() {
         for profile in ModelPromptProfile.allCases {
-            let ar = ModelPrompts.systemPrompt(for: profile, languageMode: "ar", quietAfterActions: true)
             let en = ModelPrompts.systemPrompt(for: profile, languageMode: "en", quietAfterActions: true)
+            let ar = ModelPrompts.systemPrompt(for: profile, languageMode: "ar", quietAfterActions: true)
+            let es = ModelPrompts.systemPrompt(for: profile, languageMode: "es", quietAfterActions: true)
+            let fr = ModelPrompts.systemPrompt(for: profile, languageMode: "fr", quietAfterActions: true)
             let auto = ModelPrompts.systemPrompt(for: profile, languageMode: "auto", quietAfterActions: true)
-            #expect(ar != en)
-            #expect(en != auto)
-            #expect(ar != auto)
+            #expect(Set([en, ar, es, fr, auto]).count == 5)
+            #expect(es.localizedCaseInsensitiveContains("Spanish"))
+            #expect(fr.localizedCaseInsensitiveContains("French"))
+            #expect(ar.localizedCaseInsensitiveContains("Arabic"))
         }
+        #expect(VoiceLanguages.iso639Code(for: "es-MX") == "es")
+        #expect(VoiceLanguages.bcp47Locale(for: "es") == "es-ES")
+        #expect(VoiceLanguages.iso639Code(for: "auto") == nil)
+        #expect(VoiceLanguages.normalize(nil) == "en")
         for live in [ModelPromptProfile.geminiLive, .openaiRealtime] {
-            let quiet = ModelPrompts.systemPrompt(for: live, languageMode: "ar", quietAfterActions: true)
-            let talk = ModelPrompts.systemPrompt(for: live, languageMode: "ar", quietAfterActions: false)
+            let quiet = ModelPrompts.systemPrompt(for: live, languageMode: "en", quietAfterActions: true)
+            let talk = ModelPrompts.systemPrompt(for: live, languageMode: "en", quietAfterActions: false)
             #expect(quiet != talk)
             #expect(quiet.contains("ZERO"))
             #expect(talk.contains("ONE"))

@@ -22,9 +22,14 @@ class StartTile : TileService() {
 
     private fun refresh() {
         val tile = qsTile ?: return
+        val res = Strings.of(this, Prefs(this))
         val on = AgentService.instance?.sessionOn == true
         tile.state = if (on) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
-        tile.subtitle = if (AgentService.instance == null) "Set up" else if (on) "Active" else "Tap to talk"
+        tile.subtitle = when {
+            AgentService.instance == null -> res.getString(R.string.tile_set_up)
+            on -> res.getString(R.string.tile_active)
+            else -> res.getString(R.string.tile_tap_to_talk)
+        }
         tile.updateTile()
     }
 }

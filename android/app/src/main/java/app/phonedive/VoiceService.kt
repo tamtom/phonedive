@@ -19,16 +19,19 @@ class VoiceService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
+        val res = Strings.of(this, Prefs(this))
         val nm = getSystemService(NotificationManager::class.java)
-        nm.createNotificationChannel(NotificationChannel(CHANNEL, "PhoneDive session", NotificationManager.IMPORTANCE_LOW))
+        nm.createNotificationChannel(
+            NotificationChannel(CHANNEL, res.getString(R.string.notif_channel_session), NotificationManager.IMPORTANCE_LOW)
+        )
         val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
         val end = PendingIntent.getService(this, 1, Intent(this, VoiceService::class.java).setAction(ACTION_END), PendingIntent.FLAG_IMMUTABLE)
         val notification = Notification.Builder(this, CHANNEL)
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
-            .setContentTitle("PhoneDive is listening")
-            .setContentText("Talk to it at any time. Tap End to stop.")
+            .setContentTitle(res.getString(R.string.notif_listening_title))
+            .setContentText(res.getString(R.string.notif_listening_text))
             .setContentIntent(open)
-            .addAction(Notification.Action.Builder(null, "End", end).build())
+            .addAction(Notification.Action.Builder(null, res.getString(R.string.notif_action_end), end).build())
             .setOngoing(true)
             .build()
         // Without the microphone permission, Android refuses a microphone service and the app crashed.

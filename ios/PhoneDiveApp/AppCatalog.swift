@@ -658,7 +658,7 @@ final class PairedLauncher {
         defer {
             if pendingID == id { cancel() }
         }
-        let deadline = ContinuousClock.now.advanced(by: .milliseconds(3500))
+        let deadline = ContinuousClock.now.advanced(by: .milliseconds(2500))
         while pendingID == id {
             if Task.isCancelled { return (false, "cancelled") }
             switch phonedive_launch_poll(id, false) {
@@ -821,6 +821,8 @@ enum Teleport {
     @MainActor
     static func openURL(_ raw: String) async -> Bool {
         guard let url = URL(string: raw) else { return false }
+        // iOS opens a link only for the app in front. PhoneDive is in the background during most tasks.
+        guard UIApplication.shared.applicationState == .active else { return false }
         guard let confirm = confirmOpenPrompt else {
             return await UIApplication.shared.open(url, options: [:])
         }
@@ -883,7 +885,11 @@ enum Teleport {
             if await openURL("itms-apps://search.itunes.apple.com/WebObjects/MZSearch.woa/wa/search?media=software&term=\(enc(q))") {
                 return (true, "searched App Store for \(q)")
             }
-            return await launcher.launch(bundleID: "com.apple.AppStore")
+            let launched = await launcher.launch(bundleID: "com.apple.AppStore")
+            if launched.ok {
+                return (true, "opened the App Store. The search link does not work from the background: tap the Search tab, then type \"\(q)\"")
+            }
+            return (false, "the App Store search link works only while PhoneDive is in front. Do this instead: open \"App Store\", tap the Search tab, type \"\(q)\", enter")
         case "websearch":
             let q = cmd.text ?? ""
             let ok = await openURL("https://www.google.com/search?q=\(enc(q))")

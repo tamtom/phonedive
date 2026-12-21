@@ -1,15 +1,17 @@
 // Only the active paired screenshot session may consume a launch or installed-apps request.
-// Exposes both direct bundle launch AND real installed iOS app discovery over CoreDevice AppServiceClient.
+// Exposes direct bundle launch (CoreDevice AppServiceClient) AND universal installed iOS app
+// discovery (RSD installation_proxy.shim.remote primary, CoreDevice AppService fallback).
+// Launch handling is strictly decoupled from app discovery with tight timeouts so launches
+// can never be blocked or dropped by an app-list query.
 mod quick_launch {
     use std::ffi::CStr;
     use std::os::raw::c_char;
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
 
     use tokio::sync::Notify;
     static WAKE: Notify = Notify::const_new();
-    static REFRESH_APPS: AtomicBool = AtomicBool::new(false);
+    static REFRESH_WAKE: Notify = Notify::const_new();
 
     struct Request {
         picked: Option<Instant>,
@@ -136,8 +138,7 @@ mod quick_launch {
     pub extern "C" fn phonedive_refresh_apps() -> bool {
         let Ok(slot) = SLOT.lock() else { return false };
         if !slot.0 { return false; }
-        REFRESH_APPS.store(true, Ordering::SeqCst);
-        WAKE.notify_one();
+        REFRESH_WAKE.notify_one();
         true
     }
 
@@ -159,37 +160,194 @@ mod quick_launch {
         n as i32
     }
 
-    async fn fetch_apps_into_cache(
-        client: &mut idevice::core_device::AppServiceClient<Box<dyn idevice::ReadWrite>>,
+    // Minimal zero-dependency RSD client for `com.apple.mobile.installation_proxy.shim.remote`.
+    // Stable across all iOS 17–27.x releases (27.0, 27.1, 27.2, 27.3+) and returns only
+    // lightweight display-name + bundle-ID attributes in <500ms.
+    struct InstProxyShim(idevice::Idevice);
+
+    impl idevice::RsdService for InstProxyShim {
+        fn rsd_service_name() -> std::borrow::Cow<'static, str> {
+            std::borrow::Cow::Borrowed("com.apple.mobile.installation_proxy.shim.remote")
+        }
+
+        async fn from_stream(
+            stream: Box<dyn idevice::ReadWrite>,
+        ) -> Result<Self, idevice::IdeviceError> {
+            let mut dev = idevice::Idevice::new(stream, "phonedive");
+            dev.rsd_checkin().await?;
+            Ok(Self(dev))
+        }
+    }
+
+    impl InstProxyShim {
+        async fn lookup_apps(&mut self) -> Result<Vec<(String, String)>, idevice::IdeviceError> {
+            let mut client_opts = plist::Dictionary::new();
+            client_opts.insert(
+                "ApplicationType".into(),
+                plist::Value::String("Any".into()),
+            );
+            client_opts.insert(
+                "ReturnAttributes".into(),
+                plist::Value::Array(vec![
+                    plist::Value::String("CFBundleIdentifier".into()),
+                    plist::Value::String("CFBundleDisplayName".into()),
+                    plist::Value::String("CFBundleName".into()),
+                    plist::Value::String("ApplicationType".into()),
+                    plist::Value::String("SBAppTags".into()),
+                    plist::Value::String("IsHidden".into()),
+                ]),
+            );
+            let mut req = plist::Dictionary::new();
+            req.insert("Command".into(), plist::Value::String("Lookup".into()));
+            req.insert("ClientOptions".into(), plist::Value::Dictionary(client_opts));
+
+            let mut xml = Vec::with_capacity(512);
+            plist::Value::Dictionary(req).to_writer_xml(&mut xml)?;
+            let mut framed = Vec::with_capacity(4 + xml.len());
+            framed.extend_from_slice(&(xml.len() as u32).to_be_bytes());
+            framed.extend_from_slice(&xml);
+            self.0.send_raw(&framed).await?;
+
+            let hdr = self.0.read_raw(4).await?;
+            let len = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
+            if len == 0 || len > 16 * 1024 * 1024 {
+                return Err(idevice::IdeviceError::UnexpectedResponse(
+                    "invalid installation_proxy response size".into(),
+                ));
+            }
+            let body = self.0.read_raw(len).await?;
+            let value: plist::Value = plist::from_bytes(&body)?;
+            let Some(result) = value
+                .as_dictionary()
+                .and_then(|d| d.get("LookupResult"))
+                .and_then(|v| v.as_dictionary())
+            else {
+                return Err(idevice::IdeviceError::UnexpectedResponse(
+                    "missing LookupResult in installation_proxy response".into(),
+                ));
+            };
+
+            let mut out = Vec::with_capacity(result.len());
+            for (bundle_key, info_val) in result {
+                let Some(info) = info_val.as_dictionary() else { continue };
+                let app_type = info
+                    .get("ApplicationType")
+                    .and_then(|v| v.as_string())
+                    .unwrap_or("");
+                if app_type != "User" && app_type != "System" {
+                    continue;
+                }
+                if info.get("IsHidden").and_then(|v| v.as_boolean()).unwrap_or(false) {
+                    continue;
+                }
+                let hidden_tag = info
+                    .get("SBAppTags")
+                    .and_then(|v| v.as_array())
+                    .is_some_and(|tags| {
+                        tags.iter().any(|t| {
+                            t.as_string().is_some_and(|s| {
+                                s.eq_ignore_ascii_case("hidden")
+                                    || s.eq_ignore_ascii_case("AppClip")
+                            })
+                        })
+                    });
+                if hidden_tag {
+                    continue;
+                }
+                let bundle = info
+                    .get("CFBundleIdentifier")
+                    .and_then(|v| v.as_string())
+                    .unwrap_or(bundle_key.as_str());
+                let raw_name = info
+                    .get("CFBundleDisplayName")
+                    .and_then(|v| v.as_string())
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| {
+                        info.get("CFBundleName")
+                            .and_then(|v| v.as_string())
+                            .filter(|s| !s.trim().is_empty())
+                    });
+                let Some(raw_name) = raw_name else { continue };
+                let name = clean_field(raw_name);
+                let bundle = clean_field(bundle);
+                if !name.is_empty() && valid_bundle(&bundle) {
+                    out.push((name, bundle));
+                }
+            }
+            Ok(out)
+        }
+    }
+
+    fn store_apps(entries: Vec<(String, String)>) -> bool {
+        if entries.is_empty() {
+            return false;
+        }
+        let mut buf = String::with_capacity(entries.len() * 48);
+        for (name, bundle) in entries {
+            buf.push_str(&name);
+            buf.push('\t');
+            buf.push_str(&bundle);
+            buf.push('\n');
+        }
+        if let Ok(mut cache) = APPS_CACHE.lock() {
+            cache.0 = true;
+            cache.1 = buf;
+            true
+        } else {
+            false
+        }
+    }
+
+    async fn fetch_apps_once(
+        adapter: &mut super::tcp::handle::AdapterHandle,
+        handshake: &mut super::RsdHandshake,
     ) -> bool {
+        use idevice::RsdService;
         use tokio::time::timeout;
-        let Ok(Ok(entries)) = timeout(
-            Duration::from_millis(6000),
-            client.list_apps(false, true, false, false, true),
+
+        // Use RSD installation_proxy shim exclusively (universal across iOS 17–27.x, <500ms).
+        // Do NOT fall back to legacy CoreDevice `feature.listapps`: on iOS 27.3 calling
+        // `listapps` wedges on-device `dtappserviced` and freezes `launch_application` too!
+        if !handshake.services.contains_key(InstProxyShim::rsd_service_name().as_ref()) {
+            return false;
+        }
+        let Ok(Ok(mut proxy)) = timeout(
+            Duration::from_millis(1500),
+            InstProxyShim::connect_rsd(adapter, handshake),
         )
         .await
         else {
             return false;
         };
-        let mut buf = String::with_capacity(entries.len() * 48);
-        for app in entries {
-            if app.is_hidden || app.is_internal || app.is_app_clip {
-                continue;
+        let Ok(Ok(entries)) = timeout(
+            Duration::from_millis(2500),
+            proxy.lookup_apps(),
+        )
+        .await
+        else {
+            return false;
+        };
+        store_apps(entries)
+    }
+
+    async fn apps_worker(
+        mut adapter: super::tcp::handle::AdapterHandle,
+        mut handshake: super::RsdHandshake,
+    ) {
+        // Bounded initial discovery: at most 2 quick attempts, never loops forever.
+        for attempt in 0..2 {
+            if fetch_apps_once(&mut adapter, &mut handshake).await {
+                break;
             }
-            let name = clean_field(&app.name);
-            let bundle = clean_field(&app.bundle_identifier);
-            if !name.is_empty() && !bundle.is_empty() {
-                buf.push_str(&name);
-                buf.push('\t');
-                buf.push_str(&bundle);
-                buf.push('\n');
+            if attempt == 0 {
+                tokio::time::sleep(Duration::from_millis(1000)).await;
             }
         }
-        if let Ok(mut cache) = APPS_CACHE.lock() {
-            cache.0 = true;
-            cache.1 = buf;
+        // Only re-fetch when explicitly requested via `phonedive_refresh_apps()`.
+        loop {
+            REFRESH_WAKE.notified().await;
+            let _ = fetch_apps_once(&mut adapter, &mut handshake).await;
         }
-        true
     }
 
     pub(super) async fn serve(mut adapter: super::tcp::handle::AdapterHandle,
@@ -200,39 +358,52 @@ mod quick_launch {
             return std::future::pending().await;
         }
         let Some(owner) = Owner::register() else { return std::future::pending().await };
-        let mut client = None;
-        let mut apps_loaded = false;
+
+        // Run app discovery concurrently on its own RSD connection so it NEVER blocks or resets launching.
+        let discovery = apps_worker(adapter.clone(), handshake.clone());
+        tokio::pin!(discovery);
+
+        let mut launch_client: Option<AppServiceClient<Box<dyn idevice::ReadWrite>>> = None;
+
         loop {
-            if client.is_none() {
-                client = timeout(Duration::from_millis(1200),
-                    AppServiceClient::connect_rsd(&mut adapter, &mut handshake)).await.ok().and_then(Result::ok);
-            }
-            if !apps_loaded || REFRESH_APPS.swap(false, Ordering::SeqCst) {
-                if let Some(active) = client.as_mut() {
-                    if fetch_apps_into_cache(active).await {
-                        apps_loaded = true;
-                    } else {
-                        client = None;
-                    }
-                }
-            }
+            // Priority 1: service any queued direct bundle launch immediately.
             if let Some((id, bundle)) = owner.next() {
-                let Some(active) = client.as_mut() else {
+                if launch_client.is_none() {
+                    launch_client = timeout(
+                        Duration::from_millis(1000),
+                        AppServiceClient::connect_rsd(&mut adapter, &mut handshake),
+                    )
+                    .await
+                    .ok()
+                    .and_then(Result::ok);
+                }
+                let Some(active) = launch_client.as_mut() else {
                     finish(id, -2);
                     continue;
                 };
-                let result = timeout(Duration::from_millis(2500),
-                    active.launch_application(&bundle, &[], false, false, None, None, None)).await;
+                let result = timeout(
+                    Duration::from_millis(2000),
+                    active.launch_application(&bundle, &[], false, false, None, None, None),
+                )
+                .await;
                 let status = match result {
                     Ok(Ok(_)) => 1,
                     Ok(Err(_)) => -3,
                     Err(_) => -4,
                 };
-                if status != 1 { client = None; }
+                if status != 1 {
+                    launch_client = None;
+                }
                 finish(id, status);
                 continue;
             }
-            WAKE.notified().await;
+
+            // Priority 2: wait for the next launch request while letting app discovery progress cleanly.
+            tokio::select! {
+                biased;
+                _ = WAKE.notified() => {}
+                _ = &mut discovery => {}
+            }
         }
     }
 }

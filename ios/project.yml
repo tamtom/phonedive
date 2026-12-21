@@ -1,5 +1,6 @@
 name: PhoneDive
 options:
+  developmentLanguage: en
   deploymentTarget:
     iOS: "27.0"
 settings:
@@ -71,6 +72,7 @@ targets:
     sources:
       - path: PhoneDiveActivity
       - path: PhoneDiveShared
+      - path: PhoneDiveApp/Resources
     configFiles:
       Debug: Config/Project.xcconfig
       Release: Config/Project.xcconfig
@@ -88,6 +90,9 @@ targets:
     platform: iOS
     sources:
       - path: PhoneDiveApp
+        excludes:
+          - Resources
+      - path: PhoneDiveApp/Resources
       - path: PhoneDiveShared
       - path: Runtime/Sources/PhoneProbeRouting
       - path: THIRD_PARTY_NOTICES.md
@@ -139,6 +144,7 @@ targets:
         CODE_SIGN_STYLE: Automatic
         TARGETED_DEVICE_FAMILY: "1"
         SUPPORTS_MACCATALYST: NO
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
 schemes:
   PhoneDive:
     build:

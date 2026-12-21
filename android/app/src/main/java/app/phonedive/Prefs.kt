@@ -79,6 +79,12 @@ class Prefs(context: Context) {
     var claudeEffort: String get() = str("claude_effort", "low"); set(v) = put("claude_effort", v)
     var bridgeUrl: String get() = str("bridge_url", "http://127.0.0.1:8765"); set(v) = put("bridge_url", v)
 
+    // ---- App UI Language ----
+    // "en" (English, default) | "ar" (Arabic)
+    var appLanguage: String
+        get() = Strings.normalize(sp.getString("app_language", Strings.LANG_EN))
+        set(v) = put("app_language", Strings.normalize(v))
+
     // ---- Speaking & Voice UX ----
     // "smart" (Tap/Hold PTT + 8s follow-up, mic OFF at rest) | "live" (Skydive Hands-Free) | "type" (Silent)
     var micMode: String
@@ -86,11 +92,13 @@ class Prefs(context: Context) {
         set(v) = put("mic_mode", v)
     var followUpSeconds: Int get() = int("follow_up_sec", 8); set(v) = put("follow_up_sec", v.coerceIn(0, 30))
     var volumePtt: Boolean get() = bool("volume_ptt", true); set(v) = put("volume_ptt", v)
-    var languages: String get() = str("languages", "ar-JO,en-US"); set(v) = put("languages", v)
-    /** Strict language mode: "ar" (Arabic only, default for Arabic demos), "en" (English only), or "auto" (no mixing). */
-    var languageMode: String get() = str("language_mode", "ar"); set(v) = put("language_mode", v)
+    var languages: String get() = str("languages", "en-US,ar-JO"); set(v) = put("languages", v)
+    /** Strict spoken/audio-input & reply language mode: "en" (default), "auto", or any preset/custom BCP-47 code. */
+    var languageMode: String
+        get() = VoiceLanguages.normalize(sp.getString("language_mode", VoiceLanguages.DEFAULT_CODE))
+        set(v) = put("language_mode", VoiceLanguages.normalize(v))
     val language get() = languageList.first()
-    val languageList get() = languages.split(',').map { it.trim() }.filter { it.isNotEmpty() }.ifEmpty { listOf("ar-JO", "en-US") }
+    val languageList get() = languages.split(',').map { it.trim() }.filter { it.isNotEmpty() }.ifEmpty { listOf("en-US", "ar-JO") }
     var onDeviceSpeech: Boolean get() = bool("on_device_speech", true); set(v) = put("on_device_speech", v)
     /** Speech-to-text: "gemini" (Arabic + English; falls back to Android with no key or no network) | "android". */
     var sttEngine: String get() = str("stt_engine", "gemini"); set(v) = put("stt_engine", v)
@@ -122,6 +130,11 @@ class Prefs(context: Context) {
     var resumeUntil: Long get() = long("resume_until", 0L); set(v) = put("resume_until", v)
     /** Hides the 1-time post-setup Quick Settings Tile / Power Button shortcut tip once dismissed. */
     var dismissedShortcutTip: Boolean get() = bool("dismissed_shortcut_tip", false); set(v) = put("dismissed_shortcut_tip", v)
+    var dismissedBatteryTip: Boolean get() = bool("dismissed_battery_tip", false); set(v) = put("dismissed_battery_tip", v)
+    /** The time when the setup sent the user to the Accessibility settings. 0 = not waiting. */
+    var accessSetupAt: Long
+        get() = sp.getLong("access_setup_at", 0L)
+        set(v) { sp.edit().putLong("access_setup_at", v).apply() }
 
     // ---- Official ChatGPT Sign-In (SIWC) Registration Metadata ----
     var chatGptHostId: String

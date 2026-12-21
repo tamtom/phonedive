@@ -1,0 +1,290 @@
+<resources>
+    <string name="app_name">PhoneDive</string>
+    <string name="service_name">تحكم PhoneDive</string>
+    <string name="service_description">يسمح لتطبيق PhoneDive بقراءة الشاشة والتقاط نوافذ التطبيقات والنقر والسحب والتمرير والكتابة عندما تطلب ذلك. لا يعمل شيء حتى تقوم بتشغيل PhoneDive.</string>
+    <string name="notif_service_name">ذاكرة PhoneDive</string>
+    <string name="text_action_label">اسأل PhoneDive</string>
+
+    <!-- Status & Header -->
+    <string name="status_active">نشط</string>
+    <string name="status_ready">جاهز</string>
+    <string name="status_setup">إعداد</string>
+    <string name="action_done">تم</string>
+    <string name="action_back_cockpit">العودة للرئيسية →</string>
+
+    <!-- Hero & Quick Run -->
+    <string name="btn_start_diving">ابدأ التحكم</string>
+    <string name="btn_stop_session">إيقاف الجلسة</string>
+    <string name="btn_enable_controls">تفعيل التحكم</string>
+    <string name="hint_quick_command">اسأل أو اكتب أمراً…</string>
+    <string name="btn_run">تشغيل</string>
+    <string name="toast_enable_controls_first">فعّل خدمة التحكم أولاً</string>
+    <string name="toast_enable_accessibility_first">فعّل إمكانية الوصول أولاً</string>
+
+    <!-- Setup Wizard -->
+    <string name="setup_title">إعداد PhoneDive</string>
+    <string name="setup_step_of">الخطوة %1$d من %2$d</string>
+    <string name="setup_step_mic">السماح بالميكروفون</string>
+    <string name="setup_step_ai">ربط نموذج ذكاء اصطناعي</string>
+    <string name="setup_step_access">تفعيل التحكم بالهاتف</string>
+    <string name="setup_mic_desc">يستمع PhoneDive لأوامرك الصوتية.</string>
+    <string name="setup_mic_blocked_desc">الميكروفون متوقف لتطبيق PhoneDive. فعّله من إعدادات التطبيق.</string>
+    <string name="btn_allow_mic">السماح بالميكروفون</string>
+    <string name="btn_open_app_settings">فتح إعدادات التطبيق</string>
+    <string name="link_type_instead">اكتب الأوامر بدلاً من الصوت</string>
+    <string name="setup_ai_desc">يقرأ نموذج الذكاء الاصطناعي الشاشة ويحدد كل نقرة.</string>
+    <string name="btn_signin_chatgpt">تسجيل الدخول عبر ChatGPT</string>
+    <string name="toast_opening_chatgpt">جاري فتح تسجيل دخول ChatGPT…</string>
+    <string name="hint_paste_gemini_key">الصق مفتاح Gemini API</string>
+    <string name="btn_save">حفظ</string>
+    <string name="link_get_free_gemini_key">احصل على مفتاح مجاني من Google AI Studio ↗</string>
+    <string name="link_use_free_gemini_key">استخدم مفتاح Gemini مجاني بدلاً من ذلك</string>
+    <string name="setup_access_desc">عندها سيتمكن PhoneDive من قراءة الشاشة والنقر نيابةً عنك.\n\n1. اضغط على الزر أدناه.\n2. اختر «تحكم PhoneDive».\n3. فعّل المفتاح وسيعود PhoneDive تلقائياً.</string>
+    <string name="btn_open_accessibility">فتح إعدادات إمكانية الوصول</string>
+    <string name="setup_restricted_desc">يقوم أندرويد بقفل هذا الخيار للتطبيقات المثبتة خارج متجر Google Play. افتح معلومات التطبيق، اضغط ⋮ في الأعلى، ثم اختر السماح بالإعدادات المقيدة.</string>
+    <string name="link_open_app_info">فتح معلومات التطبيق</string>
+    <string name="link_switch_grey">هل المفتاح معطّل (رمادي)؟</string>
+
+    <!-- Battery & Shortcut Tips -->
+    <string name="battery_tip_title">أبقِ PhoneDive يعمل في الخلفية</string>
+    <string name="battery_tip_desc">بعض الهواتف توقف التطبيقات في الخلفية لتوفير البطارية. اسمح باستخدام البطارية دون قيود لمنع ذلك.</string>
+    <string name="btn_allow">سماح</string>
+    <string name="btn_not_now">ليس الآن</string>
+    <string name="shortcut_tip_title">ابدأ بضغطة واحدة من أي مكان</string>
+    <string name="shortcut_tip_desc">أضف زر PhoneDive إلى الإعدادات السريعة (اسحب شريط الإشعارات ← تعديل) أو فعّله كمساعد افتراضي.</string>
+
+    <!-- Starter Chips -->
+    <string name="section_try_saying">جرّب أن تقول أو اضغط</string>
+    <string name="starter_open_youtube">افتح يوتيوب</string>
+    <string name="starter_battery">كم البطارية؟</string>
+    <string name="starter_open_settings">افتح الإعدادات</string>
+    <string name="starter_open_whatsapp">افتح واتساب</string>
+
+    <!-- Settings Sections -->
+    <string name="section_app_language">لغة التطبيق</string>
+    <string name="label_app_language">لغة الواجهة</string>
+    <string name="hint_app_language_en">واجهة التطبيق بالإنجليزية (الافتراضي).</string>
+    <string name="hint_app_language_ar">واجهة التطبيق بالعربية مع اتجاه من اليمين إلى اليسار.</string>
+    <string name="lang_english">English</string>
+    <string name="lang_arabic">العربية</string>
+    <string name="lang_auto">تلقائي</string>
+    <string name="section_model">النموذج</string>
+    <string name="section_voice">الصوت</string>
+    <string name="section_required_access">الصلاحيات الأساسية والاستمرارية</string>
+    <string name="section_optional_shortcuts">اختصارات اختيارية</string>
+    <string name="advanced_toggle_closed">الروتينات والملاحظات والخيارات ▾</string>
+    <string name="advanced_toggle_open">الروتينات والملاحظات والخيارات ▴</string>
+
+    <!-- Providers -->
+    <string name="provider_tag_free_voice_vision">مجاني · صوت ورؤية</string>
+    <string name="provider_tag_voice_vision">صوت ورؤية</string>
+    <string name="provider_tag_api_key">مفتاح API</string>
+    <string name="provider_tag_connected">متصل</string>
+    <string name="provider_tag_your_plan">خطتك</string>
+    <string name="provider_tag_ready">جاهز</string>
+    <string name="provider_tag_free_api">API مجاني</string>
+    <string name="provider_tag_local_bridge">جسر محلي</string>
+    <string name="openai_rt_desc">واجهة OpenAI Realtime الرسمية · صوت فوري 24 kHz + شاشة حية + أدوات</string>
+    <string name="hint_key_saved_update">تم حفظ المفتاح · الصق للتحديث</string>
+    <string name="hint_key_saved">تم حفظ المفتاح</string>
+    <string name="hint_openai_key">مفتاح OpenAI API (sk-…)</string>
+    <string name="hint_gemini_key">مفتاح AI Studio (AIza…)</string>
+    <string name="hint_deepseek_key">مفتاح DeepSeek (sk-…)</string>
+    <string name="toast_openai_key_saved">تم حفظ مفتاح OpenAI</string>
+    <string name="toast_gemini_key_saved">تم حفظ مفتاح Gemini</string>
+    <string name="toast_deepseek_key_saved">تم حفظ مفتاح DeepSeek</string>
+    <string name="toast_saved">تم الحفظ</string>
+    <string name="btn_sign_out">تسجيل الخروج</string>
+    <string name="gemini_live_model_1_desc">أحدث نموذج Live · مجاناً: 20 اتصالاً يومياً</string>
+    <string name="gemini_live_model_4_desc">مجاني: بدون حد يومي محدد</string>
+    <string name="gemini_live_model_custom_desc">نموذج Live مخصص</string>
+    <string name="hint_claude_model">النموذج (sonnet)</string>
+    <string name="hint_claude_effort">الجهد (low)</string>
+    <string name="hint_bridge_url">رابط الجسر</string>
+
+    <!-- Thinking & ChatGPT Pickers -->
+    <string name="label_thinking">التفكير</string>
+    <string name="thinking_auto">تكيّفي</string>
+    <string name="thinking_off">إيقاف</string>
+    <string name="thinking_low">منخفض دائماً</string>
+    <string name="thinking_hint_off">التفكير معطّل دائماً لأقل زمن استجابة في كل خطوة.</string>
+    <string name="thinking_hint_low">تفكير خفيف في كل خطوة (أبطأ قليلاً وأذكى على الشاشات المعقدة).</string>
+    <string name="thinking_hint_auto">سرعة فورية للنقرات العادية، ويفعّل التفكير تلقائياً عند التعثر أو تعدد الخطوات.</string>
+    <string name="label_model">النموذج</string>
+    <string name="option_other_model">نموذج آخر…</string>
+    <string name="dialog_chatgpt_model_title">نموذج ChatGPT</string>
+    <string name="btn_cancel">إلغاء</string>
+    <string name="hint_no_model_list_refresh">لا توجد قائمة نماذج بعد. اضغط تحديث القائمة.</string>
+    <string name="hint_signin_model_list">سجّل الدخول لتحميل قائمة النماذج.</string>
+    <string name="hint_model_not_in_list">هذا النموذج غير موجود في قائمتك.</string>
+    <string name="label_reasoning">مستوى التفكير</string>
+    <string name="dialog_reasoning_title">مستوى التفكير</string>
+    <string name="hint_reasoning_slower">المستويات الأعلى تفكر لوقت أطول فتستغرق كل خطوة وقتاً أكبر.</string>
+    <string name="btn_refresh_list">تحديث القائمة</string>
+    <string name="btn_refreshing">جاري التحديث…</string>
+    <string name="toast_models_count">%1$d نموذج</string>
+    <string name="dialog_other_model_title">نموذج آخر</string>
+    <string name="hint_custom_model_id">معرّف النموذج، مثلاً gpt-6.1-terra</string>
+    <string name="btn_use">استخدام</string>
+    <string name="effort_xhigh">عالي جداً</string>
+    <string name="effort_high">عالي</string>
+    <string name="effort_medium">متوسط</string>
+    <string name="effort_low">منخفض</string>
+    <string name="effort_minimal">أدنى</string>
+    <string name="effort_none">بدون</string>
+
+    <!-- Voice & Speech -->
+    <string name="label_listening">الاستماع</string>
+    <string name="mic_smart">ذكي</string>
+    <string name="mic_smart_full">ضغط ذكي</string>
+    <string name="mic_wake">Hey Jarvis</string>
+    <string name="mic_live">مباشر</string>
+    <string name="mic_live_full">استماع مستمر</string>
+    <string name="mic_type">كتابة</string>
+    <string name="mic_type_full">كتابة فقط</string>
+    <string name="mic_hint_wake">كلمة تنبيه محلية \"Hey Jarvis\" · بدون إرسال صوت حتى النداء</string>
+    <string name="mic_hint_live">استماع مستمر مع عزل الضوضاء</string>
+    <string name="mic_hint_type">الميكروفون مكتوم · اضغط الكرة للكتابة</string>
+    <string name="mic_hint_smart">الميكروفون متوقف عند الراحة · اضغط الكرة أو استمر بزر خفض الصوت</string>
+    <string name="label_voice_language">لغة الصوت والذكاء الاصطناعي</string>
+    <string name="lang_hint_locked_fmt">%1$s فقط · تبقى الردود بلغة %1$s حتى عند ذكر أسماء تطبيقات بلغة أخرى</string>
+    <string name="lang_hint_auto">يكتشف أي لغة تلقائياً لكل جملة بدون خلط اللغات في نفس الرد</string>
+    <string name="dialog_voice_language_title">لغة الصوت والذكاء الاصطناعي</string>
+    <string name="option_other_language">لغة أخرى…</string>
+    <string name="dialog_other_language_title">رمز لغة مخصص</string>
+    <string name="hint_custom_language_code">رمز BCP-47 أو ISO (مثل es أو fr-CA أو sv)</string>
+    <string name="label_pause_sentence">مدة الصمت لإنهاء الجملة</string>
+    <string name="pause_seconds_fmt">%1$.1f ث</string>
+    <string name="pause_hint_no_key">يُستخدم التعرف الصوتي للنظام. أضف مفتاح Gemini لدعم متعدد اللغات وتخصيص مدة الصمت.</string>
+    <string name="pause_hint_android_fallback">صوت Gemini غير متاح حالياً. يُستخدم صوت النظام.</string>
+    <string name="pause_hint_gemini">صوت Gemini · متعدد اللغات · المدة الأطول تتيح لك التوقف للتفكير</string>
+    <string name="label_spoken_replies">الردود الصوتية</string>
+    <string name="tts_off">إيقاف</string>
+    <string name="tts_gemini">Gemini</string>
+    <string name="tts_system">النظام</string>
+    <string name="link_offline_voice">تنزيل محرك صوت محلي (Sherpa-ONNX) ↗</string>
+    <string name="switch_volume_ptt">الضغط للتحدث بزر خفض الصوت</string>
+    <string name="switch_quiet_after_actions">هدوء بعد تنفيذ الأوامر</string>
+    <string name="hint_quiet_after_actions">مفعّل: يتحدث Live فقط عند طرح سؤال. معطّل: قد يقول جملة قصيرة بعد التنفيذ.</string>
+
+    <!-- Permissions, Capabilities, Routines & Notes -->
+    <string name="perm_accessibility">تحكم إمكانية الوصول</string>
+    <string name="perm_microphone">الميكروفون</string>
+    <string name="perm_battery">بطارية غير مقيدة (للبقاء نشطاً)</string>
+    <string name="perm_assistant">المساعد الافتراضي (زر الطاقة)</string>
+    <string name="perm_notifications">الوصول للإشعارات (رموز التحقق)</string>
+    <string name="status_on">مفعّل</string>
+    <string name="btn_enable">تفعيل</string>
+    <string name="cap_teleport">الانتقال السريع للتطبيقات</string>
+    <string name="cap_som">رؤية 960px + ترقيم العناصر</string>
+    <string name="cap_macro">إعادة تشغيل الروتينات</string>
+    <string name="cap_brain">الإشعارات والحافظة</string>
+    <string name="hint_speech_languages">لغات النطق (en-US,ar-JO)</string>
+    <string name="label_routines">الروتينات</string>
+    <string name="hint_name">الاسم</string>
+    <string name="btn_record">تسجيل</string>
+    <string name="routine_default_name">روتين %1$d</string>
+    <string name="empty_routines">لا توجد روتينات بعد</string>
+    <string name="label_app_notes">ملاحظات التطبيقات</string>
+    <string name="hint_app_or_global">اسم التطبيق أو global</string>
+    <string name="hint_note">الملاحظة</string>
+    <string name="btn_add">إضافة</string>
+    <string name="empty_notes">لا توجد ملاحظات بعد</string>
+
+    <!-- Overlay & Agent States -->
+    <string name="state_listening">استماع</string>
+    <string name="state_follow_up">متابعة</string>
+    <string name="state_processing">معالجة</string>
+    <string name="state_thinking">تفكير</string>
+    <string name="state_acting">تنفيذ</string>
+    <string name="state_confirm">تأكيد</string>
+    <string name="state_recording">تسجيل</string>
+    <string name="state_done">تم</string>
+    <string name="btn_copy">نسخ</string>
+    <string name="toast_copied">تم النسخ</string>
+    <string name="btn_speak">نطق</string>
+    <string name="hint_follow_up">متابعة…</string>
+    <string name="btn_send">إرسال</string>
+    <string name="overlay_mode_smart">الوضع: ذكي</string>
+    <string name="overlay_mode_wake">الوضع: Hey Jarvis</string>
+    <string name="overlay_mode_live">الوضع: مباشر</string>
+    <string name="overlay_mode_type">الوضع: كتابة</string>
+    <string name="overlay_chip_smart">ذكي</string>
+    <string name="overlay_chip_wake">Jarvis</string>
+    <string name="overlay_chip_live">مباشر</string>
+    <string name="overlay_chip_type">كتابة</string>
+    <string name="hint_type_command">اكتب أمراً…</string>
+    <string name="confirm_say_yes_no">قل «نعم» أو «لا»</string>
+
+    <!-- Prompts, Confirmations & Runtime Alerts -->
+    <string name="prompt_yes">نعم</string>
+    <string name="prompt_no">لا</string>
+    <string name="prompt_stopped">تم الإيقاف</string>
+    <string name="prompt_cancelled">تم الإلغاء</string>
+    <string name="prompt_paused">بانتظار انتهائك</string>
+    <string name="prompt_error_fmt">خطأ: %1$s</string>
+    <string name="prompt_risky_tap_fmt">تأكيد «%1$s»؟</string>
+    <string name="prompt_confirm_question_fmt">%1$s؟</string>
+    <string name="err_add_openai_key">أضف مفتاح OpenAI في الإعدادات.</string>
+    <string name="err_add_gemini_key">أضف مفتاح Gemini في الإعدادات.</string>
+    <string name="err_signin_chatgpt">سجّل الدخول إلى ChatGPT في الإعدادات.</string>
+    <string name="err_add_deepseek_key">أضف مفتاح DeepSeek في الإعدادات.</string>
+    <string name="macro_saved_fmt">تم حفظ «%1$s» (%2$d خطوات)</string>
+    <string name="macro_cancelled">تم إلغاء التسجيل</string>
+    <string name="macro_detail_fmt">روتين «%1$s»</string>
+    <string name="macro_recording_fmt">بدأ تسجيل «%1$s». اضغط الكرة للحفظ.</string>
+    <string name="risk_system_permission">التحكم بنافذة صلاحيات النظام</string>
+    <string name="risk_enter_password">إدخال كلمة المرور</string>
+    <string name="risk_send_message">إرسال الرسالة</string>
+    <string name="risk_call_fmt">الاتصال بـ %1$s</string>
+    <string name="toast_paused_in_settings">توقفت الخدمة مؤقتاً في الإعدادات وستعود تلقائياً.</string>
+    <string name="toast_turn_on_controls_first">فعّل تحكم PhoneDive أولاً.</string>
+
+    <!-- Action Step Verbs -->
+    <string name="step_tap">ضغط</string>
+    <string name="step_hold">ضغط مطوّل</string>
+    <string name="step_drag">سحب</string>
+    <string name="step_type">كتابة</string>
+    <string name="step_replace">استبدال</string>
+    <string name="step_search">بحث</string>
+    <string name="step_scroll">تمرير</string>
+    <string name="step_wait">انتظار</string>
+    <string name="step_swipe">سحب</string>
+    <string name="step_open">فتح</string>
+    <string name="step_maps">خرائط</string>
+    <string name="step_youtube">يوتيوب</string>
+    <string name="step_store">المتجر</string>
+    <string name="step_whatsapp">واتساب</string>
+    <string name="step_sms">رسالة</string>
+    <string name="step_email">بريد</string>
+    <string name="step_call">اتصال</string>
+    <string name="step_volume">الصوت</string>
+    <string name="step_copy">نسخ</string>
+    <string name="step_hide_keyboard">إخفاء الكيبورد</string>
+    <string name="step_timer">مؤقت</string>
+    <string name="step_alarm">منبه</string>
+    <string name="step_back">رجوع</string>
+    <string name="step_enter">إرسال</string>
+    <string name="step_home">الرئيسية</string>
+    <string name="step_with_target_fmt">%1$s «%2$s»</string>
+
+    <!-- Foreground Notification, Tile, Widget & Voice -->
+    <string name="notif_channel_session">جلسة PhoneDive</string>
+    <string name="notif_listening_title">PhoneDive يستمع</string>
+    <string name="notif_listening_text">تحدث في أي وقت. اضغط إنهاء للإيقاف.</string>
+    <string name="notif_action_end">إنهاء</string>
+    <string name="tile_set_up">إعداد</string>
+    <string name="tile_active">نشط</string>
+    <string name="tile_tap_to_talk">اضغط للتحدث</string>
+    <string name="widget_ask_phonedive">اسأل PhoneDive</string>
+    <string name="voice_gemini_failed">فشل التحويل الصوتي في Gemini. سيتم استخدام صوت النظام مؤقتاً.</string>
+    <string name="voice_mic_missing">صلاحية الميكروفون مفقودة. اسمح بالميكروفون في PhoneDive.</string>
+
+    <!-- Local Tools -->
+    <string name="local_battery_fmt">البطارية %1$d%%</string>
+    <string name="local_battery_charging_fmt">البطارية %1$d%% (قيد الشحن)</string>
+    <string name="local_storage_fmt">المساحة المتاحة %1$.1f GB من %2$.0f GB</string>
+    <string name="local_time_fmt">الساعة الآن %1$s</string>
+    <string name="local_world_time_fmt">الوقت في %1$s: %2$s</string>
+    <string name="text_action_explain_fmt">اشرح أو لخّص هذا النص باختصار: %1$s</string>
+</resources>

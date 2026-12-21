@@ -35,7 +35,7 @@ struct SettleResult: Sendable {
 @Observable
 final class PhoneController {
     let tunnel = CellUseTunnelController(
-        providerBundleIdentifier: (Bundle.main.bundleIdentifier ?? "com.omartamimi.phonedive") + ".tunnel"
+        providerBundleIdentifier: (Bundle.main.bundleIdentifier ?? "app.phonedive") + ".tunnel"
     )
     let launcher = PairedLauncher()
 
@@ -46,13 +46,15 @@ final class PhoneController {
     private(set) var pairingCode: String?
     private(set) var connecting = false
     private(set) var inputReady = false
-    private(set) var statusMessage = "Preparing on-device control…"
+    private(set) var statusMessage = L10n.t("ctrl.preparing")
     private(set) var latestFrame: RemoteDisplayFrame?
     private(set) var receivedFrames = 0
     private(set) var activeAppHint = "iPhone"
     private(set) var lastError: String?
     /// Stored copy of the tunnel status, so SwiftUI updates when it changes.
     private(set) var tunnelStatus: NEVPNStatus = .invalid
+    /// True when iOS has no VPN profile for PhoneDive. The next tunnel start then shows the system question.
+    private(set) var tunnelProfileMissing = false
     private(set) var tunnelBusy = false
     /// A pairing error for the user, in plain words.
     private(set) var pairingError: String?
@@ -80,12 +82,12 @@ final class PhoneController {
     var tunnelConnected: Bool { tunnelStatus == .connected }
     var tunnelText: String {
         switch tunnelStatus {
-        case .connected: "Connected"
-        case .connecting, .reasserting: "Connecting…"
-        case .disconnecting: "Stopping…"
-        case .disconnected: "Off"
-        case .invalid: "Not set up"
-        @unknown default: "Unknown"
+        case .connected: L10n.t("tunnel.connected")
+        case .connecting, .reasserting: L10n.t("tunnel.connecting")
+        case .disconnecting: L10n.t("tunnel.stopping")
+        case .disconnected: L10n.t("tunnel.off")
+        case .invalid: L10n.t("tunnel.not_set_up")
+        @unknown default: L10n.t("tunnel.unknown")
         }
     }
 
@@ -135,7 +137,11 @@ final class PhoneController {
 
     func prepare(useEmbeddedTunnel: Bool = true, peerIP: String = "10.7.0.1") async {
         if useEmbeddedTunnel {
-            await ensureTunnelUp()
+            // Without a saved profile, iOS shows the VPN question. The setup explains it first,
+            // so do not start the tunnel at launch in that case.
+            let saved = (try? await NETunnelProviderManager.loadAllFromPreferences()) ?? []
+            tunnelProfileMissing = saved.isEmpty
+            if !tunnelProfileMissing { await ensureTunnelUp() }
         }
         guard !initialized else { return }
         do {
@@ -172,12 +178,14 @@ final class PhoneController {
             devices = try await client!.pairedDevices()
             initialized = true
             statusMessage = devices.isEmpty
-                ? "Pair this iPhone once in Settings → Developer Mode."
-                : "Paired. Ready to connect."
-            startDiscovery()
+                ? L10n.t("ctrl.pair_in_settings")
+                : L10n.t("ctrl.paired_ready")
+            // Discovery makes iOS show the local network question. During the first setup,
+            // wait for the pairing step, which explains the question.
+            if !devices.isEmpty && !tunnelProfileMissing { startDiscovery() }
         } catch {
             lastError = error.localizedDescription
-            statusMessage = "Setup failed: \(error.localizedDescription)"
+            statusMessage = L10n.f("ctrl.setup_failed", error.localizedDescription)
         }
     }
 
@@ -190,7 +198,7 @@ final class PhoneController {
         guard tunnel.status != .connected else { return }
         tunnelBusy = true
         defer { tunnelBusy = false; refreshTunnelStatus() }
-        statusMessage = "Starting the local tunnel…"
+        statusMessage = L10n.t("ctrl.tunnel_starting")
         do {
             if tunnel.status != .connecting {
                 try await tunnel.connect(displayName: "PhoneDive Tunnel")
@@ -200,10 +208,13 @@ final class PhoneController {
                 refreshTunnelStatus()
                 try? await Task.sleep(for: .milliseconds(200))
             }
-            if tunnel.status == .connected { statusMessage = "Tunnel connected." }
+            if tunnel.status == .connected {
+                statusMessage = L10n.t("ctrl.tunnel_connected")
+                tunnelProfileMissing = false
+            }
         } catch {
             lastError = error.localizedDescription
-            statusMessage = "Tunnel: \(error.localizedDescription)"
+            statusMessage = L10n.f("ctrl.tunnel_error", error.localizedDescription)
         }
     }
 
@@ -233,9 +244,9 @@ final class PhoneController {
                 self.devices = snapshot
                 if !self.hasSession && !self.pairing {
                     if snapshot.contains(where: { $0.reachability == .reachable }) {
-                        self.statusMessage = "iPhone reachable — ready to dive."
+                        self.statusMessage = L10n.t("ctrl.reachable")
                     } else if !snapshot.isEmpty {
-                        self.statusMessage = "Waiting for local tunnel & Wi-Fi…"
+                        self.statusMessage = L10n.t("ctrl.waiting_tunnel")
                     }
                 }
             },
@@ -258,7 +269,7 @@ final class PhoneController {
         pairingError = nil
         justPaired = nil
         lastError = nil
-        statusMessage = "Preparing your code…"
+        statusMessage = L10n.t("ctrl.preparing_code")
         beginBackgroundLease()
         // iOS suspends a background app after about 30 s. The user needs more time in Settings.
         BackgroundKeepAlive.shared.acquire("pairing")
@@ -272,8 +283,9 @@ final class PhoneController {
                 BackgroundKeepAlive.shared.release("pairing")
             }
             await self.prepare()
+            self.startDiscovery()
             guard self.initialized, let client = self.client, !Task.isCancelled else {
-                self.pairingError = "PhoneDive could not start the local connection. Try again."
+                self.pairingError = L10n.t("pair.start_failed")
                 return
             }
             do {
@@ -284,21 +296,21 @@ final class PhoneController {
                     switch event {
                     case .advertising:
                         self.advertising = true
-                        self.statusMessage = "Discoverable! Open Settings → Privacy & Security → Developer Mode → PhoneDive."
+                        self.statusMessage = L10n.t("pair.advertising")
                     case .waitingForCodeEntry(let code):
                         let repeated = self.pairingCode == code.displayValue
                         self.pairingCode = code.displayValue
-                        self.statusMessage = "Enter code \(code.displayValue) in Developer Mode → PhoneDive."
+                        self.statusMessage = L10n.f("pair.enter_code", code.displayValue)
                         if repeated {
                             let content = UNMutableNotificationContent()
-                            content.title = "PhoneDive Pairing Code"
-                            content.body = "Enter \(code.displayValue) in Developer Mode"
+                            content.title = L10n.t("pair.notification_title")
+                            content.body = L10n.f("pair.notification_body", code.displayValue)
                             let req = UNNotificationRequest(identifier: "phonedive.pair", content: content, trigger: nil)
                             try? await authCenter.add(req)
                         }
                     case .saving:
                         self.pairingCode = nil
-                        self.statusMessage = "Saving pairing key in Keychain…"
+                        self.statusMessage = L10n.t("pair.saving")
                         authCenter.removeDeliveredNotifications(withIdentifiers: ["phonedive.pair"])
                     case .paired(let device):
                         if !self.devices.contains(where: { $0.id == device.id }) {
@@ -306,7 +318,7 @@ final class PhoneController {
                         }
                         UserDefaults.standard.set(device.id.rawValue, forKey: self.lastDeviceIDKey)
                         self.justPaired = device
-                        self.statusMessage = "Paired. Connecting…"
+                        self.statusMessage = L10n.t("pair.paired_connecting")
                     }
                 }
                 // Connect at once, so the user does not need another tap.
@@ -318,32 +330,32 @@ final class PhoneController {
                 if !Task.isCancelled {
                     self.lastError = error.localizedDescription
                     self.pairingError = Self.friendlyPairingError(error)
-                    self.statusMessage = self.pairingError ?? "Pairing failed."
+                    self.statusMessage = self.pairingError ?? L10n.t("pair.failed")
                 }
             }
         }
     }
 
     static func friendlyConnectError(_ error: Error) -> String {
-        guard let e = error as? DeviceHubError else { return "Connection failed: \(error.localizedDescription)" }
+        guard let e = error as? DeviceHubError else { return L10n.f("connect.failed", error.localizedDescription) }
         switch e {
-        case .deviceOffline, .connectionLost: return "PhoneDive lost this iPhone. Keep Wi-Fi on, then try again."
-        case .deviceLocked: return "Unlock your iPhone, then try again."
-        case .deviceBusy: return "Another tool uses this iPhone now (Xcode or screen mirroring). Close it, then try again."
-        case .developerModeDisabled: return "Turn on Developer Mode in Settings → Privacy & Security."
-        case .needsPairing, .corruptPairingRecord, .peerAuthenticationFailed: return "Pair this iPhone again."
-        case .localNetworkDenied: return "Allow Local Network for PhoneDive in Settings."
-        case .developerImageUnavailable, .developerImageIncompatible: return "Connect the iPhone to the Mac once with Xcode open, then try again."
-        default: return "Connection failed (\(e)). Try again."
+        case .deviceOffline, .connectionLost: return L10n.t("connect.lost")
+        case .deviceLocked: return L10n.t("connect.locked")
+        case .deviceBusy: return L10n.t("connect.busy")
+        case .developerModeDisabled: return L10n.t("connect.dev_mode_off")
+        case .needsPairing, .corruptPairingRecord, .peerAuthenticationFailed: return L10n.t("connect.needs_pairing")
+        case .localNetworkDenied: return L10n.t("connect.local_network")
+        case .developerImageUnavailable, .developerImageIncompatible: return L10n.t("connect.dev_image")
+        default: return L10n.f("connect.failed_detail", "\(e)")
         }
     }
 
     private static func friendlyPairingError(_ error: Error) -> String {
         let text = "\(error) \(error.localizedDescription)".lowercased()
-        if text.contains("incorrect") { return "The code was wrong. Get a new code and try again." }
-        if text.contains("timedout") || text.contains("timed out") { return "The pairing took too long. Get a new code and try again." }
-        if text.contains("rejected") || text.contains("cancel") { return "The pairing was cancelled in Settings. Get a new code and try again." }
-        return "The pairing failed (\(error.localizedDescription)). Get a new code and try again."
+        if text.contains("incorrect") { return L10n.t("pair.err_wrong_code") }
+        if text.contains("timedout") || text.contains("timed out") { return L10n.t("pair.err_timeout") }
+        if text.contains("rejected") || text.contains("cancel") { return L10n.t("pair.err_cancelled") }
+        return L10n.f("pair.err_generic", error.localizedDescription)
     }
 
     func cancelPairing() {
@@ -362,13 +374,13 @@ final class PhoneController {
         }
         devices = []
         UserDefaults.standard.removeObject(forKey: lastDeviceIDKey)
-        statusMessage = "Pairings cleared."
+        statusMessage = L10n.t("ctrl.pairings_cleared")
     }
 
     func connect(to device: DeviceSummary? = nil) async -> Bool {
         if hasSession { return true }
         guard initialized, let client else {
-            lastError = "Controller not initialized"
+            lastError = L10n.t("ctrl.not_initialized")
             return false
         }
         guard !connecting else { return false }
@@ -382,7 +394,7 @@ final class PhoneController {
 
         guard !devices.isEmpty else {
             connecting = false
-            lastError = "This iPhone is not paired yet."
+            lastError = L10n.t("ctrl.not_paired")
             statusMessage = lastError!
             return false
         }
@@ -396,7 +408,7 @@ final class PhoneController {
         // Fast Path 1: Direct local loopback (`10.7.0.1:49152`) without waiting 25s for Wi-Fi mDNS / Bonjour.
         // Uses the exact same cryptographic Pair Verify + TLS-PSK + CoreDevice RSD stack.
         if let nativeSessions, let pairingPersistence, let activeRoute, tunnelConnected, reachable() == nil {
-            statusMessage = "Connecting directly via local tunnel…"
+            statusMessage = L10n.t("ctrl.connecting_direct")
             beginBackgroundLease()
             do {
                 let directSession = try await DirectLoopbackConnector.connect(
@@ -413,7 +425,7 @@ final class PhoneController {
         }
 
         // Fast Path 2 / Fallback: Bonjour discovery (bounded to 6s instead of 25s).
-        statusMessage = "Looking for this iPhone…"
+        statusMessage = L10n.t("ctrl.looking")
         let findDeadline = ContinuousClock.now.advanced(by: .seconds(6))
         while reachable() == nil {
             if ContinuousClock.now > findDeadline { break }
@@ -421,7 +433,7 @@ final class PhoneController {
         }
 
         if let target = reachable() {
-            statusMessage = "Connecting to \(target.name)…"
+            statusMessage = L10n.f("ctrl.connecting_to", target.name)
             beginBackgroundLease()
             do {
                 let newSession = try await client.connect(target.id)
@@ -458,7 +470,7 @@ final class PhoneController {
         }
 
         connecting = false
-        lastError = "PhoneDive cannot reach this iPhone. Check that the local tunnel is connected and the iPhone is unlocked, then try again."
+        lastError = L10n.t("ctrl.unreachable")
         statusMessage = lastError!
         return false
     }
@@ -467,7 +479,7 @@ final class PhoneController {
         session = newSession
         UserDefaults.standard.set(newSession.device.id.rawValue, forKey: lastDeviceIDKey)
         connecting = false
-        statusMessage = "Connected to \(name)"
+        statusMessage = L10n.f("ctrl.connected_to", name)
 
         framesTask = Task { [weak self] in
             for await frame in newSession.frames {
@@ -490,7 +502,7 @@ final class PhoneController {
             } catch {
                 guard let self, !Task.isCancelled else { return }
                 self.lastError = error.localizedDescription
-                self.statusMessage = "Session ended: \(error.localizedDescription)"
+                self.statusMessage = L10n.f("ctrl.session_ended", error.localizedDescription)
                 await self.disconnect()
             }
         }
@@ -509,14 +521,14 @@ final class PhoneController {
             statusMessage = phase.title
         case .hidReadinessChanged(let readiness):
             inputReady = (readiness == .ready)
-            if inputReady { statusMessage = "Phone control live" }
+            if inputReady { statusMessage = L10n.t("ctrl.live") }
         case .ended(let error):
             inputReady = false
             if let error {
                 lastError = error.localizedDescription
-                statusMessage = "Ended: \(error.localizedDescription)"
+                statusMessage = L10n.f("ctrl.ended", error.localizedDescription)
             } else {
-                statusMessage = "Disconnected"
+                statusMessage = L10n.t("ctrl.disconnected")
             }
         default:
             break
@@ -1221,7 +1233,21 @@ final class PhoneController {
             try await typeText(session: session, text: searchName)
             try? await Task.sleep(for: .milliseconds(550))
 
-            if let obs = await observe(includeImage: false, annotateSoM: false) {
+            var firstObs = await observe(includeImage: false, annotateSoM: false)
+            // Spotlight can keep the old query, and Command-A does not always select it.
+            // If the field holds more than the name, delete it key by key and type the name again.
+            if let obs = firstObs, let field = obs.elements.first(where: { $0.gridY < 145 && Words.norm($0.label).contains(Words.norm(searchName)) }),
+               Words.norm(field.label).count > Words.norm(searchName).count + 2 {
+                for _ in 0..<(field.label.count + 8) {
+                    try await session.command(.keyTap(.delete, modifiers: []))
+                }
+                try? await Task.sleep(for: .milliseconds(80))
+                try await typeText(session: session, text: searchName)
+                try? await Task.sleep(for: .milliseconds(550))
+                firstObs = await observe(includeImage: false, annotateSoM: false)
+            }
+
+            if let obs = firstObs {
                 let normTarget = Words.norm(searchName)
                 let pkTarget = AppCatalog.phoneticKey(searchName)
                 // Look for an actual app result in the upper half of Spotlight (below search bar y~70..140, above keyboard y~600)
@@ -1231,11 +1257,17 @@ final class PhoneController {
                 let isWebOnly = { (lbl: String) -> Bool in
                     let l = lbl.lowercased()
                     return l.contains("search web") || l.contains("search app store") || l.contains("بحث في الويب") || l.contains("siri")
+                        || l.contains(" - go") || l.contains("http") || l.contains(".com") || l.contains("www.")
                 }
+                // Tap only an app name: the same text, or the name with at most a few more letters.
+                // A web suggestion such as "app store apps for iphone" also contains the name and must not match.
                 if let hit = resultCandidates.first(where: { el in
                     guard !isWebOnly(el.label) else { return false }
                     let nl = Words.norm(el.label)
-                    return nl == normTarget || nl.contains(normTarget) || normTarget.contains(nl)
+                    guard nl.count >= 2 else { return false }
+                    return nl == normTarget
+                        || (nl.contains(normTarget) && nl.count <= normTarget.count + 3)
+                        || (normTarget.contains(nl) && nl.count * 2 >= normTarget.count)
                         || AppCatalog.phoneticKey(el.label) == pkTarget
                         || (pkTarget.count >= 4 && AppCatalog.editDistance(AppCatalog.phoneticKey(el.label), pkTarget) <= 2)
                 }) {

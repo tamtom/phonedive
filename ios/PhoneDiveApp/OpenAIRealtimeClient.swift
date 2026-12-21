@@ -34,12 +34,12 @@ enum LivePrompt {
     static func systemInstruction(
         for provider: AIProvider = .geminiLive,
         quietAfterActions: Bool,
-        languageMode: LanguageMode
+        languageMode: String
     ) -> String {
         let profile: ModelPromptProfile = (provider == .openaiRealtime) ? .openaiRealtime : .geminiLive
         return ModelPrompts.systemPrompt(
             for: profile,
-            languageMode: languageMode.rawValue,
+            languageMode: VoiceLanguages.normalize(languageMode),
             quietAfterActions: quietAfterActions
         )
     }
@@ -141,14 +141,14 @@ final class OpenAIRealtimeClient: LiveSessionClient {
             actionMode = false
             stopPlayback()
             ensureConnected()
-            onPhase?(.listening, "Listening…")
+            onPhase?(.listening, L10n.t("status.listening"))
             pushScreenIfChanged(force: true)
             Task { @MainActor [weak self] in
                 guard let self, self.micStreaming, !self.closed else { return }
                 let granted = await AVAudioApplication.requestRecordPermission()
                 guard granted else {
                     self.micStreaming = false
-                    self.onError?("Microphone permission denied. Allow mic access in Settings → PhoneDive.")
+                    self.onError?(L10n.t("error.mic_denied"))
                     return
                 }
                 guard self.micStreaming, !self.closed else { return }
@@ -157,7 +157,7 @@ final class OpenAIRealtimeClient: LiveSessionClient {
         } else {
             stopMicCapture()
             if !modelBusy && toolsRunning == 0 {
-                onPhase?(.idle, "Ready")
+                onPhase?(.idle, L10n.t("status.ready"))
             }
         }
     }
@@ -172,7 +172,7 @@ final class OpenAIRealtimeClient: LiveSessionClient {
         lastActivityAt = Date()
         modelBusy = true
         actionMode = false
-        onPhase?(.thinking, "Thinking…")
+        onPhase?(.thinking, L10n.t("status.thinking"))
         let initialFrame = controller.latestFrame
         Task { @MainActor [weak self] in
             guard let self, !self.closed else { return }
@@ -281,7 +281,7 @@ final class OpenAIRealtimeClient: LiveSessionClient {
         guard !closed else { return }
         let key = prefs.openaiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !key.isEmpty else {
-            onError?("Add your OpenAI API key in Settings first.")
+            onError?(L10n.t("error.openai_key_missing"))
             return
         }
         sockID += 1
@@ -348,7 +348,7 @@ final class OpenAIRealtimeClient: LiveSessionClient {
                 if self.modelBusy && self.toolsRunning == 0 && !self.awaitingConfirm && idleFor > 25 {
                     self.onLog?("oai-rt: no answer for \(Int(idleFor))s, returning to ready")
                     self.modelBusy = false
-                    self.onPhase?(self.micStreaming ? .listening : .idle, self.micStreaming ? "Listening…" : "Ready")
+                    self.onPhase?(self.micStreaming ? .listening : .idle, self.micStreaming ? L10n.t("status.listening") : L10n.t("status.ready"))
                 }
                 let quiet = !self.userSpeaking && !self.modelBusy && self.toolsRunning == 0 && !self.awaitingConfirm
                 if self.micStreaming && self.prefs.micMode == .smart && quiet && idleFor > Double(self.prefs.followUpSeconds) {
@@ -381,7 +381,7 @@ final class OpenAIRealtimeClient: LiveSessionClient {
                 "parameters": [
                     "type": "object",
                     "properties": [
-                        "query": ["type": "string", "description": "Optional app name or Arabic alias to search (e.g. 'المسافر' or 'Almusafer')."]
+                        "query": ["type": "string", "description": "Optional app name to search, in any language or script."]
                     ]
                 ]
             ],
@@ -418,10 +418,9 @@ final class OpenAIRealtimeClient: LiveSessionClient {
         ]
 
         var transcriptionCfg: [String: Any] = ["model": "gpt-4o-mini-transcribe"]
-        if prefs.languageMode == .arabic {
-            transcriptionCfg["language"] = "ar"
-        } else if prefs.languageMode == .english {
-            transcriptionCfg["language"] = "en"
+        // Whisper takes one ISO-639-1 code. Auto mode sends none, so it detects the language.
+        if let code = VoiceLanguages.iso639Code(for: prefs.languageMode) {
+            transcriptionCfg["language"] = code
         }
 
         let payload: [String: Any] = [
@@ -532,7 +531,7 @@ final class OpenAIRealtimeClient: LiveSessionClient {
                 userTurn = ""
             }
             if toolsRunning == 0 {
-                onPhase?(.listening, "Listening…")
+                onPhase?(.listening, L10n.t("status.listening"))
             }
 
         case "input_audio_buffer.speech_stopped":
@@ -609,7 +608,7 @@ final class OpenAIRealtimeClient: LiveSessionClient {
             }
             agentTurn = ""
             if toolsRunning == 0 && !isProcessingToolQueue && !awaitingConfirm {
-                onPhase?(micStreaming ? .listening : .idle, micStreaming ? "Listening…" : "Ready")
+                onPhase?(micStreaming ? .listening : .idle, micStreaming ? L10n.t("status.listening") : L10n.t("status.ready"))
             }
 
         case "error":
@@ -617,7 +616,7 @@ final class OpenAIRealtimeClient: LiveSessionClient {
             let msg = errObj?["message"] as? String ?? "OpenAI Realtime error"
             onLog?("oai-rt error: \(msg)")
             if !msg.lowercased().contains("active response") && !msg.lowercased().contains("cancellation") {
-                onError?("OpenAI Realtime: \(msg)")
+                onError?(L10n.f("error.openai_realtime", msg))
             }
 
         default:
@@ -642,7 +641,7 @@ final class OpenAIRealtimeClient: LiveSessionClient {
         } else {
             failures = 0
             if micStreaming { setMicActive(false); onMicSleep?() }
-            onError?("OpenAI Realtime: \(detail)")
+            onError?(L10n.f("error.openai_realtime", detail))
         }
     }
 
@@ -677,7 +676,7 @@ final class OpenAIRealtimeClient: LiveSessionClient {
             lastActivityAt = Date()
             if toolsRunning == 0 {
                 onPhase?(modelBusy ? .thinking : (micStreaming ? .listening : .idle),
-                         modelBusy ? "Thinking…" : (micStreaming ? "Listening…" : "Ready"))
+                         modelBusy ? L10n.t("status.thinking") : (micStreaming ? L10n.t("status.listening") : L10n.t("status.ready")))
             }
         }
         while !queuedToolCalls.isEmpty && !closed {
@@ -687,7 +686,7 @@ final class OpenAIRealtimeClient: LiveSessionClient {
             let args: [String: Any] = item.argumentsJSON.data(using: .utf8)
                 .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
             onLog?("oai-rt: tool call: \(item.name)(\(item.argumentsJSON.prefix(200)))")
-            onPhase?(.acting, item.name == "run_commands" ? "Acting…" : "Reading screen…")
+            onPhase?(.acting, item.name == "run_commands" ? L10n.t("status.acting") : L10n.t("status.reading_screen"))
 
             let resultText: String
             switch item.name {
@@ -939,10 +938,10 @@ final class OpenAIRealtimeClient: LiveSessionClient {
     private func requestConfirmation(risk: String) async -> Bool {
         let riskCategory = SafetyGuard.category(for: risk)
         if riskCategory == approvedRisk && Date() < approvedUntil { return true }
-        let arabic = prefs.languageMode == .arabic || (prefs.languageMode == .auto && Words.hasArabic(userTurn))
+        let promptLang = (Words.hasArabic(userTurn) || VoiceLanguages.iso639Code(for: prefs.languageMode) == "ar") ? "ar" : prefs.appLanguage.rawValue
         let question = risk.hasPrefix("!")
-            ? Prompt.confirmQuestion(arabic: arabic, what: String(risk.dropFirst()))
-            : Prompt.riskyTap(arabic: arabic, label: risk)
+            ? Prompt.confirmQuestion(lang: promptLang, what: String(risk.dropFirst()))
+            : Prompt.riskyTap(lang: promptLang, label: risk)
         awaitingConfirm = true
         confirmHeardStart = false
         confirmShownAt = Date()
@@ -998,7 +997,7 @@ final class OpenAIRealtimeClient: LiveSessionClient {
                 }
             }
             guard ok else {
-                onError?("Could not configure microphone format (\(hwFormat.sampleRate)Hz / \(hwFormat.channelCount)ch)")
+                onError?(L10n.f("error.mic_format", hwFormat.sampleRate, hwFormat.channelCount))
                 return
             }
 
@@ -1010,7 +1009,7 @@ final class OpenAIRealtimeClient: LiveSessionClient {
             if !player.isPlaying { player.play() }
             onLog?("oai-rt: mic streaming (\(Int(hwFormat.sampleRate))Hz -> 24kHz)")
         } catch {
-            onError?("Realtime audio failed at \(stage): \(error.localizedDescription)")
+            onError?(L10n.f("error.realtime_audio_failed", stage, error.localizedDescription))
         }
     }
 

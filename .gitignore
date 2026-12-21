@@ -13,6 +13,9 @@ android/local.properties
 
 # iOS / Xcode / SwiftPM / Rust native build
 ios/.build/
+ios/Runtime/.build/
+ios/Runtime/Package.resolved
+ios/Package.resolved
 ios/DerivedData/
 ios/PhoneDive.xcodeproj/
 ios/Config/Local.xcconfig
@@ -21,6 +24,13 @@ ios/Config/Local.xcconfig
 *.ipa
 *.dSYM.zip
 *.dSYM
+
+# Debug captures & traces
+phonedive.log
+phonedive.prev.log
+trace/
+trace.prev/
+*-shot*.png
 
 # Secrets & OS
 .env

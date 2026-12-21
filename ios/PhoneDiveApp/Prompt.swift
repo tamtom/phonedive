@@ -22,12 +22,12 @@ final class AgentTask {
 }
 
 enum Prompt {
-    static func systemPrompt(for provider: AIProvider = .chatgpt, languageMode: LanguageMode) -> String {
+    static func systemPrompt(for provider: AIProvider = .chatgpt, languageMode: String) -> String {
         let profile = ModelPromptProfile(rawValue: provider.rawValue) ?? .chatgpt
-        return ModelPrompts.systemPrompt(for: profile, languageMode: languageMode.rawValue)
+        return ModelPrompts.systemPrompt(for: profile, languageMode: VoiceLanguages.normalize(languageMode))
     }
 
-    static func systemPrompt(languageMode: LanguageMode) -> String {
+    static func systemPrompt(languageMode: String) -> String {
         systemPrompt(for: .chatgpt, languageMode: languageMode)
     }
 
@@ -80,20 +80,20 @@ enum Prompt {
         return hints.contains { low.contains($0) }
     }
 
-    static func confirmQuestion(arabic: Bool, what: String) -> String {
-        let clean = what.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "?؟")))
-        return arabic ? "\(clean)؟" : "\(clean)?"
+    static func confirmQuestion(lang: String, what: String) -> String {
+        let clean = what.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "?\u{061F}")))
+        return L10n.f("prompt.question_mark", lang: lang, clean)
     }
 
-    static func riskyTap(arabic: Bool, label: String) -> String {
-        arabic ? "تأكيد «\(label)»؟" : "Confirm \"\(label)\"?"
+    static func riskyTap(lang: String, label: String) -> String {
+        L10n.f("prompt.confirm_label", lang: lang, label)
     }
 
-    static func yes(arabic: Bool) -> String { arabic ? "نعم" : "Yes" }
-    static func no(arabic: Bool) -> String { arabic ? "لا" : "No" }
-    static func stopped(arabic: Bool) -> String { arabic ? "تم الإيقاف" : "Stopped" }
-    static func declined(arabic: Bool) -> String { arabic ? "تم الإلغاء" : "Cancelled" }
-    static func problem(arabic: Bool, msg: String) -> String { arabic ? "خطأ: \(msg)" : "Error: \(msg)" }
+    static func yes(lang: String) -> String { L10n.t("common.yes", lang: lang) }
+    static func no(lang: String) -> String { L10n.t("common.no", lang: lang) }
+    static func stopped(lang: String) -> String { L10n.t("status.stopped", lang: lang) }
+    static func declined(lang: String) -> String { L10n.t("status.cancelled", lang: lang) }
+    static func problem(lang: String, msg: String) -> String { L10n.f("prompt.error", lang: lang, msg) }
 }
 
 /// Risk gate matching Android `Safety.risk(...)` — intercepts send, pay, buy, delete, install, call, post, password.

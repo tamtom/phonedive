@@ -15,7 +15,8 @@ class TextActionActivity : Activity() {
         val selected = intent?.getCharSequenceExtra(Intent.EXTRA_PROCESS_TEXT)?.toString()?.trim().orEmpty()
         if (selected.isEmpty()) { finish(); return }
 
-        // 0ms offline calculation / conversion / world time right from text selection!
+        val prefs = Prefs(this)
+        val res = Strings.of(this, prefs)
         val local = LocalTools.answer(this, selected)
         val svc = AgentService.instance
         if (svc != null) {
@@ -23,12 +24,17 @@ class TextActionActivity : Activity() {
             if (local != null) {
                 svc.overlay.showAnswer("$selected\n$local", anchorBounds = null, onFollowUp = { svc.agent.sendFollowUp(it) })
             } else {
-                val prompt = if (Words.hasArabic(selected)) "اشرح أو لخّص هذا النص باختصار: $selected"
-                else "Briefly explain or answer this selected text: $selected"
+                val promptLang = when (prefs.languageMode) {
+                    "ar" -> Strings.LANG_AR
+                    "en" -> Strings.LANG_EN
+                    else -> if (Words.hasArabic(selected)) Strings.LANG_AR else Strings.LANG_EN
+                }
+                val prompt = Strings.localizedContext(this, promptLang)
+                    .getString(R.string.text_action_explain_fmt, selected)
                 svc.agent.handle(prompt)
             }
         } else {
-            Toast.makeText(this, local ?: "Turn on PhoneDive Controls first.", Toast.LENGTH_LONG).show()
+            Toast.makeText(this, local ?: res.getString(R.string.toast_turn_on_controls_first), Toast.LENGTH_LONG).show()
         }
         finish()
     }

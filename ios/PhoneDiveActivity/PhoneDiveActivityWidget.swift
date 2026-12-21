@@ -9,16 +9,8 @@ private typealias State = PhoneDiveAttributes.ContentState
 // MARK: - Phase style
 
 private extension Phase {
-    var title: String {
-        switch self {
-        case .idle: return "Ready"
-        case .listening: return "Listening"
-        case .thinking: return "Thinking"
-        case .acting: return "Acting"
-        case .waitingConfirm: return "Confirm"
-        case .answering: return "Reply"
-        case .error: return "Error"
-        }
+    func title(_ lang: String) -> String {
+        L10n.t("phase.\(rawValue)", lang: lang)
     }
 
     var tint: Color {
@@ -64,16 +56,23 @@ private extension Phase {
 private extension State {
     /// The short word for the compact island.
     var compactWord: String {
-        if phase == .acting && stepCount > 0 { return "Step \(stepCount)" }
-        return phase.title
+        if phase == .acting && stepCount > 0 { return L10n.f("widget.step", lang: appLanguage, stepCount) }
+        return phase.title(appLanguage)
     }
 
     /// The line under the title: the current step, or the status text.
     var subtitle: String {
         if phase == .acting, let step = stepText, !step.isEmpty { return step }
-        if phase == .listening { return "Speak now" }
-        if phase == .idle && micActive { return "Tap Talk or speak" }
+        if phase == .listening { return L10n.t("widget.speak_now", lang: appLanguage) }
+        if phase == .idle && micActive { return L10n.t("widget.tap_talk", lang: appLanguage) }
         return statusText
+    }
+}
+
+private extension View {
+    /// Flips the layout to match the interface language chosen in the app.
+    func layoutFor(_ state: State) -> some View {
+        environment(\.layoutDirection, AppLanguage.from(code: state.appLanguage).isRTL ? .rightToLeft : .leftToRight)
     }
 }
 
@@ -105,7 +104,7 @@ private struct Header: View {
         HStack(spacing: 10) {
             Orb(phase: state.phase, size: orbSize)
             VStack(alignment: .leading, spacing: 1) {
-                Text(state.phase.title)
+                Text(state.phase.title(state.appLanguage))
                     .font(.headline)
                     .foregroundStyle(state.phase.tint)
                     .lineLimit(1)
@@ -125,6 +124,7 @@ private struct Header: View {
                 }
             }
         }
+        .layoutFor(state)
     }
 }
 
@@ -171,8 +171,8 @@ private struct DetailPanel: View {
                     .foregroundStyle(.white)
                     .lineLimit(3)
                 HStack(spacing: 8) {
-                    confirmButton(state.confirmYesLabel ?? "Yes", color: .green, action: "confirm-yes")
-                    confirmButton(state.confirmNoLabel ?? "No", color: .red, action: "confirm-no")
+                    confirmButton(state.confirmYesLabel ?? L10n.t("common.yes", lang: state.appLanguage), color: .green, action: "confirm-yes")
+                    confirmButton(state.confirmNoLabel ?? L10n.t("common.no", lang: state.appLanguage), color: .red, action: "confirm-no")
                 }
             } else if let reply = state.detailText, !reply.isEmpty, state.phase != .listening {
                 Text(reply)
@@ -187,7 +187,7 @@ private struct DetailPanel: View {
             if !compact {
             HStack(spacing: 8) {
                 Button(intent: PhoneDiveListenIntent()) {
-                    Label(state.micActive ? "Mute" : "Talk", systemImage: state.micActive ? "mic.slash.fill" : "mic.fill")
+                    Label(state.micActive ? L10n.t("widget.mute", lang: state.appLanguage) : L10n.t("widget.talk", lang: state.appLanguage), systemImage: state.micActive ? "mic.slash.fill" : "mic.fill")
                         .font(.caption.weight(.semibold))
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 8)
@@ -196,7 +196,7 @@ private struct DetailPanel: View {
                 }
                 .buttonStyle(.plain)
                 Link(destination: PhoneDiveAttributes.replyURL) {
-                    Label("Type", systemImage: "keyboard")
+                    Label(L10n.t("widget.type", lang: state.appLanguage), systemImage: "keyboard")
                         .font(.caption.weight(.semibold))
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 8)
@@ -206,6 +206,7 @@ private struct DetailPanel: View {
             }
             }
         }
+        .layoutFor(state)
     }
 
     private func confirmButton(_ label: String, color: Color, action: String) -> some View {
@@ -233,13 +234,13 @@ struct PhoneDiveWidgetBundle: WidgetBundle {
 
 struct PhoneDiveControlWidget: ControlWidget {
     var body: some ControlWidgetConfiguration {
-        StaticControlConfiguration(kind: "com.omartamimi.phonedive.control.start") {
+        StaticControlConfiguration(kind: "app.phonedive.control.start") {
             ControlWidgetButton(action: StartPhoneDiveControlIntent()) {
                 Label("PhoneDive", systemImage: "waveform.circle.fill")
             }
         }
-        .displayName("Start PhoneDive")
-        .description("Launch PhoneDive and start voice control in one tap.")
+        .displayName(LocalizedStringResource("control.start.name", defaultValue: "Start PhoneDive"))
+        .description(LocalizedStringResource("control.start.description", defaultValue: "Launch PhoneDive and start voice control in one tap."))
     }
 }
 
@@ -262,6 +263,7 @@ struct PhoneDiveActivityWidget: Widget {
                 DetailPanel(state: context.state, compact: false)
             }
             .padding(16)
+            .layoutFor(context.state)
             .activityBackgroundTint(Color(red: 0.05, green: 0.07, blue: 0.11))
             .activitySystemActionForegroundColor(.white)
         } dynamicIsland: { context in

@@ -23,6 +23,18 @@ struct ContentView: View {
     @State private var probeResultText = ""
     @State private var micGranted = AVAudioApplication.shared.recordPermission == .granted
     @State private var inlineGeminiKey = ""
+    @State private var micDenied = AVAudioApplication.shared.recordPermission == .denied
+    @State private var showKeyEntry = false
+    @State private var showOtherLanguage = false
+    @State private var otherLanguageCode = ""
+    @Environment(\.scenePhase) private var scenePhase
+
+    /// The text for a key in the interface language. Reading the language here makes the view update when it changes.
+    private func t(_ key: String) -> String { agent.loc(key) }
+
+    private func f(_ key: String, _ args: CVarArg...) -> String {
+        String(format: agent.loc(key), arguments: args)
+    }
 
     private let bgPage = Color(red: 0.035, green: 0.047, blue: 0.071)
     private let bgCard = Color(red: 0.067, green: 0.086, blue: 0.133)
@@ -44,41 +56,45 @@ struct ContentView: View {
                     headerBar
                     if needsOnboarding {
                         setupChecklistCard
-                    }
-                    heroControlCard
-                    quickCommandBar
-                    quickModelStrip
+                        if let err = agent.errorBanner, !err.isEmpty {
+                            errorCard(err)
+                        }
+                    } else {
+                        heroControlCard
+                        quickCommandBar
+                        quickModelStrip
 
-                    if let q = agent.pendingConfirmQuestion {
-                        confirmCard(question: q)
-                    }
+                        if let q = agent.pendingConfirmQuestion {
+                            confirmCard(question: q)
+                        }
 
-                    if let err = agent.errorBanner, !err.isEmpty {
-                        errorCard(err)
-                    }
+                        if let err = agent.errorBanner, !err.isEmpty {
+                            errorCard(err)
+                        }
 
-                    if !agent.liveTranscript.isEmpty || agent.answerText != nil {
-                        transcriptAndAnswerCard
-                    }
+                        if !agent.liveTranscript.isEmpty || agent.answerText != nil {
+                            transcriptAndAnswerCard
+                        }
 
-                    if !needsOnboarding && !agent.prefs.dismissedShortcutTip {
-                        oneTapShortcutTipCard
-                    }
+                        if !agent.prefs.dismissedShortcutTip {
+                            oneTapShortcutTipCard
+                        }
 
-                    starterSuggestionsCard
+                        starterSuggestionsCard
+                    }
                 }
                 .padding(.horizontal, 18)
                 .padding(.top, 12)
                 .padding(.bottom, 32)
+                .animation(.snappy, value: needsOnboarding)
             }
             .scrollDismissesKeyboard(.interactively)
         }
-        .onAppear {
-            micGranted = AVAudioApplication.shared.recordPermission == .granted
+        .onAppear { refreshMicState() }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active { refreshMicState() }
         }
-        .sheet(isPresented: $showPairingSheet, onDismiss: {
-            micGranted = AVAudioApplication.shared.recordPermission == .granted
-        }) {
+        .sheet(isPresented: $showPairingSheet, onDismiss: { refreshMicState() }) {
             PairingSheet(agent: agent)
         }
         .sheet(isPresented: $showSettingsSheet) {
@@ -86,125 +102,136 @@ struct ContentView: View {
         }
     }
 
+    // MARK: - First-time setup
+
+    /// The setup shows one step at a time. The main screen shows only after the last step.
+    private enum SetupStep { case microphone, ai, pairing }
+
+    private func refreshMicState() {
+        let permission = AVAudioApplication.shared.recordPermission
+        micGranted = permission == .granted
+        micDenied = permission == .denied
+    }
+
+    /// The steps in order, easiest first. Type Only mode needs no microphone.
+    private var setupSteps: [(step: SetupStep, done: Bool)] {
+        #if DEBUG
+        // A test launch with PD_SETUP_PREVIEW=0, 1 or 2 shows the setup at that step.
+        if let raw = ProcessInfo.processInfo.environment["PD_SETUP_PREVIEW"], let at = Int(raw) {
+            return [SetupStep.microphone, .ai, .pairing].enumerated().map { ($1, $0 < at) }
+        }
+        #endif
+        var steps: [(step: SetupStep, done: Bool)] = []
+        if agent.prefs.micMode != .type {
+            steps.append((.microphone, micGranted))
+        }
+        steps.append((.ai, agent.prefs.hasActiveCredentials))
+        // Before the controller loads its records, the pairing state is not known.
+        steps.append((.pairing, !agent.controller.initialized || !agent.controller.devices.isEmpty))
+        return steps
+    }
+
     private var needsOnboarding: Bool {
-        agent.controller.devices.isEmpty
-            || (!micGranted && agent.prefs.micMode != .type)
-            || !agent.prefs.hasActiveCredentials
+        !agent.sessionActive && setupSteps.contains { !$0.done }
+    }
+
+    private func setupTitle(_ step: SetupStep) -> String {
+        switch step {
+        case .microphone: t("setup.mic.title")
+        case .ai: t("setup.ai.title")
+        case .pairing: t("setup.pair.title")
+        }
     }
 
     private var setupChecklistCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("QUICK 1-TIME SETUP")
-                .font(.caption2.weight(.bold))
-                .tracking(0.8)
-                .foregroundStyle(.orange)
-
-            if agent.controller.devices.isEmpty {
-                Button {
-                    showPairingSheet = true
-                } label: {
+        let steps = setupSteps
+        let current = steps.firstIndex { !$0.done } ?? 0
+        return VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(t("setup.title"))
+                    .font(.title3.weight(.bold))
+                    .foregroundStyle(textPrimary)
+                Text(f("setup.step_of", current + 1, steps.count))
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(textMuted)
+            }
+            HStack(spacing: 6) {
+                ForEach(steps.indices, id: \.self) { i in
+                    Capsule()
+                        .fill(steps[i].done ? accentGreen : (i == current ? accentBlue : strokeSubtle))
+                        .frame(height: 4)
+                }
+            }
+            ForEach(steps.indices, id: \.self) { i in
+                if i == current {
+                    currentSetupStep(steps[i].step)
+                } else {
                     HStack(spacing: 10) {
-                        Image(systemName: "iphone.radiowaves.left.and.right")
-                            .foregroundStyle(.orange)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("1. Pair this iPhone")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(textPrimary)
-                            Text("Lets PhoneDive see & tap your screen on-device.")
-                                .font(.caption2)
-                                .foregroundStyle(textMuted)
-                        }
-                        Spacer()
-                        Text("Set up")
-                            .font(.caption.weight(.bold))
-                            .padding(.horizontal, 10).padding(.vertical, 5)
-                            .background(accentBlue, in: Capsule())
-                            .foregroundStyle(.white)
-                    }
-                }
-                .buttonStyle(.plain)
-            }
-
-            if !micGranted && agent.prefs.micMode != .type {
-                if agent.controller.devices.isEmpty { Divider().overlay(strokeSubtle) }
-                HStack(spacing: 10) {
-                    Image(systemName: "mic.fill").foregroundStyle(accentCyan)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Microphone permission")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(textPrimary)
-                        Text("Required for hands-free voice control.")
-                            .font(.caption2)
+                        Image(systemName: steps[i].done ? "checkmark.circle.fill" : "circle")
+                            .foregroundStyle(steps[i].done ? accentGreen : strokeSubtle)
+                        Text(setupTitle(steps[i].step))
+                            .font(.subheadline)
                             .foregroundStyle(textMuted)
+                        Spacer()
                     }
-                    Spacer()
-                    Button("Allow") {
-                        Task {
-                            micGranted = await AVAudioApplication.requestRecordPermission()
-                        }
-                    }
-                    .font(.caption.weight(.bold))
-                    .padding(.horizontal, 12).padding(.vertical, 6)
-                    .background(accentBlue, in: Capsule())
-                    .foregroundStyle(.white)
                 }
             }
+        }
+        .padding(16)
+        .background(bgCard, in: RoundedRectangle(cornerRadius: 18))
+        .overlay(RoundedRectangle(cornerRadius: 18).stroke(strokeSubtle, lineWidth: 1))
+    }
 
-            if !agent.prefs.hasActiveCredentials {
-                if agent.controller.devices.isEmpty || (!micGranted && agent.prefs.micMode != .type) {
-                    Divider().overlay(strokeSubtle)
+    @ViewBuilder private func currentSetupStep(_ step: SetupStep) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(setupTitle(step))
+                .font(.headline)
+                .foregroundStyle(textPrimary)
+            switch step {
+            case .microphone:
+                setupDetail(micDenied
+                    ? t("setup.mic.denied_detail")
+                    : t("setup.mic.detail"))
+                setupPrimaryButton(micDenied ? t("setup.open_settings") : t("setup.allow_mic")) {
+                    if micDenied {
+                        if let url = URL(string: UIApplication.openSettingsURLString) {
+                            UIApplication.shared.open(url)
+                        }
+                    } else {
+                        Task {
+                            _ = await AVAudioApplication.requestRecordPermission()
+                            refreshMicState()
+                        }
+                    }
                 }
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack(spacing: 8) {
-                        Image(systemName: "sparkles").foregroundStyle(accentGreen)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Connect AI (free Gemini key or ChatGPT)")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(textPrimary)
-                            Text("Sign in with ChatGPT or paste a free Google AI Studio key.")
-                                .font(.caption2)
-                                .foregroundStyle(textMuted)
-                        }
+                if micDenied {
+                    setupLinkButton(t("setup.type_instead")) {
+                        agent.prefs.micMode = .type
                     }
-                    HStack(spacing: 8) {
-                        Button {
-                            Task {
-                                authBusy = true
-                                do {
-                                    _ = try await agent.chatGptAuth.signIn(newAccount: false)
-                                    agent.prefs.provider = .chatgpt
-                                } catch {
-                                    authStatus = error.localizedDescription
-                                }
-                                authBusy = false
-                            }
-                        } label: {
-                            Text(authBusy ? "Opening…" : "Sign in with ChatGPT")
-                                .font(.caption.weight(.bold))
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 9)
-                                .background(accentGreen, in: RoundedRectangle(cornerRadius: 10))
-                                .foregroundStyle(.white)
+                }
+            case .ai:
+                setupDetail(t("setup.ai.detail"))
+                setupPrimaryButton(authBusy ? t("setup.opening") : t("setup.sign_in_chatgpt")) {
+                    Task {
+                        authBusy = true
+                        authStatus = ""
+                        do {
+                            _ = try await agent.chatGptAuth.signIn(newAccount: false)
+                            agent.prefs.provider = .chatgpt
+                        } catch {
+                            authStatus = error.localizedDescription
                         }
-                        .disabled(authBusy)
-
-                        Button {
-                            if let url = URL(string: "https://aistudio.google.com/apikey") {
-                                UIApplication.shared.open(url)
-                            }
-                        } label: {
-                            Text("Get free key ↗")
-                                .font(.caption.weight(.bold))
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 9)
-                                .background(bgField, in: RoundedRectangle(cornerRadius: 10))
-                                .overlay(RoundedRectangle(cornerRadius: 10).stroke(strokeSubtle, lineWidth: 1))
-                                .foregroundStyle(accentCyan)
-                        }
+                        authBusy = false
                     }
+                }
+                .disabled(authBusy)
+                if !authStatus.isEmpty {
+                    Text(authStatus).font(.caption).foregroundStyle(accentRed)
+                }
+                if showKeyEntry {
                     HStack(spacing: 8) {
-                        secureField("Paste Gemini API key (AIza…)", text: $inlineGeminiKey)
-                        Button("Save") {
+                        secureField(t("setup.paste_gemini"), text: $inlineGeminiKey)
+                        Button(t("common.save")) {
                             let k = inlineGeminiKey.trimmingCharacters(in: .whitespacesAndNewlines)
                             guard !k.isEmpty else { return }
                             agent.prefs.geminiKey = k
@@ -218,12 +245,55 @@ struct ContentView: View {
                         .background(accentBlue, in: RoundedRectangle(cornerRadius: 10))
                         .foregroundStyle(.white)
                     }
+                    setupLinkButton(t("setup.get_key")) {
+                        if let url = URL(string: "https://aistudio.google.com/apikey") {
+                            UIApplication.shared.open(url)
+                        }
+                    }
+                } else {
+                    setupLinkButton(t("setup.use_gemini")) {
+                        withAnimation(.snappy) { showKeyEntry = true }
+                    }
                 }
+            case .pairing:
+                setupDetail(t("setup.pair.detail"))
+                setupPrimaryButton(t("setup.start_pairing")) { showPairingSheet = true }
             }
         }
         .padding(14)
-        .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 16))
-        .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color.orange.opacity(0.35), lineWidth: 1))
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(bgField, in: RoundedRectangle(cornerRadius: 14))
+        .overlay(RoundedRectangle(cornerRadius: 14).stroke(accentBlue.opacity(0.5), lineWidth: 1))
+    }
+
+    private func setupDetail(_ text: String) -> some View {
+        Text(text)
+            .font(.subheadline)
+            .foregroundStyle(textMuted)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func setupPrimaryButton(_ title: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.subheadline.weight(.bold))
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 13)
+                .background(accentBlue, in: RoundedRectangle(cornerRadius: 12))
+                .foregroundStyle(.white)
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func setupLinkButton(_ title: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(accentCyan)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 4)
+        }
+        .buttonStyle(.plain)
     }
 
     private var oneTapShortcutTipCard: some View {
@@ -232,10 +302,10 @@ struct ContentView: View {
                 .font(.title3)
                 .foregroundStyle(accentCyan)
             VStack(alignment: .leading, spacing: 3) {
-                Text("Start in 1 tap from any app")
+                Text(t("tip.title"))
                     .font(.caption.weight(.bold))
                     .foregroundStyle(textPrimary)
-                Text("Add PhoneDive to Control Center (+ → PhoneDive) or assign your Action Button to “Start PhoneDive”.")
+                Text(t("tip.body"))
                     .font(.caption2)
                     .foregroundStyle(textMuted)
             }
@@ -255,22 +325,14 @@ struct ContentView: View {
     }
 
     private var starterSuggestionsCard: some View {
-        let isArabic = agent.prefs.languageMode == .arabic
-        let suggestions: [(icon: String, text: String)] = isArabic
-            ? [
-                ("play.rectangle.fill", "افتح يوتيوب"),
-                ("battery.75percent", "كم البطارية؟"),
-                ("gearshape.fill", "افتح الإعدادات"),
-                ("message.fill", "افتح واتساب")
-            ]
-            : [
-                ("play.rectangle.fill", "Open YouTube"),
-                ("battery.75percent", "What's my battery?"),
-                ("gearshape.fill", "Open Settings"),
-                ("message.fill", "Open WhatsApp")
-            ]
+        let suggestions: [(icon: String, text: String)] = [
+            ("play.rectangle.fill", t("starter.youtube")),
+            ("battery.75percent", t("starter.battery")),
+            ("gearshape.fill", t("starter.settings")),
+            ("message.fill", t("starter.whatsapp"))
+        ]
         return VStack(alignment: .leading, spacing: 10) {
-            sectionTitle(isArabic ? "جرّب تحكي أو اضغط" : "TRY SAYING OR TAP")
+            sectionTitle(t("starter.title"))
             LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 8) {
                 ForEach(suggestions, id: \.text) { item in
                     Button {
@@ -329,6 +391,7 @@ struct ContentView: View {
                 bgPage.ignoresSafeArea()
                 ScrollView {
                     VStack(alignment: .leading, spacing: 18) {
+                        appLanguageSection
                         phoneControlCard
                         providerSection
                         voiceSection
@@ -341,11 +404,11 @@ struct ContentView: View {
                 }
                 .scrollDismissesKeyboard(.interactively)
             }
-            .navigationTitle("Settings")
+            .navigationTitle(t("common.settings"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") { showSettingsSheet = false }
+                    Button(t("common.done")) { showSettingsSheet = false }
                 }
             }
             .preferredColorScheme(.dark)
@@ -354,20 +417,20 @@ struct ContentView: View {
 
     private var startupSection: some View {
         VStack(alignment: .leading, spacing: 10) {
-            sectionTitle("STARTUP & TUNNEL")
+            sectionTitle(t("section.startup"))
             VStack(spacing: 10) {
                 Toggle(isOn: $agent.prefs.autoStartOnOpen) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Auto-listen on open").font(.subheadline)
-                        Text("Start voice control automatically as soon as PhoneDive opens.")
+                        Text(t("startup.auto_title")).font(.subheadline)
+                        Text(t("startup.auto_hint"))
                             .font(.caption2).foregroundStyle(textMuted)
                     }
                 }
                 Divider().overlay(strokeSubtle)
                 Toggle(isOn: $agent.prefs.keepTunnelWhenStopped) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Keep VPN tunnel on when stopped").font(.subheadline)
-                        Text("Off: shuts down the local tunnel on Stop so the VPN badge disappears.")
+                        Text(t("startup.vpn_title")).font(.subheadline)
+                        Text(t("startup.vpn_hint"))
                             .font(.caption2).foregroundStyle(textMuted)
                     }
                 }
@@ -379,6 +442,89 @@ struct ContentView: View {
         }
     }
 
+    // MARK: - App language & audio language
+
+    /// The display name of the audio input language, for example "English" or "Español".
+    private var voiceLanguageTitle: String {
+        VoiceLanguages.displayName(for: agent.prefs.languageMode, autoLabel: t("lang.auto"))
+    }
+
+    private var appLanguageSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            sectionTitle(t("section.app_language"))
+            HStack(spacing: 8) {
+                ForEach(AppLanguage.allCases) { language in
+                    let selected = agent.prefs.appLanguage == language
+                    Button {
+                        withAnimation(.snappy) { agent.prefs.appLanguage = language }
+                        agent.appLanguageDidChange()
+                    } label: {
+                        Text(language.nativeTitle)
+                            .font(.subheadline.weight(.bold))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 11)
+                            .background(selected ? accentBlue : bgField, in: Capsule())
+                            .overlay(Capsule().stroke(selected ? accentBlue : strokeSubtle, lineWidth: 1))
+                            .foregroundStyle(selected ? .white : textMuted)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(6)
+            .background(bgCard, in: RoundedRectangle(cornerRadius: 20))
+            .overlay(RoundedRectangle(cornerRadius: 20).stroke(strokeSubtle, lineWidth: 1))
+        }
+    }
+
+    private var audioLanguagePicker: some View {
+        let current = VoiceLanguages.normalize(agent.prefs.languageMode)
+        let isPreset = VoiceLanguages.presets.contains { $0.code == current }
+        return VStack(alignment: .leading, spacing: 8) {
+            Text(t("voice.language_label")).font(.caption.weight(.semibold)).foregroundStyle(textPrimary)
+            Menu {
+                ForEach(VoiceLanguages.presets) { option in
+                    Button {
+                        setVoiceLanguage(option.code)
+                    } label: {
+                        let name = option.code == VoiceLanguages.autoCode ? t("lang.auto") : option.nativeName
+                        if option.code == current { Label(name, systemImage: "checkmark") } else { Text(name) }
+                    }
+                }
+                Divider()
+                Button {
+                    otherLanguageCode = isPreset ? "" : current
+                    showOtherLanguage = true
+                } label: {
+                    if isPreset { Text(t("lang.other")) } else { Label(t("lang.other"), systemImage: "checkmark") }
+                }
+            } label: {
+                pickerLabel(voiceLanguageTitle)
+            }
+            Text(current == VoiceLanguages.autoCode
+                 ? t("lang.hint.auto")
+                 : f("lang.hint.locked", VoiceLanguages.displayName(for: current, autoLabel: t("lang.auto"))))
+                .font(.caption2)
+                .foregroundStyle(textMuted)
+        }
+        .alert(t("lang.other_title"), isPresented: $showOtherLanguage) {
+            TextField(t("lang.other_placeholder"), text: $otherLanguageCode)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+            Button(t("common.use")) {
+                let code = otherLanguageCode.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !code.isEmpty { setVoiceLanguage(code) }
+            }
+            Button(t("common.cancel"), role: .cancel) {}
+        } message: {
+            Text(t("lang.other_message"))
+        }
+    }
+
+    private func setVoiceLanguage(_ code: String) {
+        agent.prefs.languageMode = VoiceLanguages.normalize(code)
+        agent.applySettingsIfActive()
+    }
+
     // MARK: - Header
 
     private var headerBar: some View {
@@ -387,7 +533,7 @@ struct ContentView: View {
                 Text("PhoneDive")
                     .font(.system(size: 28, weight: .bold, design: .rounded))
                     .foregroundStyle(textPrimary)
-                Text("iOS 27 Voice & Screen Operator")
+                Text(t("header.tagline"))
                     .font(.caption)
                     .foregroundStyle(textMuted)
             }
@@ -404,9 +550,9 @@ struct ContentView: View {
                                 .fill(agent.controller.isReady ? accentGreen : (agent.controller.devices.isEmpty ? accentRed : accentCyan))
                                 .frame(width: 8, height: 8)
                         }
-                        Text(agent.controller.connecting ? "Connecting"
-                             : agent.controller.isReady ? "Live"
-                             : (agent.controller.devices.isEmpty ? "Set up" : "Ready"))
+                        Text(agent.controller.connecting ? t("header.connecting")
+                             : agent.controller.isReady ? t("header.live")
+                             : (agent.controller.devices.isEmpty ? t("header.set_up") : t("header.ready")))
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(textPrimary)
                     }
@@ -425,7 +571,7 @@ struct ContentView: View {
                         .background(bgCard, in: Circle())
                         .overlay(Circle().stroke(strokeSubtle, lineWidth: 1))
                 }
-                .accessibilityLabel("Settings")
+                .accessibilityLabel(t("common.settings"))
             }
         }
     }
@@ -456,12 +602,12 @@ struct ContentView: View {
                     Text(agent.statusText)
                         .font(.headline)
                         .foregroundStyle(textPrimary)
-                    Text("\(agent.prefs.provider.displayName) · \(agent.prefs.micMode.title) · \(agent.prefs.languageMode.title)")
+                    Text("\(agent.prefs.provider.displayName) · \(agent.prefs.micMode.title) · \(voiceLanguageTitle)")
                         .font(.caption)
                         .foregroundStyle(textMuted)
                     if agent.controller.receivedFrames > 0 {
                         let via = agent.controller.lastTransportMode.isEmpty ? "" : " · \(agent.controller.lastTransportMode)"
-                        Text("Vision active · \(agent.controller.receivedFrames) frames\(via)")
+                        Text(f("hero.vision_active", agent.controller.receivedFrames, via))
                             .font(.caption2)
                             .foregroundStyle(accentCyan)
                     }
@@ -491,8 +637,8 @@ struct ContentView: View {
                         if agent.starting {
                             ProgressView().tint(.white).controlSize(.small)
                         }
-                        Text(agent.starting ? (agent.controller.connecting ? "Connecting to iPhone…" : "Starting…")
-                             : (agent.sessionActive ? "Stop Session" : "Start Diving"))
+                        Text(agent.starting ? (agent.controller.connecting ? t("status.connecting_iphone") : t("status.starting"))
+                             : (agent.sessionActive ? t("hero.stop") : t("hero.start")))
                             .contentTransition(.opacity)
                     }
                         .font(.subheadline.weight(.bold))
@@ -561,7 +707,7 @@ struct ContentView: View {
 
     private var quickCommandBar: some View {
         HStack(spacing: 8) {
-            TextField("Ask or run a command… (AR / EN)", text: $quickCommand)
+            TextField(t("command.placeholder"), text: $quickCommand)
                 .focused($commandFocused)
                 .onChange(of: agent.focusCommandToken) { _, _ in commandFocused = true }
                 .font(.subheadline)
@@ -569,7 +715,7 @@ struct ContentView: View {
                 .submitLabel(.go)
                 .onSubmit { submitQuickCommand() }
 
-            Button("Run") { submitQuickCommand() }
+            Button(t("common.run")) { submitQuickCommand() }
                 .font(.subheadline.weight(.bold))
                 .padding(.horizontal, 16)
                 .padding(.vertical, 9)
@@ -593,12 +739,12 @@ struct ContentView: View {
     // MARK: - Confirm / Error / Transcript Cards
 
     private func confirmCard(question: String) -> some View {
-        let ar = Words.hasArabic(question)
+        let lang = agent.uiLang(for: question)
         return VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 8) {
                 Image(systemName: "shield.lefthalf.filled")
                     .foregroundStyle(.orange)
-                Text("Confirmation Required")
+                Text(t("confirm.required"))
                     .font(.caption.weight(.bold))
                     .foregroundStyle(.orange)
             }
@@ -609,7 +755,7 @@ struct ContentView: View {
                 Button {
                     agent.resolveConfirm(true)
                 } label: {
-                    Text(Prompt.yes(arabic: ar))
+                    Text(Prompt.yes(lang: lang))
                         .font(.subheadline.weight(.bold))
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 10)
@@ -619,7 +765,7 @@ struct ContentView: View {
                 Button {
                     agent.resolveConfirm(false)
                 } label: {
-                    Text(Prompt.no(arabic: ar))
+                    Text(Prompt.no(lang: lang))
                         .font(.subheadline.weight(.bold))
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 10)
@@ -665,7 +811,7 @@ struct ContentView: View {
                     Button {
                         UIPasteboard.general.string = ans
                     } label: {
-                        Label("Copy", systemImage: "doc.on.doc").font(.caption.weight(.semibold))
+                        Label(t("common.copy"), systemImage: "doc.on.doc").font(.caption.weight(.semibold))
                     }
                     .buttonStyle(.bordered)
                     .tint(accentCyan)
@@ -673,7 +819,7 @@ struct ContentView: View {
                     Button {
                         agent.speaker.speak(ans, force: true)
                     } label: {
-                        Label("Speak", systemImage: "speaker.wave.2.fill").font(.caption.weight(.semibold))
+                        Label(t("answer.speak"), systemImage: "speaker.wave.2.fill").font(.caption.weight(.semibold))
                     }
                     .buttonStyle(.bordered)
                     .tint(accentBlue)
@@ -690,18 +836,18 @@ struct ContentView: View {
 
     private var phoneControlCard: some View {
         VStack(alignment: .leading, spacing: 10) {
-            sectionTitle("IPHONE CONTROL (ON-DEVICE)")
+            sectionTitle(t("phone.title"))
             HStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(agent.controller.isReady ? "Connected & Controlling" : agent.controller.statusMessage)
+                    Text(agent.controller.isReady ? t("phone.connected") : agent.controller.statusMessage)
                         .font(.subheadline.weight(.medium))
                         .foregroundStyle(textPrimary)
-                    Text("Tunnel: \(agent.controller.tunnelText) · Paired: \(agent.controller.devices.isEmpty ? "No" : "Yes") · App launch: \(agent.controller.launcher.isAvailable ? "Ready" : "Off")")
+                    Text(f("phone.status_line", agent.controller.tunnelText, agent.controller.devices.isEmpty ? t("common.no") : t("common.yes"), agent.controller.launcher.isAvailable ? t("status.ready") : t("tunnel.off")))
                         .font(.caption2)
                         .foregroundStyle(textMuted)
                 }
                 Spacer()
-                Button(agent.controller.devices.isEmpty ? "Set up" : "Manage") {
+                Button(agent.controller.devices.isEmpty ? t("header.set_up") : t("phone.manage")) {
                     showPairingSheet = true
                 }
                 .font(.caption.weight(.bold))
@@ -723,14 +869,14 @@ struct ContentView: View {
                                 if let report = await agent.controller.probeLoopback() {
                                     probeResultText = report.summaryLine
                                 } else {
-                                    probeResultText = "Controller not initialized."
+                                    probeResultText = t("ctrl.not_initialized") + "."
                                 }
                                 probeBusy = false
                             }
                         } label: {
                             HStack(spacing: 6) {
                                 if probeBusy { ProgressView().controlSize(.mini).tint(.white) }
-                                Text(probeBusy ? "Testing 10.7.0.1:49152…" : "Test Loopback / Cellular")
+                                Text(probeBusy ? t("phone.testing") : t("phone.test"))
                                     .font(.caption.weight(.semibold))
                             }
                             .padding(.horizontal, 12)
@@ -760,7 +906,7 @@ struct ContentView: View {
 
     private var providerSection: some View {
         VStack(alignment: .leading, spacing: 10) {
-            sectionTitle("MODEL (6 PROVIDERS)")
+            sectionTitle(f("section.model", AIProvider.allCases.count))
             VStack(alignment: .leading, spacing: 12) {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
@@ -798,7 +944,7 @@ struct ContentView: View {
     private var providerFields: some View {
         switch agent.prefs.provider {
         case .geminiLive:
-            secureField("Gemini API Key (AI Studio)", text: $agent.prefs.geminiKey)
+            secureField(t("field.gemini_key"), text: $agent.prefs.geminiKey)
             HStack(spacing: 8) {
                 ForEach(["gemini-4-live", "gemini-live-1"], id: \.self) { m in
                     chipButton(m, selected: agent.prefs.geminiLiveModel == m) {
@@ -808,24 +954,24 @@ struct ContentView: View {
             }
             Toggle(isOn: $agent.prefs.quietAfterActions) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Quiet after actions").font(.subheadline)
-                    Text("On: Live speaks only when you ask a question. Off: it can say a short sentence after it acts.")
+                    Text(t("quiet.title")).font(.subheadline)
+                    Text(t("quiet.hint"))
                         .font(.caption2).foregroundStyle(textMuted)
                 }
             }
             .tint(accentGreen)
             HStack(spacing: 8) {
-                Text("Keep-alive:").font(.caption).foregroundStyle(textMuted)
-                chipButton("45s", selected: agent.prefs.liveIdleDisconnectSeconds == 45) {
+                Text(t("keepalive.label")).font(.caption).foregroundStyle(textMuted)
+                chipButton(t("keepalive.45"), selected: agent.prefs.liveIdleDisconnectSeconds == 45) {
                     agent.prefs.liveIdleDisconnectSeconds = 45
                 }
-                chipButton("10 min", selected: agent.prefs.liveIdleDisconnectSeconds == 600) {
+                chipButton(t("keepalive.10m"), selected: agent.prefs.liveIdleDisconnectSeconds == 600) {
                     agent.prefs.liveIdleDisconnectSeconds = 600
                 }
             }
 
         case .openaiRealtime:
-            secureField("OpenAI API Key (sk-…)", text: $agent.prefs.openaiKey)
+            secureField(t("field.openai_key"), text: $agent.prefs.openaiKey)
             HStack(spacing: 8) {
                 ForEach(["gpt-realtime-2.1", "gpt-realtime-2.1-mini", "gpt-realtime-2"], id: \.self) { m in
                     chipButton(m, selected: agent.prefs.openaiRealtimeModel == m) {
@@ -835,13 +981,13 @@ struct ContentView: View {
             }
             Toggle(isOn: $agent.prefs.quietAfterActions) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Quiet after actions").font(.subheadline)
-                    Text("On: Live speaks only when you ask a question. Off: it can say a short sentence after it acts.")
+                    Text(t("quiet.title")).font(.subheadline)
+                    Text(t("quiet.hint"))
                         .font(.caption2).foregroundStyle(textMuted)
                 }
             }
             .tint(accentGreen)
-            Text("Uses the official OpenAI Realtime API (24 kHz voice + live screen + tools) with your OpenAI API key.")
+            Text(t("openai.note"))
                 .font(.caption2).foregroundStyle(textMuted)
 
         case .chatgpt:
@@ -849,17 +995,17 @@ struct ContentView: View {
                 Button {
                     Task {
                         authBusy = true
-                        authStatus = "Opening ChatGPT sign-in…"
+                        authStatus = t("chatgpt.opening")
                         do {
                             let models = try await agent.chatGptAuth.signIn(newAccount: false)
-                            authStatus = "Signed in (\(models.count) models loaded)"
+                            authStatus = f("chatgpt.signed_in", models.count)
                         } catch {
                             authStatus = error.localizedDescription
                         }
                         authBusy = false
                     }
                 } label: {
-                    Text(agent.prefs.chatGptSignedIn ? "Reconnect ChatGPT" : "Sign in with ChatGPT")
+                    Text(agent.prefs.chatGptSignedIn ? t("chatgpt.reconnect") : t("setup.sign_in_chatgpt"))
                         .font(.caption.weight(.bold))
                         .padding(.horizontal, 14)
                         .padding(.vertical, 9)
@@ -869,8 +1015,8 @@ struct ContentView: View {
                 .disabled(authBusy)
 
                 if agent.prefs.chatGptSignedIn {
-                    Button("Sign Out") {
-                        Task { await agent.chatGptAuth.signOut(); authStatus = "Signed out" }
+                    Button(t("chatgpt.sign_out")) {
+                        Task { await agent.chatGptAuth.signOut(); authStatus = t("chatgpt.signed_out") }
                     }
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(accentRed)
@@ -883,7 +1029,7 @@ struct ContentView: View {
             thinkingPicker
 
         case .deepseek:
-            secureField("DeepSeek API Key", text: $agent.prefs.deepseekKey)
+            secureField(t("field.deepseek_key"), text: $agent.prefs.deepseekKey)
             HStack(spacing: 8) {
                 ForEach(["deepseek-flash", "deepseek-chat"], id: \.self) { m in
                     chipButton(m, selected: agent.prefs.deepseekModel == m) {
@@ -894,12 +1040,12 @@ struct ContentView: View {
             thinkingPicker
 
         case .geminiFlash:
-            secureField("Gemini API Key (AI Studio)", text: $agent.prefs.geminiKey)
-            plainField("Model", text: $agent.prefs.geminiFlashModel)
+            secureField(t("field.gemini_key"), text: $agent.prefs.geminiKey)
+            plainField(t("field.model"), text: $agent.prefs.geminiFlashModel)
             thinkingPicker
 
         case .claude:
-            plainField("Bridge URL (e.g. http://192.168.1.10:8765)", text: $agent.prefs.bridgeUrl)
+            plainField(t("field.bridge_url"), text: $agent.prefs.bridgeUrl)
             HStack(spacing: 8) {
                 ForEach(["sonnet", "haiku", "opus"], id: \.self) { m in
                     chipButton(m, selected: agent.prefs.claudeModel == m) {
@@ -912,7 +1058,7 @@ struct ContentView: View {
 
     private var thinkingPicker: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("Thinking").font(.caption.weight(.semibold)).foregroundStyle(textPrimary)
+            Text(t("thinking.label")).font(.caption.weight(.semibold)).foregroundStyle(textPrimary)
             HStack(spacing: 8) {
                 ForEach(ThinkingMode.allCases) { mode in
                     chipButton(mode.title, selected: agent.prefs.thinkingMode == mode) {
@@ -928,9 +1074,9 @@ struct ContentView: View {
 
     private var voiceSection: some View {
         VStack(alignment: .leading, spacing: 10) {
-            sectionTitle("VOICE & SPEECH")
+            sectionTitle(t("section.voice"))
             VStack(alignment: .leading, spacing: 12) {
-                Text("Listening Mode").font(.caption.weight(.semibold)).foregroundStyle(textPrimary)
+                Text(t("voice.listening_mode")).font(.caption.weight(.semibold)).foregroundStyle(textPrimary)
                 HStack(spacing: 8) {
                     ForEach(MicMode.allCases) { m in
                         chipButton(m.title, selected: agent.prefs.micMode == m) {
@@ -943,23 +1089,14 @@ struct ContentView: View {
 
                 Divider().overlay(strokeSubtle)
 
-                Text("Language").font(.caption.weight(.semibold)).foregroundStyle(textPrimary)
-                HStack(spacing: 8) {
-                    ForEach(LanguageMode.allCases) { mode in
-                        chipButton(mode.title, selected: agent.prefs.languageMode == mode) {
-                            agent.prefs.languageMode = mode
-                            agent.applySettingsIfActive()
-                        }
-                    }
-                }
-                Text(agent.prefs.languageMode.hint).font(.caption2).foregroundStyle(textMuted)
+                audioLanguagePicker
 
                 Divider().overlay(strokeSubtle)
 
-                Text("Pause That Ends Your Sentence").font(.caption.weight(.semibold)).foregroundStyle(textPrimary)
+                Text(t("voice.pause_title")).font(.caption.weight(.semibold)).foregroundStyle(textPrimary)
                 HStack(spacing: 8) {
                     ForEach([800, 1200, 1800, 2500], id: \.self) { ms in
-                        let label = String(format: "%.1fs", Double(ms) / 1000.0)
+                        let label = f("voice.pause_chip", Double(ms) / 1000.0)
                         chipButton(label, selected: agent.prefs.pauseMs == ms) {
                             agent.prefs.pauseMs = ms
                         }
@@ -968,7 +1105,7 @@ struct ContentView: View {
 
                 Divider().overlay(strokeSubtle)
 
-                Text("Spoken Replies").font(.caption.weight(.semibold)).foregroundStyle(textPrimary)
+                Text(t("voice.spoken_replies")).font(.caption.weight(.semibold)).foregroundStyle(textPrimary)
                 HStack(spacing: 8) {
                     ForEach(TtsMode.allCases) { mode in
                         chipButton(mode.title, selected: agent.prefs.ttsMode == mode) {
@@ -991,7 +1128,7 @@ struct ContentView: View {
                 withAnimation { showAdvanced.toggle() }
             } label: {
                 HStack {
-                    Text("Routines, Notes, Options & Logs")
+                    Text(t("adv.title"))
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(textMuted)
                     Spacer()
@@ -1005,11 +1142,11 @@ struct ContentView: View {
                 VStack(alignment: .leading, spacing: 14) {
                     // Toggles
                     VStack(spacing: 10) {
-                        Toggle("Instant URL & App Teleportation", isOn: $agent.prefs.teleportEnabled)
-                        Toggle("960px Vision + Set-of-Marks (#N)", isOn: $agent.prefs.setOfMarks)
-                        Toggle("Skill Macro Replay (0-LLM)", isOn: $agent.prefs.macroReplayEnabled)
-                        Toggle("Phone Brain (Clipboard & OTP)", isOn: $agent.prefs.phoneBrainEnabled)
-                        Toggle("Embedded Loopback Tunnel", isOn: $agent.prefs.useEmbeddedTunnel)
+                        Toggle(t("adv.teleport"), isOn: $agent.prefs.teleportEnabled)
+                        Toggle(t("adv.som"), isOn: $agent.prefs.setOfMarks)
+                        Toggle(t("adv.macro"), isOn: $agent.prefs.macroReplayEnabled)
+                        Toggle(t("adv.brain"), isOn: $agent.prefs.phoneBrainEnabled)
+                        Toggle(t("adv.tunnel"), isOn: $agent.prefs.useEmbeddedTunnel)
                     }
                     .font(.subheadline)
                     .tint(accentBlue)
@@ -1019,11 +1156,11 @@ struct ContentView: View {
 
                     // Per-App Notes
                     VStack(alignment: .leading, spacing: 10) {
-                        Text("Per-App Personal Notes").font(.subheadline.weight(.bold)).foregroundStyle(textPrimary)
+                        Text(t("adv.notes_title")).font(.subheadline.weight(.bold)).foregroundStyle(textPrimary)
                         HStack(spacing: 8) {
-                            plainField("App (or global)", text: $newNoteApp)
-                            plainField("Note", text: $newNoteText)
-                            Button("Save") {
+                            plainField(t("adv.app_field"), text: $newNoteApp)
+                            plainField(t("common.note"), text: $newNoteText)
+                            Button(t("common.save")) {
                                 agent.memory.setAppNote(app: newNoteApp, note: newNoteText)
                                 newNoteApp = ""; newNoteText = ""
                             }
@@ -1049,15 +1186,15 @@ struct ContentView: View {
 
                     // Saved Routines
                     VStack(alignment: .leading, spacing: 10) {
-                        Text("Saved Routines (\(agent.memory.macros.count))").font(.subheadline.weight(.bold)).foregroundStyle(textPrimary)
+                        Text(f("adv.routines", agent.memory.macros.count)).font(.subheadline.weight(.bold)).foregroundStyle(textPrimary)
                         ForEach(agent.memory.macros) { macro in
                             HStack {
                                 VStack(alignment: .leading) {
                                     Text(macro.name).font(.caption.weight(.bold)).foregroundStyle(textPrimary)
-                                    Text("\(macro.steps.count) steps · \(macro.runs) runs").font(.caption2).foregroundStyle(textMuted)
+                                    Text(f("adv.routine_meta", macro.steps.count, macro.runs)).font(.caption2).foregroundStyle(textMuted)
                                 }
                                 Spacer()
-                                Button("Run") { agent.handle(macro.trigger) }
+                                Button(t("common.run")) { agent.handle(macro.trigger) }
                                     .font(.caption.weight(.bold))
                                     .foregroundStyle(accentCyan)
                                 Button { agent.memory.deleteMacro(id: macro.id) } label: {
@@ -1073,9 +1210,9 @@ struct ContentView: View {
                     // Live Log
                     VStack(alignment: .leading, spacing: 6) {
                         HStack {
-                            Text("Diagnostic Log").font(.subheadline.weight(.bold)).foregroundStyle(textPrimary)
+                            Text(t("adv.log")).font(.subheadline.weight(.bold)).foregroundStyle(textPrimary)
                             Spacer()
-                            Button("Copy") {
+                            Button(t("common.copy")) {
                                 UIPasteboard.general.string = agent.logs.joined(separator: "\n")
                             }.font(.caption).foregroundStyle(accentCyan)
                         }
@@ -1150,7 +1287,7 @@ extension ContentView {
         let effort = prefs.chatGptEffectiveEffort(model)
 
         VStack(alignment: .leading, spacing: 6) {
-            Text("Model").font(.caption.weight(.bold)).foregroundStyle(.secondary)
+            Text(t("field.model")).font(.caption.weight(.bold)).foregroundStyle(.secondary)
             Menu {
                 ForEach(models) { m in
                     Button {
@@ -1160,7 +1297,7 @@ extension ContentView {
                     }
                 }
                 if models.isEmpty {
-                    Text(prefs.chatGptSignedIn ? "No model list yet. Tap Refresh list." : "Sign in to load your model list.")
+                    Text(prefs.chatGptSignedIn ? t("gpt.no_list_signed_in") : t("gpt.sign_in_to_load"))
                 }
             } label: {
                 pickerLabel(info?.name ?? model)
@@ -1168,16 +1305,16 @@ extension ContentView {
             if let info, !info.description.isEmpty {
                 Text(info.description).font(.caption2).foregroundStyle(.secondary)
             } else if info == nil, !models.isEmpty {
-                Text("This model is not in your list.").font(.caption2).foregroundStyle(.orange)
+                Text(t("gpt.not_in_list")).font(.caption2).foregroundStyle(.orange)
             }
             HStack(spacing: 8) {
-                TextField("Other model id", text: $customModel)
+                TextField(t("gpt.other_id"), text: $customModel)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                     .font(.caption)
                     .padding(8)
                     .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
-                Button("Use") {
+                Button(t("common.use")) {
                     let id = customModel.trimmingCharacters(in: .whitespacesAndNewlines)
                     if !id.isEmpty { agent.prefs.chatGptModel = id; customModel = "" }
                 }
@@ -1185,19 +1322,19 @@ extension ContentView {
                 .disabled(customModel.trimmingCharacters(in: .whitespaces).isEmpty)
             }
 
-            Text("Reasoning").font(.caption.weight(.bold)).foregroundStyle(.secondary).padding(.top, 4)
+            Text(t("gpt.reasoning")).font(.caption.weight(.bold)).foregroundStyle(.secondary).padding(.top, 4)
             Menu {
                 ForEach(efforts, id: \.self) { e in
                     Button {
                         agent.prefs.chatGptEfforts[model] = e
                     } label: {
-                        if e == effort { Label(Self.effortLabel(e), systemImage: "checkmark") } else { Text(Self.effortLabel(e)) }
+                        if e == effort { Label(effortLabel(e), systemImage: "checkmark") } else { Text(effortLabel(e)) }
                     }
                 }
             } label: {
-                pickerLabel(Self.effortLabel(effort))
+                pickerLabel(effortLabel(effort))
             }
-            Text("Higher levels think longer, so each phone step takes more time.")
+            Text(t("gpt.effort_hint"))
                 .font(.caption2).foregroundStyle(.secondary)
 
             if prefs.chatGptSignedIn {
@@ -1206,7 +1343,7 @@ extension ContentView {
                         refreshingModels = true
                         do {
                             let list = try await agent.chatGptAuth.refreshModels()
-                            authStatus = "\(list.count) models loaded"
+                            authStatus = f("gpt.models_loaded", list.count)
                         } catch {
                             authStatus = error.localizedDescription
                         }
@@ -1215,7 +1352,7 @@ extension ContentView {
                 } label: {
                     HStack(spacing: 6) {
                         if refreshingModels { ProgressView().controlSize(.mini) }
-                        Text(refreshingModels ? "Refreshing…" : "Refresh list")
+                        Text(refreshingModels ? t("gpt.refreshing") : t("gpt.refresh"))
                     }
                     .font(.caption.weight(.semibold))
                 }
@@ -1225,8 +1362,9 @@ extension ContentView {
         }
     }
 
-    static func effortLabel(_ e: String) -> String {
-        e == "xhigh" ? "Extra high" : e.prefix(1).uppercased() + e.dropFirst()
+    func effortLabel(_ e: String) -> String {
+        let localized = t("effort.\(e)")
+        return localized == "effort.\(e)" ? e.prefix(1).uppercased() + e.dropFirst() : localized
     }
 
     func pickerLabel(_ text: String) -> some View {

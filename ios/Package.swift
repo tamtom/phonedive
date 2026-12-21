@@ -15,6 +15,8 @@ let package = Package(
             name: "PhoneDiveLogic",
             path: "PhoneDiveApp",
             exclude: [
+                "Assets.xcassets",
+                "Resources",
                 "AppIntents.swift", "BackgroundKeepAlive.swift", "ChatGptAuth.swift",
                 "ContentView.swift", "DebugBridge.swift", "DiagnosticsLog.swift",
                 "DirectLoopbackSession.swift", "GeminiLiveClient.swift", "LocalTools.swift",

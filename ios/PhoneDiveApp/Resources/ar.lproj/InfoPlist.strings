@@ -1,0 +1,5 @@
+/* PhoneDive — ar */
+"CFBundleDisplayName" = "PhoneDive";
+"NSMicrophoneUsageDescription" = "يستمع PhoneDive إلى أوامرك الصوتية ومحادثاتك عند بدء الجلسة.";
+"NSSpeechRecognitionUsageDescription" = "يستخدم PhoneDive التعرّف على الكلام على الجهاز كخيار احتياطي دون اتصال عند غياب مفتاح Gemini أو الشبكة.";
+"NSLocalNetworkUsageDescription" = "يستخدم PhoneDive الشبكة المحلية والنفق المحلي المدمج للاقتران بهذا الآيفون والتحكم به على الجهاز.";

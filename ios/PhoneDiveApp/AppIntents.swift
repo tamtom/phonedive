@@ -32,8 +32,10 @@ final class PhoneDiveIntentBridge {
 }
 
 struct StartPhoneDiveIntent: AppIntent {
-    static let title: LocalizedStringResource = "Start PhoneDive"
-    static let description = IntentDescription("Open PhoneDive and start listening to control your iPhone by voice.")
+    static let title = LocalizedStringResource("intent.start.title", defaultValue: "Start PhoneDive")
+    static let description = IntentDescription(
+        LocalizedStringResource("intent.start.description", defaultValue: "Open PhoneDive and start listening to control your iPhone by voice.")
+    )
     static let openAppWhenRun = true
 
     @MainActor
@@ -44,11 +46,13 @@ struct StartPhoneDiveIntent: AppIntent {
 }
 
 struct AskPhoneDiveIntent: AppIntent {
-    static let title: LocalizedStringResource = "Ask PhoneDive"
-    static let description = IntentDescription("Send a command or question directly to PhoneDive.")
+    static let title = LocalizedStringResource("intent.ask.title", defaultValue: "Ask PhoneDive")
+    static let description = IntentDescription(
+        LocalizedStringResource("intent.ask.description", defaultValue: "Send a command or question directly to PhoneDive.")
+    )
     static let openAppWhenRun = true
 
-    @Parameter(title: "Command or Question")
+    @Parameter(title: LocalizedStringResource("intent.ask.param", defaultValue: "Command or Question"))
     var command: String
 
     @MainActor
@@ -67,7 +71,7 @@ struct PhoneDiveAppShortcuts: AppShortcutsProvider {
                 "Dive in with \(.applicationName)",
                 "Listen with \(.applicationName)"
             ],
-            shortTitle: "Start PhoneDive",
+            shortTitle: LocalizedStringResource("intent.start.short", defaultValue: "Start PhoneDive"),
             systemImageName: "waveform.circle.fill"
         )
         AppShortcut(
@@ -76,7 +80,7 @@ struct PhoneDiveAppShortcuts: AppShortcutsProvider {
                 "Ask \(.applicationName)",
                 "Run command in \(.applicationName)"
             ],
-            shortTitle: "Ask PhoneDive",
+            shortTitle: LocalizedStringResource("intent.ask.short", defaultValue: "Ask PhoneDive"),
             systemImageName: "bolt.circle.fill"
         )
     }

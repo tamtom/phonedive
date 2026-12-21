@@ -52,9 +52,14 @@ object LocalTools {
     /** Returns an instant local answer if the request is math, unit conversion, world time, or device status. */
     fun answer(ctx: Context, raw: String): String? {
         val text = arabicDigitsToLatin(raw).trim()
-        val ar = Words.hasArabic(raw)
-        deviceStatus(ctx, text, ar)?.let { return it }
-        worldTime(text, ar)?.let { return it }
+        val ar = when (Prefs(ctx).languageMode) {
+            "ar" -> true
+            "en" -> false
+            else -> Words.hasArabic(raw)
+        }
+        val res = Strings.of(ctx, ar)
+        deviceStatus(ctx, res, text, ar)?.let { return it }
+        worldTime(res, text)?.let { return it }
         unitConvert(text, ar)?.let { return it }
         calculate(text)?.let { return it }
         return null
@@ -62,7 +67,7 @@ object LocalTools {
 
     // ---- Device Status (Battery, Storage, Local Time/Date) ----
 
-    private fun deviceStatus(ctx: Context, text: String, ar: Boolean): String? {
+    private fun deviceStatus(ctx: Context, res: Context, text: String, ar: Boolean): String? {
         val n = Words.norm(text)
         if (n in setOf("battery", "battery level", "how much battery", "how much battery is left", "البطاريه", "كم البطاريه", "قديش البطاريه", "شحن البطاريه")) {
             val bm = ctx.getSystemService(BatteryManager::class.java)
@@ -70,20 +75,21 @@ object LocalTools {
             val intent = ctx.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
             val status = intent?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
             val charging = status == BatteryManager.BATTERY_STATUS_CHARGING || status == BatteryManager.BATTERY_STATUS_FULL
-            return if (ar) "البطارية $pct%${if (charging) " (قيد الشحن)" else ""}"
-            else "Battery $pct%${if (charging) " (charging)" else ""}"
+            return res.getString(
+                if (charging) R.string.local_battery_charging_fmt else R.string.local_battery_fmt,
+                pct,
+            )
         }
         if (n in setOf("storage", "free storage", "how much storage is left", "المساحه", "التخزين", "كم ضايل مساحه", "قديش المساحه")) {
             val st = StatFs(Environment.getDataDirectory().path)
             val freeGb = st.availableBytes / (1024.0 * 1024.0 * 1024.0)
             val totalGb = st.totalBytes / (1024.0 * 1024.0 * 1024.0)
-            return if (ar) "المساحة المتاحة %.1f GB من %.0f GB".format(Locale.US, freeGb, totalGb)
-            else "%.1f GB free / %.0f GB".format(Locale.US, freeGb, totalGb)
+            return res.getString(R.string.local_storage_fmt, freeGb, totalGb)
         }
         if (n in setOf("what time is it", "time", "current time", "الساعه كم", "قديش الساعه", "كم الساعه")) {
             val now = ZonedDateTime.now()
             val t = now.format(DateTimeFormatter.ofPattern("h:mm a", Locale.US))
-            return if (ar) "الساعة الآن $t" else t
+            return res.getString(R.string.local_time_fmt, t)
         }
         if (n in setOf("what day is it", "what is the date", "today s date", "اليوم شو", "كم التاريخ", "شو التاريخ اليوم")) {
             val now = ZonedDateTime.now()
@@ -118,13 +124,13 @@ object LocalTools {
 
     private val timeInRx = Regex("""^(?:what(?:'s| is) the time in|time in|كم الساعه في|قديش الساعه في|الساعه في|الوقت في)\s+(.+?)\??$""")
 
-    private fun worldTime(text: String, ar: Boolean): String? {
+    private fun worldTime(res: Context, text: String): String? {
         val m = timeInRx.matchEntire(Words.norm(text)) ?: return null
         val city = m.groupValues[1].trim()
         val zoneId = cities[city] ?: return null
         val z = ZonedDateTime.now(ZoneId.of(zoneId))
         val time = z.format(DateTimeFormatter.ofPattern("HH:mm (h:mm a), EEE d MMM", Locale.US))
-        return if (ar) "الوقت في $city: $time" else "Time in ${city.replaceFirstChar { it.uppercase() }}: $time"
+        return res.getString(R.string.local_world_time_fmt, city.replaceFirstChar { it.uppercase() }, time)
     }
 
     // ---- Unit Conversions ----

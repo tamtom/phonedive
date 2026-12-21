@@ -23,8 +23,10 @@ public enum PhoneDiveActivityActions {
 
 /// Control Center & Lock Screen 1-tap button that opens PhoneDive and starts listening immediately.
 public struct StartPhoneDiveControlIntent: AppIntent {
-    public static let title: LocalizedStringResource = "Start PhoneDive"
-    public static let description = IntentDescription("Open PhoneDive and start voice control.")
+    public static let title = LocalizedStringResource("intent.start.title", defaultValue: "Start PhoneDive")
+    public static let description = IntentDescription(
+        LocalizedStringResource("intent.control.description", defaultValue: "Open PhoneDive and start voice control.")
+    )
     public static let openAppWhenRun = true
 
     public init() {}
@@ -39,7 +41,7 @@ public struct StartPhoneDiveControlIntent: AppIntent {
 /// A Live Activity button that acts without opening PhoneDive, so the user stays in the current app.
 /// The action is one of: listen, stop, confirm-yes, confirm-no.
 public struct PhoneDiveActivityButtonIntent: LiveActivityIntent {
-    public static let title: LocalizedStringResource = "PhoneDive Island Button"
+    public static let title = LocalizedStringResource("intent.island_button.title", defaultValue: "PhoneDive Island Button")
     public static let isDiscoverable = false
 
     @Parameter(title: "Action")
@@ -61,7 +63,7 @@ public struct PhoneDiveActivityButtonIntent: LiveActivityIntent {
 /// The island Talk button. iOS lets an app start the microphone from the background only
 /// through an `AudioRecordingIntent` while its Live Activity shows.
 public struct PhoneDiveListenIntent: AudioRecordingIntent, LiveActivityIntent {
-    public static let title: LocalizedStringResource = "Talk to PhoneDive"
+    public static let title = LocalizedStringResource("intent.talk.title", defaultValue: "Talk to PhoneDive")
     public static let isDiscoverable = false
 
     public init() {}

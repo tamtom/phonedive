@@ -28,14 +28,7 @@ public enum AIProvider: String, CaseIterable, Identifiable, Codable, Sendable {
     }
 
     public var subtitle: String {
-        switch self {
-        case .geminiLive: return "Full-duplex real-time voice + screen (Gemini)"
-        case .openaiRealtime: return "Skydive-style full-duplex voice + screen (OpenAI API)"
-        case .chatgpt: return "Official Sign in with ChatGPT (fast Responses API)"
-        case .deepseek: return "Ultra-fast streaming actions ($0.003/1M cached)"
-        case .geminiFlash: return "Free AI Studio vision + streaming"
-        case .claude: return "Your Claude Pro/Max via local bridge"
-        }
+        L10n.t("provider.subtitle.\(rawValue)")
     }
 }
 
@@ -46,21 +39,9 @@ public enum MicMode: String, CaseIterable, Identifiable, Sendable {
 
     public var id: String { rawValue }
 
-    public var title: String {
-        switch self {
-        case .smart: return "Smart PTT"
-        case .live: return "Hands-Free"
-        case .type: return "Type Only"
-        }
-    }
+    public var title: String { L10n.t("mic.\(rawValue).title") }
 
-    public var hint: String {
-        switch self {
-        case .smart: return "Mic stays OFF at rest. Tap orb, Dynamic Island, or Action Button to speak; auto-sleeps after follow-up."
-        case .live: return "Always listening with VoiceProcessing echo cancellation and AI side-conversation filter."
-        case .type: return "Silent typed commands only — microphone never opens."
-        }
-    }
+    public var hint: String { L10n.t("mic.\(rawValue).hint") }
 }
 
 public enum TtsMode: String, CaseIterable, Identifiable, Sendable {
@@ -70,37 +51,7 @@ public enum TtsMode: String, CaseIterable, Identifiable, Sendable {
 
     public var id: String { rawValue }
 
-    public var title: String {
-        switch self {
-        case .off: return "Quiet"
-        case .gemini: return "Gemini Voice"
-        case .system: return "iOS Voice"
-        }
-    }
-}
-
-public enum LanguageMode: String, CaseIterable, Identifiable, Sendable {
-    case arabic = "ar"
-    case english = "en"
-    case auto = "auto"
-
-    public var id: String { rawValue }
-
-    public var title: String {
-        switch self {
-        case .arabic: return "العربية"
-        case .english: return "English"
-        case .auto: return "Auto"
-        }
-    }
-
-    public var hint: String {
-        switch self {
-        case .arabic: return "Arabic only — never switches to English even when you say English app names like WhatsApp or Almosafer."
-        case .english: return "English only — never switches to Arabic."
-        case .auto: return "Matches each sentence cleanly without mixing languages in one reply."
-        }
-    }
+    public var title: String { L10n.t("tts.\(rawValue).title") }
 }
 
 public enum ThinkingMode: String, CaseIterable, Identifiable, Sendable {
@@ -110,21 +61,9 @@ public enum ThinkingMode: String, CaseIterable, Identifiable, Sendable {
 
     public var id: String { rawValue }
 
-    public var title: String {
-        switch self {
-        case .auto: return "Adaptive"
-        case .off: return "Off (Fastest)"
-        case .low: return "Always Low"
-        }
-    }
+    public var title: String { L10n.t("thinking.\(rawValue).title") }
 
-    public var hint: String {
-        switch self {
-        case .auto: return "0-thinking speed on routine taps; auto-enables light reasoning when stuck, sparse, or multi-step."
-        case .off: return "Thinking always disabled for minimum latency on every turn."
-        case .low: return "Light reasoning enabled on every turn (slightly slower, smarter on complex screens)."
-        }
-    }
+    public var hint: String { L10n.t("thinking.\(rawValue).hint") }
 }
 
 public enum SttEngine: String, CaseIterable, Identifiable, Sendable {
@@ -133,12 +72,7 @@ public enum SttEngine: String, CaseIterable, Identifiable, Sendable {
 
     public var id: String { rawValue }
 
-    public var title: String {
-        switch self {
-        case .gemini: return "Gemini Live STT"
-        case .apple: return "Apple On-Device"
-        }
-    }
+    public var title: String { L10n.t("stt.\(rawValue).title") }
 }
 
 /// Encrypted Keychain + UserDefaults preferences, mirroring Android `Prefs.kt` 1-to-1.
@@ -230,10 +164,20 @@ final class PhoneDivePrefs {
     var languages: String {
         didSet { defaults.set(languages, forKey: "languages") }
     }
-    /// Strict spoken/reply language mode: `.arabic` (default for Arabic demos), `.english`, or `.auto` (no mixing).
-    var languageMode: LanguageMode {
-        didSet { defaults.set(languageMode.rawValue, forKey: "language_mode") }
+    /// The language of the interface. English is the default.
+    var appLanguage: AppLanguage {
+        didSet { defaults.set(appLanguage.rawValue, forKey: L10n.languageKey) }
     }
+    /// The language of the audio input and of the AI replies: `"en"` (default), `"auto"`, or any BCP-47 code such as `"es"` or `"sv-SE"`.
+    var languageMode: String {
+        didSet {
+            let normalized = VoiceLanguages.normalize(languageMode)
+            if normalized != languageMode { languageMode = normalized; return }
+            defaults.set(languageMode, forKey: "language_mode")
+        }
+    }
+    /// The locale for speech recognition when the language is `auto`.
+    var primaryLanguage: String { languageList.first ?? "en-US" }
     var sttEngine: SttEngine {
         didSet { defaults.set(sttEngine.rawValue, forKey: "stt_engine") }
     }
@@ -337,7 +281,7 @@ final class PhoneDivePrefs {
 
     var languageList: [String] {
         let list = languages.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
-        return list.isEmpty ? ["ar-JO", "en-US"] : list
+        return list.isEmpty ? ["en-US", "ar-JO"] : list
     }
 
     init() {
@@ -374,8 +318,9 @@ final class PhoneDivePrefs {
 
         self.micMode = MicMode(rawValue: d.string(forKey: "mic_mode") ?? "live") ?? .live
         self.followUpSeconds = d.object(forKey: "follow_up_sec") as? Int ?? 8
-        self.languages = d.string(forKey: "languages") ?? "ar-JO,en-US"
-        self.languageMode = LanguageMode(rawValue: d.string(forKey: "language_mode") ?? "ar") ?? .arabic
+        self.languages = d.string(forKey: "languages") ?? "en-US,ar-JO"
+        self.appLanguage = AppLanguage.from(code: d.string(forKey: L10n.languageKey))
+        self.languageMode = VoiceLanguages.normalize(d.string(forKey: "language_mode"))
         self.sttEngine = SttEngine(rawValue: d.string(forKey: "stt_engine") ?? "gemini") ?? .gemini
         self.sttModel = d.string(forKey: "stt_model") ?? "gemini-transcribe-live-1"
         self.pauseMs = d.object(forKey: "pause_ms") as? Int ?? 1200

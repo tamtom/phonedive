@@ -1,56 +1,103 @@
-# PhoneDive
+<div align="center">
+  <img src="docs/assets/phonedive-icon.png" alt="PhoneDive Icon" width="120" height="120" />
+  <h1>PhoneDive</h1>
+  <p><strong>Real-time voice, vision, and on-device AI operator for Android &amp; iOS — with zero provider lock-in.</strong></p>
+  <p>
+    <img src="https://img.shields.io/badge/Android-13%E2%80%9316%20(Kotlin)-3DDC84?style=flat-square&logo=android&logoColor=white" alt="Android" />
+    <img src="https://img.shields.io/badge/iOS-27%20(Swift%206%20%2B%20Rust)-007AFF?style=flat-square&logo=apple&logoColor=white" alt="iOS" />
+    <img src="https://img.shields.io/badge/AI%20Providers-6%20Built--in-3B82F6?style=flat-square" alt="6 Providers" />
+    <img src="https://img.shields.io/badge/Voice%20Languages-18%2B%20%26%20Custom-06B6D4?style=flat-square" alt="Languages" />
+  </p>
+</div>
 
-**Real-time voice, vision, and on-device AI operator for Android & iOS 27 — with zero provider lock-in.**
+---
 
-## Monorepo Layout
+PhoneDive sees your live screen, hears your voice, and drives any app on **Android** or **iPhone** directly from the device — no cloud relay, no desktop tether after setup, and full choice of AI model.
 
-```text
-phonedive/
-├── android/      # Android 13–16 (API 33–36) app (`app.phonedive`)
-├── ios/          # iOS 27 standalone Swift 6 app (`PhoneDive` + `PhoneDiveTunnel` + `PhoneDiveActivity`)
-├── bridge/       # Shared Claude Code local bridge (`claude-bridge.mjs`)
-├── docs/         # Architecture & parity matrix
-└── tools/        # Android (`dev.sh`) & iOS (`ios-build.sh`) CLI helpers
-```
+## Highlights
 
-## Shared Capabilities (Android & iOS)
+- **Real-Time Screen & Voice Control:** Full-duplex live audio + visual grounding with event-driven settle detection (waits for animations to finish instead of hardcoded sleeps), numbered Set-of-Marks (`#N`), and sub-second direct app launch.
+- **6 AI Providers, Zero Lock-In:** Switch live between **Gemini Live**, **OpenAI Realtime**, **ChatGPT (Sign in with ChatGPT)**, **DeepSeek**, **Gemini Flash**, and **Claude Code** right from the cockpit.
+- **Universal Voice & UI Languages:**
+  - **Voice & AI Language:** English (default), Auto-detect (no mid-reply language mixing), 16+ built-in global presets (Arabic, Spanish, French, German, Italian, Portuguese, Turkish, Russian, Hindi, Urdu, Chinese, Japanese, Korean, Indonesian, Dutch, Polish), plus any custom BCP-47 code.
+  - **App UI Language:** English (default) & Arabic (`العربية`) with instant runtime switching and full RTL/LTR layout support.
+- **Fast Deterministic Shortcuts:** 0ms offline tools (battery, storage, time, world clock, calculator, conversions), 1-step URL/intent teleportation (`maps`, `navigate`, `yt`, `settings`, `whatsapp`, `shortcut`), teach-by-showing **Routines** (0-LLM replay), and **Phone Brain** (clipboard / OTP context).
+- **Built-In Safety Guard:** Explicit spoken or tapped **Yes / No** confirmation before sending messages, calling, deleting, paying, buying, installing, or interacting with password/permission dialogs.
 
-- **5-Provider AI Brain (Zero Lock-In):**
-  - **Gemini Live (`gemini-4-live` / `gemini-live-1`)** — Full-duplex WebSocket (`BidiGenerateContent` + `contextWindowCompression` + `sessionResumption` + configurable keep-alive), native Jordanian Arabic + English code-mixing, hardware AEC/NS, live screen frames, native tool calling, and strict silent-action muting (never narrates after actions).
-  - **ChatGPT Subscription (Official OpenAI SIWC PKCE OAuth)** — Policy-compliant `chatgpt.tokens.use.direct` hitting the public Responses API (`POST /v1/responses`, `store: false`, `stream: true`) using your own ChatGPT plan.
-  - **DeepSeek (`deepseek-flash` / `deepseek-chat`)** — Streaming line-by-line execution with prompt-cache-first ordering.
-  - **Gemini 3.8 Flash** — Free Google AI Studio multimodal vision + SSE streaming.
-  - **Claude Code Bridge** — Your own Claude Pro/Max subscription via `bridge/claude-bridge.mjs`.
-- **Anti-Hijack 3-Mode Speaking UX:** Smart PTT (default, mic OFF at rest + follow-up window), Hands-Free Live (AEC/NS + side-conversation filter), and Silent Type.
-- **Streaming Bilingual Speech-to-Text:** `gemini-transcribe-live-1` with configurable end-of-speech pause (default `1.2s`), early-open while speaking, debug WAV ring buffer (`stt/`), and offline fallback (Android `SpeechRecognizer` / Apple `SFSpeechRecognizer`).
-- **Natural Bilingual Voice Output:** Quiet text-card mode (default), `gemini-3.8-flash-tts`, or system neural TTS (including Sherpa-ONNX Jordanian Arabic on Android and `AVSpeechSynthesizer` on iOS).
-- **Instant Teleportation & 0ms Offline Tools:** Direct deep-link execution for Maps, Navigation, YouTube, Play Store / App Store, Settings pages, Apple Shortcuts / Android Roles, plus 0ms offline Battery, Storage, Time/Date, World Clock, Unit Conversions, and Calculator.
-- **Skill Memory, Per-App Notes & Phone Brain:** 0-LLM macro replay, per-app personal notes injected into prompts, and opt-in Clipboard/OTP/Notification context.
-- **Strict Safety Guard:** Explicit Yes/No confirmation (tap or spoken) before send, pay, buy, delete, post, install, call, or password actions.
+---
 
-## Platform-Specific Engines
+## Supported AI Providers
 
-| Feature | Android (`android/`) | iOS (`ios/`) |
+| Provider | Mode | Highlights | Auth |
+|---|---|---|---|
+| **Gemini Live** | Full-duplex voice + vision | Real-time `BidiGenerateContent` WebSocket, live screen frames, silent-action mode, session resumption | Free / paid Gemini API key |
+| **OpenAI Realtime** | Full-duplex voice + vision | `gpt-realtime` WebSocket GA protocol, Whisper transcription locked to your language, live tool calls | OpenAI API key |
+| **ChatGPT** | Streaming multimodal turns | Official OpenAI SIWC PKCE OAuth (`Responses API`) with live model & reasoning pickers | Your ChatGPT subscription |
+| **DeepSeek** | Fast streaming turns | Line-by-line execution with prompt-cache-friendly layout & adaptive thinking | DeepSeek API key |
+| **Gemini Flash** | Streaming multimodal turns | Fast vision + OCR planning with adaptive thinking | Gemini API key |
+| **Claude Code** | Local streaming bridge | Runs your local `claude` CLI over `127.0.0.1:8765` (Termux or USB `adb reverse`) | Your Claude Pro/Max login |
+
+---
+
+## Android vs iOS Engine
+
+| Capability | Android (`android/`) | iOS (`ios/`) |
 |---|---|---|
-| **Screen Vision** | API 34+ `takeScreenshotOfWindow()` + Accessibility tree + Set-of-Marks (`#N`) | On-device iOS 27 `CellUse` capture + Apple Vision AR/EN OCR + Set-of-Marks (`#N`) |
-| **Control & Typing** | `AccessibilityService` + `AccessibilityInputConnection` | Embedded `NEPacketTunnelProvider` (`PhoneDiveTunnel`) + Rust `idevice` HID + Arabic `Cmd+V` paste |
-| **Direct App Launch** | Android PackageManager & Intents | Upgraded Rust `phonedive_launch_bundle` over iOS `AppService` (50+ AR/EN app aliases) |
-| **Live Overlay / Triggers** | Floating Pill, Volume-Down PTT, Default Assistant, Widget, Hey Jarvis wake word | Dynamic Island & Lock Screen Live Activity (`PhoneDiveActivity`), Action Button & Siri `AppIntents` |
+| **Screen Vision** | Accessibility tree + API 34+ screenshots + Set-of-Marks (`#N`) | On-device screen capture + Apple Vision OCR + Set-of-Marks (`#N`) |
+| **Touch & Typing** | `AccessibilityService` + `AccessibilityInputConnection` | Embedded loopback `NEPacketTunnelProvider` + Rust `idevice` HID & Unicode paste |
+| **App Launching** | PackageManager & Android Intents with cross-script fuzzy matching | Direct `AppService` launch + `InstProxyShim` full installed-app discovery |
+| **Triggers & Overlay** | Floating orb, Volume-Down PTT, Quick Settings Tile, Widget, Default Assistant, offline *"Hey Jarvis"* wake word | Dynamic Island & Lock Screen Live Activity, Control Center widget, Action Button & Siri `AppIntents` |
 
-## Build & Install
+---
 
-### Android
-```sh
+## Quick Start
+
+### Android (Android 13–16 / API 33–36)
+
+```bash
 cd android
 ./gradlew assembleDebug
 adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
 
+1. Open **PhoneDive** and complete the guided 3-step setup (**Microphone**, **AI Provider**, **Accessibility Controls**).
+2. Tap **Start Diving** (or use the Quick Settings Tile / Volume Down push-to-talk).
+
 ### iOS (iOS 27 + Xcode 27)
-```sh
+
+```bash
+# 1. Configure your personal Bundle ID and Apple Developer Team ID (gitignored)
 cp ios/Config/Local.xcconfig.example ios/Config/Local.xcconfig
-# Set PHONEDIVE_BUNDLE_ID and PHONEDIVE_TEAM in ios/Config/Local.xcconfig
+
+# 2. Bootstrap & build native Rust runtime, generate Xcode project, and install to connected iPhone
 bash tools/ios-build.sh
 ```
 
-See [ios/README.md](ios/README.md) and [docs/skydive-parity.md](docs/skydive-parity.md) for full setup and parity details.
+1. On your iPhone, enable **Settings → Privacy & Security → Developer Mode**.
+2. Open **PhoneDive → Pair** once (starts the local loopback tunnel and pairs on-device). After first-time pairing, unplug your Mac — PhoneDive runs standalone on your iPhone.
+
+See [ios/README.md](ios/README.md) for detailed iOS build options and [docs/termux.md](docs/termux.md) for running the Claude bridge on-device.
+
+---
+
+## Security & Privacy
+
+- **Encrypted Local Secrets:** API keys and OAuth tokens are stored strictly on-device in **Android Keystore (AES-GCM)** and **iOS Keychain**. Local config files (`android/local.properties`, `ios/Config/Local.xcconfig`) are gitignored and never checked in.
+- **Direct Connections Only:** PhoneDive talks directly from your phone to your chosen AI provider — there is no PhoneDive backend or third-party proxy.
+- **No Unwanted Cloud Audio:** Smart PTT keeps the microphone off at rest; *"Hey Jarvis"* wake word detection and Silero VAD run locally on-device.
+- **Local-Only Bridge:** `bridge/claude-bridge.mjs` binds exclusively to `127.0.0.1`, disables Claude CLI tools/MCP, and strips API billing environment variables.
+
+---
+
+## Repository Structure
+
+```text
+phonedive/
+├── android/   # Kotlin Android app (AccessibilityService, Vision/SoM, Wake Word, 6 providers)
+├── ios/       # Swift 6 iOS app, Live Activity widget, loopback tunnel & Rust idevice FFI
+├── bridge/    # Optional localhost bridge for your own Claude Code CLI login
+├── docs/      # Parity matrix, Termux guide & brand assets
+└── tools/     # Android (dev.sh) and iOS (ios-build.sh, iphone.sh) developer CLI scripts
+```
+
+See [NOTICE.md](NOTICE.md) for attributions and bundled open-source models.

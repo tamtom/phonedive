@@ -7,7 +7,7 @@ import UIKit
 final class DiagnosticsLog: @unchecked Sendable {
     static let shared = DiagnosticsLog()
 
-    private let queue = DispatchQueue(label: "com.omartamimi.phonedive.diagnostics", qos: .utility)
+    private let queue = DispatchQueue(label: "app.phonedive.diagnostics", qos: .utility)
     private var handle: FileHandle?
     private var written = 0
     private var started = false
@@ -30,6 +30,42 @@ final class DiagnosticsLog: @unchecked Sendable {
         try? fm.moveItem(at: url, to: prevURL)
         fm.createFile(atPath: url.path, contents: nil)
         handle = try? FileHandle(forWritingTo: url)
+        traceDir = docs.appendingPathComponent("trace", isDirectory: true)
+        let prevTrace = docs.appendingPathComponent("trace.prev", isDirectory: true)
+        try? fm.removeItem(at: prevTrace)
+        try? fm.moveItem(at: traceDir, to: prevTrace)
+        try? fm.createDirectory(at: traceDir, withIntermediateDirectories: true)
+    }
+
+    // MARK: - Action trace
+
+    /// `Documents/trace/`: every frame sent to the model (JPEG) and every full tool call and result (text).
+    /// The file names start with one shared counter, so the files sort in the order of the events.
+    /// The previous run is in `trace.prev/`. Copy it to the Mac with `tools/iphone.sh pdtrace`.
+    private let traceDir: URL
+    private var traceSeq = 0
+    private let maxTraceFiles = 1500
+
+    /// Saves one frame that went to the model, and writes a log line that names the file.
+    func traceFrame(base64: String, tag: String) {
+        queue.async { [self] in
+            guard traceSeq < maxTraceFiles, let data = Data(base64Encoded: base64) else { return }
+            traceSeq += 1
+            let name = String(format: "%04d-frame-%@.jpg", traceSeq, tag)
+            try? data.write(to: traceDir.appendingPathComponent(name))
+            writeNow("trace: \(name) (\(data.count / 1024) KB)")
+        }
+    }
+
+    /// Saves a full text (a tool call, a tool result, a prompt) that the log line shortens.
+    func traceText(_ tag: String, _ text: String) {
+        queue.async { [self] in
+            guard traceSeq < maxTraceFiles else { return }
+            traceSeq += 1
+            let name = String(format: "%04d-%@.txt", traceSeq, tag)
+            try? text.data(using: .utf8)?.write(to: traceDir.appendingPathComponent(name))
+            writeNow("trace: \(name) (\(text.count) chars)")
+        }
     }
 
     /// Starts the file, the main-thread watchdog and the lifecycle observers. Call it once at launch.
@@ -55,7 +91,12 @@ final class DiagnosticsLog: @unchecked Sendable {
 
     func write(_ line: String) {
         let now = Date()
-        queue.async { [self] in
+        queue.async { [self] in writeNow(line, at: now) }
+    }
+
+    /// Call only on `queue`.
+    private func writeNow(_ line: String, at now: Date = Date()) {
+        do {
             let text = "[\(stamp.string(from: now))] \(line)\n"
             guard let data = text.data(using: .utf8), let handle else { return }
             if written > maxBytes {

@@ -43,18 +43,18 @@ import kotlin.math.cos
 import kotlin.math.sin
 
 /** Minimal, clear pill states — IDLE and WAKE collapse into a sleek 44dp orb with zero text clutter. */
-enum class AgentState(val color: Int, val en: String, val ar: String) {
-    IDLE(0xFF475569.toInt(), "", ""),
-    WAKE(0xFF6366F1.toInt(), "", ""),
-    LISTENING(0xFF3B82F6.toInt(), "Listening", "استماع"),
-    FOLLOW_UP(0xFF06B6D4.toInt(), "Follow up", "متابعة"),
-    HEARING(0xFF0EA5E9.toInt(), "Listening", "استماع"),
-    FINISHING(0xFF0EA5E9.toInt(), "Processing", "معالجة"),
-    THINKING(0xFFF59E0B.toInt(), "Thinking", "تفكير"),
-    ACTING(0xFF10B981.toInt(), "Acting", "تنفيذ"),
-    WAITING(0xFFEF4444.toInt(), "Confirm", "تأكيد"),
-    RECORDING(0xFFDC2626.toInt(), "Recording", "تسجيل"),
-    DONE(0xFF10B981.toInt(), "Done", "تم"),
+enum class AgentState(val color: Int, val labelRes: Int) {
+    IDLE(0xFF475569.toInt(), 0),
+    WAKE(0xFF6366F1.toInt(), 0),
+    LISTENING(0xFF3B82F6.toInt(), R.string.state_listening),
+    FOLLOW_UP(0xFF06B6D4.toInt(), R.string.state_follow_up),
+    HEARING(0xFF0EA5E9.toInt(), R.string.state_listening),
+    FINISHING(0xFF0EA5E9.toInt(), R.string.state_processing),
+    THINKING(0xFFF59E0B.toInt(), R.string.state_thinking),
+    ACTING(0xFF10B981.toInt(), R.string.state_acting),
+    WAITING(0xFFEF4444.toInt(), R.string.state_confirm),
+    RECORDING(0xFFDC2626.toInt(), R.string.state_recording),
+    DONE(0xFF10B981.toInt(), R.string.state_done),
 }
 
 /**
@@ -128,7 +128,9 @@ class Overlay(private val svc: AgentService) {
     @SuppressLint("ClickableViewAccessibility")
     fun showAnswer(text: String, anchorBounds: Rect? = null, onFollowUp: (String) -> Unit) = main.post {
         hideAnswerNow()
-        val ar = Words.hasArabic(text)
+        val uiRes = Strings.of(svc, svc.prefs)
+        val uiRtl = Strings.isRtl(svc.prefs.appLanguage)
+        val textRtl = Words.hasArabic(text)
         val (sw, sh) = svc.screen.size()
         val box = LinearLayout(svc).apply {
             orientation = LinearLayout.VERTICAL
@@ -139,7 +141,7 @@ class Overlay(private val svc: AgentService) {
                 setStroke(dp(1f).toInt(), 0x553B82F6)
                 cornerRadius = dp(20f)
             }
-            layoutDirection = if (ar) View.LAYOUT_DIRECTION_RTL else View.LAYOUT_DIRECTION_LTR
+            layoutDirection = if (uiRtl) View.LAYOUT_DIRECTION_RTL else View.LAYOUT_DIRECTION_LTR
         }
 
         // Minimal draggable header with hairline grab pill + Copy / Speak / Close.
@@ -164,12 +166,12 @@ class Overlay(private val svc: AgentService) {
             setOnClickListener { onClick() }
         }
         header.addView(grabWrap)
-        header.addView(smallBtn(if (ar) "نسخ" else "Copy") {
+        header.addView(smallBtn(uiRes.getString(R.string.btn_copy)) {
             svc.getSystemService(ClipboardManager::class.java)?.setPrimaryClip(ClipData.newPlainText("PhoneDive", text))
-            Toast.makeText(svc, if (ar) "تم النسخ" else "Copied", Toast.LENGTH_SHORT).show()
+            Toast.makeText(svc, uiRes.getString(R.string.toast_copied), Toast.LENGTH_SHORT).show()
         })
         header.addView(View(svc), LinearLayout.LayoutParams(dp(6f).toInt(), 1))
-        header.addView(smallBtn(if (ar) "صوت" else "Speak") { svc.voice.say(text, force = true) })
+        header.addView(smallBtn(uiRes.getString(R.string.btn_speak)) { svc.voice.say(text, force = true) })
         header.addView(View(svc), LinearLayout.LayoutParams(dp(6f).toInt(), 1))
         header.addView(smallBtn("✕") { hideAnswer() })
         box.addView(header)
@@ -183,7 +185,7 @@ class Overlay(private val svc: AgentService) {
                 setTextColor(Color.WHITE)
                 setLineSpacing(dp(3f), 1f)
                 setPadding(0, dp(8f).toInt(), 0, dp(8f).toInt())
-                textDirection = if (ar) View.TEXT_DIRECTION_RTL else View.TEXT_DIRECTION_LTR
+                textDirection = if (textRtl) View.TEXT_DIRECTION_RTL else View.TEXT_DIRECTION_LTR
             })
         }
         box.addView(scroll, LinearLayout.LayoutParams(-1, -2).apply {
@@ -196,7 +198,7 @@ class Overlay(private val svc: AgentService) {
             gravity = Gravity.CENTER_VERTICAL
         }
         val input = EditText(svc).apply {
-            hint = if (ar) "متابعة…" else "Follow up…"
+            hint = uiRes.getString(R.string.hint_follow_up)
             setHintTextColor(0xFF64748B.toInt())
             setTextColor(Color.WHITE)
             textSize = 14f
@@ -206,7 +208,7 @@ class Overlay(private val svc: AgentService) {
             background = GradientDrawable().apply { setColor(0xFF1E293B.toInt()); cornerRadius = dp(12f) }
         }
         val sendBtn = TextView(svc).apply {
-            this.text = if (ar) "إرسال" else "Send"
+            this.text = uiRes.getString(R.string.btn_send)
             textSize = 13f
             setTypeface(typeface, Typeface.BOLD)
             setTextColor(Color.WHITE)
@@ -274,7 +276,8 @@ class Overlay(private val svc: AgentService) {
 
     private fun showCommandBarNow() {
         hideCommandBarNow()
-        val ar = svc.agent.userArabic
+        val uiRes = Strings.of(svc, svc.prefs)
+        val uiRtl = Strings.isRtl(svc.prefs.appLanguage)
         val (sw, _) = svc.screen.size()
         val box = LinearLayout(svc).apply {
             orientation = LinearLayout.VERTICAL
@@ -285,6 +288,7 @@ class Overlay(private val svc: AgentService) {
                 setStroke(dp(1f).toInt(), 0x663B82F6)
                 cornerRadius = dp(22f)
             }
+            layoutDirection = if (uiRtl) View.LAYOUT_DIRECTION_RTL else View.LAYOUT_DIRECTION_LTR
         }
 
         // Row 1: 1-Tap Mic Mode Switcher (Smart PTT / Hands-Free Live / Silent Type) + Clear + Close.
@@ -305,21 +309,21 @@ class Overlay(private val svc: AgentService) {
                     svc.applySettings()
                     hideCommandBarNow()
                     agentText(when (id) {
-                        "smart" -> if (ar) "الوضع: ذكي" else "Mode: Smart"
-                        "wake" -> if (ar) "الوضع: Hey Jarvis" else "Mode: Hey Jarvis"
-                        "live" -> if (ar) "الوضع: مباشر" else "Mode: Live"
-                        else -> if (ar) "الوضع: كتابة" else "Mode: Type"
+                        "smart" -> uiRes.getString(R.string.overlay_mode_smart)
+                        "wake" -> uiRes.getString(R.string.overlay_mode_wake)
+                        "live" -> uiRes.getString(R.string.overlay_mode_live)
+                        else -> uiRes.getString(R.string.overlay_mode_type)
                     }, 1600)
                 }
             }
         }
-        modes.addView(modeChip("smart", if (ar) "ذكي" else "Smart"))
+        modes.addView(modeChip("smart", uiRes.getString(R.string.overlay_chip_smart)))
         modes.addView(View(svc), LinearLayout.LayoutParams(dp(5f).toInt(), 1))
-        modes.addView(modeChip("wake", "Jarvis"))
+        modes.addView(modeChip("wake", uiRes.getString(R.string.overlay_chip_wake)))
         modes.addView(View(svc), LinearLayout.LayoutParams(dp(5f).toInt(), 1))
-        modes.addView(modeChip("live", if (ar) "مباشر" else "Live"))
+        modes.addView(modeChip("live", uiRes.getString(R.string.overlay_chip_live)))
         modes.addView(View(svc), LinearLayout.LayoutParams(dp(5f).toInt(), 1))
-        modes.addView(modeChip("type", if (ar) "كتابة" else "Type"))
+        modes.addView(modeChip("type", uiRes.getString(R.string.overlay_chip_type)))
         modes.addView(View(svc), LinearLayout.LayoutParams(0, 1, 1f))
         modes.addView(TextView(svc).apply {
             text = "✕"; textSize = 15f; setTextColor(0xFF94A3B8.toInt()); setPadding(dp(8f).toInt(), dp(4f).toInt(), dp(4f).toInt(), dp(4f).toInt())
@@ -330,7 +334,7 @@ class Overlay(private val svc: AgentService) {
         // Row 2: Type any command over any app.
         val row = LinearLayout(svc).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
         val input = EditText(svc).apply {
-            hint = if (ar) "اكتب أمراً…" else "Type a command…"
+            hint = uiRes.getString(R.string.hint_type_command)
             setHintTextColor(0xFF94A3B8.toInt())
             setTextColor(Color.WHITE)
             textSize = 15f
@@ -340,7 +344,7 @@ class Overlay(private val svc: AgentService) {
             background = GradientDrawable().apply { setColor(0xFF1E293B.toInt()); cornerRadius = dp(14f) }
         }
         val goBtn = TextView(svc).apply {
-            text = if (ar) "نفّذ" else "Run"
+            text = uiRes.getString(R.string.btn_run)
             textSize = 14f; setTypeface(typeface, Typeface.BOLD); setTextColor(Color.WHITE)
             setPadding(dp(16f).toInt(), dp(10f).toInt(), dp(16f).toInt(), dp(10f).toInt())
             background = GradientDrawable().apply { setColor(0xFF10B981.toInt()); cornerRadius = dp(14f) }
@@ -375,7 +379,8 @@ class Overlay(private val svc: AgentService) {
 
     fun showConfirm(question: String, yes: String, no: String) = main.post {
         confirmCard?.let { runCatching { wm.removeView(it) } }
-        val rtl = Words.hasArabic(question)
+        val uiRes = Strings.of(svc, svc.prefs)
+        val rtl = Words.hasArabic(question) || Strings.isRtl(svc.prefs.appLanguage)
         val box = LinearLayout(svc).apply {
             orientation = LinearLayout.VERTICAL
             val pad = dp(16f).toInt(); setPadding(pad, pad, pad, dp(12f).toInt())
@@ -391,7 +396,7 @@ class Overlay(private val svc: AgentService) {
             textDirection = if (rtl) View.TEXT_DIRECTION_RTL else View.TEXT_DIRECTION_LTR
         })
         box.addView(TextView(svc).apply {
-            text = if (rtl) "قل «نعم» أو «لا»" else "Say Yes or No"
+            text = uiRes.getString(R.string.confirm_say_yes_no)
             textSize = 12.5f; setTextColor(0xFF94A3B8.toInt())
             textDirection = if (rtl) View.TEXT_DIRECTION_RTL else View.TEXT_DIRECTION_LTR
             setPadding(0, dp(4f).toInt(), 0, 0)
@@ -720,7 +725,8 @@ class Overlay(private val svc: AgentService) {
         private val longPress = Runnable { if (!dragged && !swipedLeft) svc.endSession("pill long press") }
 
         private fun textOf(st: AgentState, d: String?): String {
-            val base = if (svc.agent.userArabic) st.ar else st.en
+            if (st.labelRes == 0) return ""
+            val base = Strings.of(svc, svc.prefs).getString(st.labelRes)
             if (base.isEmpty()) return ""
             return d?.let { "$base · $it" } ?: base
         }

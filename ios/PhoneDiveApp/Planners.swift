@@ -101,7 +101,7 @@ struct ChatGptPlanner: Planner {
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
         guard (200...299).contains(code) else {
             let detail = await readErrorDetail(from: bytes)
-            throw PlannerError(detail.isEmpty ? "ChatGPT HTTP \(code)" : "ChatGPT HTTP \(code): \(detail)")
+            throw PlannerError(detail.isEmpty ? L10n.f("planner.http", "ChatGPT", code) : L10n.f("planner.http_detail", "ChatGPT", code, detail))
         }
         for try await line in bytes.lines {
             try Task.checkCancellation()
@@ -115,7 +115,7 @@ struct ChatGptPlanner: Planner {
                 await onText(delta)
             } else if type == "error" || type == "response.failed" {
                 let errObj = ev["error"] as? [String: Any]
-                throw PlannerError(errObj?["message"] as? String ?? ev["message"] as? String ?? "ChatGPT error")
+                throw PlannerError(errObj?["message"] as? String ?? ev["message"] as? String ?? L10n.t("planner.chatgpt_error"))
             }
         }
     }
@@ -199,7 +199,7 @@ struct DeepSeekPlanner: Planner {
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
         guard (200...299).contains(code) else {
             let detail = await readErrorDetail(from: bytes)
-            throw PlannerError(detail.isEmpty ? "DeepSeek HTTP \(code)" : "DeepSeek HTTP \(code): \(detail)")
+            throw PlannerError(detail.isEmpty ? L10n.f("planner.http", "DeepSeek", code) : L10n.f("planner.http_detail", "DeepSeek", code, detail))
         }
         for try await line in bytes.lines {
             try Task.checkCancellation()
@@ -252,7 +252,7 @@ struct GeminiFlashPlanner: Planner {
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
         guard (200...299).contains(code) else {
             let detail = await readErrorDetail(from: bytes)
-            throw PlannerError(detail.isEmpty ? "Gemini Flash HTTP \(code)" : "Gemini Flash HTTP \(code): \(detail)")
+            throw PlannerError(detail.isEmpty ? L10n.f("planner.http", "Gemini Flash", code) : L10n.f("planner.http_detail", "Gemini Flash", code, detail))
         }
         for try await line in bytes.lines {
             try Task.checkCancellation()
@@ -293,7 +293,7 @@ struct ClaudeBridgePlanner: Planner {
 
         let trimmed = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         guard let url = URL(string: "\(trimmed)/turn") else {
-            throw PlannerError("Invalid Claude Bridge URL")
+            throw PlannerError(L10n.t("planner.bad_bridge_url"))
         }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
@@ -304,7 +304,7 @@ struct ClaudeBridgePlanner: Planner {
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
         guard (200...299).contains(code) else {
             let detail = await readErrorDetail(from: bytes)
-            throw PlannerError(detail.isEmpty ? "Claude Bridge HTTP \(code)" : "Claude Bridge HTTP \(code): \(detail)")
+            throw PlannerError(detail.isEmpty ? L10n.f("planner.http", "Claude Bridge", code) : L10n.f("planner.http_detail", "Claude Bridge", code, detail))
         }
         for try await line in bytes.lines {
             try Task.checkCancellation()

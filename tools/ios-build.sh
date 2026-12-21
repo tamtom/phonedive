@@ -16,19 +16,19 @@ fi
 
 xcodegen generate --spec project.yml
 
-UDID="${1:-$(xcrun devicectl list devices 2>/dev/null | awk '/physical/ && /available/ { for (i=1;i<=NF;i++) if ($i ~ /^[0-9A-F]{8}-[0-9A-F]{16}$/) { print $i; exit } }')}"
+UDID="${1:-$(xcrun devicectl list devices 2>/dev/null | awk '/physical/ && /available|connected/ { for (i=1;i<=NF;i++) if ($i ~ /^[0-9A-F]{8}-[0-9A-F]{16}$/) { print $i; exit } }')}"
 if [[ -z "$UDID" ]]; then
   echo "No connected physical iPhone found — running unsigned generic iOS build."
   xcodebuild -project PhoneDive.xcodeproj -scheme PhoneDive \
     -destination 'generic/platform=iOS' -configuration Debug \
-    -skipMacroValidation -derivedDataPath DerivedData CODE_SIGNING_ALLOWED=NO build
+    -skipMacroValidation -skipPackagePluginValidation -derivedDataPath DerivedData CODE_SIGNING_ALLOWED=NO build
   exit 0
 fi
 
 echo "Building PhoneDive for iPhone $UDID..."
 xcodebuild -project PhoneDive.xcodeproj -scheme PhoneDive \
   -destination "id=$UDID" -configuration Debug \
-  -skipMacroValidation -allowProvisioningUpdates \
+  -skipMacroValidation -skipPackagePluginValidation -allowProvisioningUpdates \
   -derivedDataPath DerivedData build
 
 echo "Installing PhoneDive.app on $UDID..."

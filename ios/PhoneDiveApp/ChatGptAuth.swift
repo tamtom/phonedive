@@ -75,7 +75,7 @@ final class ChatGptAuth: NSObject, ASWebAuthenticationPresentationContextProvidi
             items.append(.init(name: "agent_name_hint", value: "PhoneDive"))
         }
         comps.queryItems = items
-        guard let url = comps.url else { throw PlannerError("Could not build ChatGPT sign-in URL") }
+        guard let url = comps.url else { throw PlannerError(L10n.t("auth.no_url")) }
 
         // Present Safari sheet while listening on 127.0.0.1
         let authSession = ASWebAuthenticationSession(url: url, callbackURLScheme: "phonedive") { _, _ in }
@@ -90,11 +90,11 @@ final class ChatGptAuth: NSObject, ASWebAuthenticationPresentationContextProvidi
 
         let params = try await server.waitForCallback(expectedState: state, timeoutSeconds: 150)
         guard let code = params["code"], !code.isEmpty else {
-            throw PlannerError("ChatGPT sign-in cancelled or missing authorization code")
+            throw PlannerError(L10n.t("auth.cancelled"))
         }
         let issuedClient = params["client_id"]
         guard let client = (issuedClient ?? previousClient), !client.isEmpty, client != Self.dynamicClient else {
-            throw PlannerError("ChatGPT did not return an OAuth client ID")
+            throw PlannerError(L10n.t("auth.no_client"))
         }
         if previousClient == nil { prefs.chatGptPendingClient = client }
 
@@ -109,13 +109,13 @@ final class ChatGptAuth: NSObject, ASWebAuthenticationPresentationContextProvidi
 
         let scopes = (tokenJson["scope"] as? String ?? "").split(separator: " ").map(String.init)
         guard scopes.contains(Self.planScope) else {
-            throw PlannerError("Plan token-sharing permission was not granted")
+            throw PlannerError(L10n.t("auth.no_permission"))
         }
 
         if let idToken = tokenJson["id_token"] as? String, !idToken.isEmpty {
             let subjectHash = try extractVerifiedSubject(jwt: idToken, expectedNonce: nonce)
             if prefs.chatGptClientId == client, let prev = prefs.chatGptSubjectHash, prev != subjectHash {
-                throw PlannerError("Signed in with a different ChatGPT account — tap Switch Account")
+                throw PlannerError(L10n.t("auth.other_account"))
             }
             prefs.chatGptSubjectHash = subjectHash
         }
@@ -148,13 +148,13 @@ final class ChatGptAuth: NSObject, ASWebAuthenticationPresentationContextProvidi
     func bearerToken() async throws -> String {
         guard let current = prefs.chatGptAccessToken, !current.isEmpty,
               let client = prefs.chatGptClientId, !client.isEmpty else {
-            throw PlannerError("Sign in with ChatGPT in PhoneDive first")
+            throw PlannerError(L10n.t("auth.sign_in_first"))
         }
         if Date().timeIntervalSince1970 + 45 < prefs.chatGptExpiresAt {
             return current
         }
         guard let refresh = prefs.chatGptRefreshToken, !refresh.isEmpty else {
-            throw PlannerError("ChatGPT session expired — sign in again")
+            throw PlannerError(L10n.t("auth.expired"))
         }
         do {
             let json = try await postForm(url: Self.tokenURL, fields: [
@@ -165,12 +165,12 @@ final class ChatGptAuth: NSObject, ASWebAuthenticationPresentationContextProvidi
             ])
             try saveTokens(json: json)
             guard let refreshed = prefs.chatGptAccessToken else {
-                throw PlannerError("ChatGPT token missing after refresh")
+                throw PlannerError(L10n.t("auth.token_missing"))
             }
             return refreshed
         } catch {
             prefs.clearChatGptTokens()
-            throw PlannerError("ChatGPT token refresh failed — sign in again")
+            throw PlannerError(L10n.t("auth.refresh_failed"))
         }
     }
 
@@ -181,7 +181,7 @@ final class ChatGptAuth: NSObject, ASWebAuthenticationPresentationContextProvidi
         req.setValue("application/json", forHTTPHeaderField: "Accept")
         let (data, resp) = try await URLSession.shared.data(for: req)
         guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
-            throw PlannerError("Models list failed")
+            throw PlannerError(L10n.t("auth.models_failed"))
         }
         guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [] }
         let arr = (obj["models"] as? [[String: Any]]) ?? (obj["data"] as? [[String: Any]]) ?? []
@@ -227,7 +227,7 @@ final class ChatGptAuth: NSObject, ASWebAuthenticationPresentationContextProvidi
 
     private func saveTokens(json: [String: Any]) throws {
         guard let at = json["access_token"] as? String, !at.isEmpty else {
-            throw PlannerError("Missing access_token from ChatGPT")
+            throw PlannerError(L10n.t("auth.no_access_token"))
         }
         prefs.chatGptAccessToken = at
         if let rt = json["refresh_token"] as? String, !rt.isEmpty {
@@ -253,7 +253,7 @@ final class ChatGptAuth: NSObject, ASWebAuthenticationPresentationContextProvidi
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
         guard (200...299).contains(code) else {
             let txt = String(data: data, encoding: .utf8)?.prefix(200) ?? ""
-            throw PlannerError("Auth HTTP \(code): \(txt)")
+            throw PlannerError(L10n.f("auth.http", code, String(txt)))
         }
         if data.isEmpty { return [:] }
         return (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
@@ -263,13 +263,13 @@ final class ChatGptAuth: NSObject, ASWebAuthenticationPresentationContextProvidi
         let parts = jwt.split(separator: ".")
         guard parts.count == 3, let payloadData = base64URLDecode(String(parts[1])),
               let claims = try JSONSerialization.jsonObject(with: payloadData) as? [String: Any] else {
-            throw PlannerError("Malformed id_token")
+            throw PlannerError(L10n.t("auth.malformed"))
         }
         guard (claims["iss"] as? String) == Self.issuer,
               (claims["nonce"] as? String) == expectedNonce,
               let exp = claims["exp"] as? Double, exp > Date().timeIntervalSince1970,
               let sub = claims["sub"] as? String else {
-            throw PlannerError("id_token claims validation failed")
+            throw PlannerError(L10n.t("auth.claims"))
         }
         return sha256Base64URL(sub)
     }
@@ -317,7 +317,7 @@ private final class LoopbackCallbackServer: @unchecked Sendable {
     func start() async throws -> UInt16 {
         try await withCheckedThrowingContinuation { cont in
             guard let listener else {
-                cont.resume(throwing: PlannerError("Listener missing"))
+                cont.resume(throwing: PlannerError(L10n.t("auth.listener")))
                 return
             }
             self.startContinuation = cont
@@ -352,13 +352,13 @@ private final class LoopbackCallbackServer: @unchecked Sendable {
                 self.queue.asyncAfter(deadline: .now() + .seconds(timeoutSeconds)) {
                     if let c = self.continuation {
                         self.continuation = nil
-                        c.resume(throwing: PlannerError("Sign-in timed out"))
+                        c.resume(throwing: PlannerError(L10n.t("auth.timeout")))
                     }
                 }
             }
         }.filter { _ in true }.also { params in
             if params["state"] != expectedState || params["error"] != nil {
-                throw PlannerError(params["error_description"] ?? params["error"] ?? "OAuth state mismatch")
+                throw PlannerError(params["error_description"] ?? params["error"] ?? L10n.t("auth.state_mismatch"))
             }
         }
     }

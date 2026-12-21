@@ -3,6 +3,7 @@ package app.phonedive
 import android.app.PendingIntent
 import android.appwidget.AppWidgetManager
 import android.appwidget.AppWidgetProvider
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.widget.RemoteViews
@@ -10,8 +11,10 @@ import android.widget.RemoteViews
 /** Home screen widget: 1 tap to summon PhoneDive listening immediately. */
 class PhoneDiveWidget : AppWidgetProvider() {
     override fun onUpdate(context: Context, manager: AppWidgetManager, ids: IntArray) {
+        val res = Strings.of(context, Prefs(context))
         for (id in ids) {
             val views = RemoteViews(context.packageName, R.layout.widget_phonedive)
+            views.setTextViewText(R.id.widget_label, res.getString(R.string.widget_ask_phonedive))
             val intent = Intent(context, PhoneDiveWidget::class.java).apply { action = ACTION_TAP }
             val pi = PendingIntent.getBroadcast(
                 context, id, intent,
@@ -31,5 +34,18 @@ class PhoneDiveWidget : AppWidgetProvider() {
         }
     }
 
-    companion object { const val ACTION_TAP = "app.phonedive.WIDGET_TAP" }
+    companion object {
+        const val ACTION_TAP = "app.phonedive.WIDGET_TAP"
+
+        fun updateAll(context: Context) {
+            val mgr = AppWidgetManager.getInstance(context)
+            val ids = mgr.getAppWidgetIds(ComponentName(context, PhoneDiveWidget::class.java))
+            if (ids.isEmpty()) return
+            val intent = Intent(context, PhoneDiveWidget::class.java).apply {
+                action = AppWidgetManager.ACTION_APPWIDGET_UPDATE
+                putExtra(AppWidgetManager.EXTRA_APPWIDGET_IDS, ids)
+            }
+            context.sendBroadcast(intent)
+        }
+    }
 }

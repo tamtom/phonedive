@@ -9,11 +9,11 @@ struct PairingSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
     @State private var copied = false
-    @State private var showHelp = false
     @State private var showDevModeHelp = false
-    @State private var micGranted = AVAudioApplication.shared.recordPermission == .granted
 
     private var c: PhoneController { agent.controller }
+
+    private func t(_ key: String) -> String { agent.loc(key) }
 
     private let bgPage = Color(red: 0.035, green: 0.047, blue: 0.071)
     private let bgCard = Color(red: 0.067, green: 0.086, blue: 0.133)
@@ -51,22 +51,11 @@ struct PairingSheet: View {
                 ScrollView {
                     VStack(spacing: 14) {
                         header
-                        stepCard(1, "Local tunnel", tunnelSubtitle, tunnelState) { tunnelBody }
-                        stepCard(2, "Pair this iPhone", pairSubtitle, pairState) { pairBody }
-                        stepCard(3, "Connect", connectSubtitle, connectState) { connectBody }
-                        if !micGranted {
-                            stepCard(4, "Microphone access", "Needed so PhoneDive can hear you", .waiting) {
-                                primaryButton("Allow Microphone", systemImage: "mic.fill") {
-                                    Task {
-                                        let ok = await AVAudioApplication.requestRecordPermission()
-                                        micGranted = ok
-                                    }
-                                }
-                            }
-                        }
+                        stepCard(1, t("pair.step1"), tunnelSubtitle, tunnelState) { tunnelBody }
+                        stepCard(2, t("pair.step2"), pairSubtitle, pairState) { pairBody }
+                        stepCard(3, t("pair.step3"), connectSubtitle, connectState) { connectBody }
                         if connectState == .done { doneBanner }
-                        devModeHelpTip
-                        actionButtonTip
+                        if !paired { devModeHelpTip }
                     }
                     .padding(18)
                     .animation(.snappy, value: c.pairingCode)
@@ -74,11 +63,11 @@ struct PairingSheet: View {
                     .animation(.snappy, value: c.hasSession)
                 }
             }
-            .navigationTitle("iPhone Control")
+            .navigationTitle(t("pair.nav_title"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") { dismiss() }
+                    Button(t("common.done")) { dismiss() }
                 }
             }
             .preferredColorScheme(.dark)
@@ -105,9 +94,10 @@ struct PairingSheet: View {
 
     /// Runs the next step that needs no input from the user.
     private func autoAdvance() async {
-        micGranted = AVAudioApplication.shared.recordPermission == .granted
         c.refreshTunnelStatus()
-        if !c.tunnelConnected && !c.tunnelBusy { await c.ensureTunnelUp() }
+        // The first time, iOS shows a VPN question. Wait for the user to read the explanation first.
+        let firstTime = c.tunnelProfileMissing
+        if !c.tunnelConnected && !c.tunnelBusy && !firstTime { await c.ensureTunnelUp() }
         if !paired && c.tunnelConnected && !c.pairing && c.pairingError == nil {
             copied = false
             c.startPairing()
@@ -123,10 +113,10 @@ struct PairingSheet: View {
             Image(systemName: "iphone.radiowaves.left.and.right")
                 .font(.system(size: 34, weight: .semibold))
                 .foregroundStyle(LinearGradient(colors: [.cyan, blue], startPoint: .top, endPoint: .bottom))
-            Text("Let PhoneDive see and tap your screen")
+            Text(t("pair.header_title"))
                 .font(.headline)
                 .multilineTextAlignment(.center)
-            Text("Everything stays on this iPhone. You pair only once.")
+            Text(t("pair.header_sub"))
                 .font(.caption)
                 .foregroundStyle(muted)
         }
@@ -138,16 +128,23 @@ struct PairingSheet: View {
 
     private var tunnelSubtitle: String {
         switch tunnelState {
-        case .done: "Connected"
-        case .working: "Starting…"
-        default: c.tunnelStatus == .invalid ? "Allow the VPN once when iOS asks" : "Off"
+        case .done: t("tunnel.connected")
+        case .working: t("status.starting")
+        default: t("pair.needed_once")
         }
     }
 
     @ViewBuilder private var tunnelBody: some View {
         if tunnelState == .waiting {
-            primaryButton("Start tunnel", systemImage: "network") {
-                Task { await c.ensureTunnelUp() }
+            Text(t("pair.tunnel_body"))
+                .font(.caption)
+                .foregroundStyle(muted)
+                .fixedSize(horizontal: false, vertical: true)
+            primaryButton(t("pair.continue"), systemImage: "arrow.right") {
+                Task {
+                    await c.ensureTunnelUp()
+                    await autoAdvance()
+                }
             }
         }
     }
@@ -156,9 +153,9 @@ struct PairingSheet: View {
 
     private var pairSubtitle: String {
         if let error = c.pairingError, !c.pairing { return error }
-        if paired && !c.pairing { return "Paired with \(c.devices.first?.name ?? "this iPhone")" }
-        if c.pairing { return c.pairingCode == nil ? "Preparing your code…" : "Enter this code in Settings" }
-        return "Takes about 30 seconds"
+        if paired && !c.pairing { return String(format: t("pair.paired_with"), c.devices.first?.name ?? t("pair.this_iphone")) }
+        if c.pairing { return c.pairingCode == nil ? t("ctrl.preparing_code") : t("pair.enter_in_settings") }
+        return t("pair.takes_30")
     }
 
     @ViewBuilder private var pairBody: some View {
@@ -175,35 +172,35 @@ struct PairingSheet: View {
                     .onTapGesture { copy(code) }
 
                 HStack(spacing: 10) {
-                    secondaryButton(copied ? "Copied automatically" : "Copy code", systemImage: copied ? "checkmark" : "doc.on.doc") {
+                    secondaryButton(copied ? t("pair.copied_auto") : t("pair.copy_code"), systemImage: copied ? "checkmark" : "doc.on.doc") {
                         copy(code)
                     }
-                    primaryButton("Open Settings", systemImage: "gearshape.fill") { openDeveloperMode() }
+                    primaryButton(t("setup.open_settings"), systemImage: "gearshape.fill") { openDeveloperMode() }
                 }
 
                 VStack(alignment: .leading, spacing: 8) {
-                    instruction(1, "Go to Privacy & Security → Developer Mode.")
-                    instruction(2, "Tap “Pair with PhoneDive”.")
-                    instruction(3, "Enter your iPhone passcode, then this code.")
-                    instruction(4, "Come back here. PhoneDive connects by itself.")
+                    instruction(1, t("pair.instr1"))
+                    instruction(2, t("pair.instr2"))
+                    instruction(3, t("pair.instr3"))
+                    instruction(4, t("pair.instr4"))
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
 
-                Label("PhoneDive stays awake while you do this. Take your time.", systemImage: "clock")
+                Label(t("pair.stays_awake"), systemImage: "clock")
                     .font(.caption2)
                     .foregroundStyle(muted)
 
-                Button("Cancel", role: .destructive) { c.cancelPairing() }
+                Button(t("common.cancel"), role: .destructive) { c.cancelPairing() }
                     .font(.caption.weight(.semibold))
             }
         } else if c.pairing {
             HStack(spacing: 10) {
                 ProgressView()
-                Text("Preparing your code…").font(.subheadline).foregroundStyle(muted)
+                Text(t("ctrl.preparing_code")).font(.subheadline).foregroundStyle(muted)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         } else if !paired || c.pairingError != nil {
-            primaryButton(c.pairingError == nil ? "Get pairing code" : "Get a new code", systemImage: "key.fill") {
+            primaryButton(c.pairingError == nil ? t("pair.get_code") : t("pair.get_new_code"), systemImage: "key.fill") {
                 copied = false
                 c.startPairing()
             }
@@ -212,7 +209,7 @@ struct PairingSheet: View {
         } else {
             HStack {
                 Spacer()
-                Button("Pair again") {
+                Button(t("pair.pair_again")) {
                     copied = false
                     c.startPairing()
                 }
@@ -227,16 +224,16 @@ struct PairingSheet: View {
 
     private var connectSubtitle: String {
         switch connectState {
-        case .done: c.isReady ? "Live: PhoneDive can see and tap" : "Connected, starting the screen…"
-        case .working: "Connecting…"
-        case .failed: c.lastError ?? "Connection failed"
-        case .waiting: paired ? "Ready to connect" : "After pairing"
+        case .done: c.isReady ? t("pair.connect_live") : t("pair.connect_starting_screen")
+        case .working: t("tunnel.connecting")
+        case .failed: c.lastError ?? t("pair.connect_failed")
+        case .waiting: paired ? t("pair.ready_to_connect") : t("pair.after_pairing")
         }
     }
 
     @ViewBuilder private var connectBody: some View {
         if paired && !c.pairing && (connectState == .waiting || connectState == .failed) {
-            primaryButton(connectState == .failed ? "Try again" : "Connect", systemImage: "bolt.fill") {
+            primaryButton(connectState == .failed ? t("pair.try_again") : t("pair.connect"), systemImage: "bolt.fill") {
                 Task { _ = await c.connect() }
             }
             .disabled(!c.tunnelConnected)
@@ -245,7 +242,7 @@ struct PairingSheet: View {
     }
 
     private var doneBanner: some View {
-        Label("All set. Say “Open the App Store”.", systemImage: "checkmark.seal.fill")
+        Label(t("pair.done_banner"), systemImage: "checkmark.seal.fill")
             .font(.subheadline.weight(.semibold))
             .foregroundStyle(green)
             .frame(maxWidth: .infinity)
@@ -256,27 +253,12 @@ struct PairingSheet: View {
 
     private var devModeHelpTip: some View {
         DisclosureGroup(isExpanded: $showDevModeHelp) {
-            Text("If Settings → Privacy & Security doesn't show Developer Mode yet, plug your iPhone into a Mac with Xcode once so iOS reveals the Developer Mode switch and mounts the Developer Disk Image. After that one-time step, PhoneDive runs standalone without any cable.")
+            Text(t("pair.devmode_help"))
                 .font(.caption)
                 .foregroundStyle(muted)
                 .padding(.top, 6)
         } label: {
-            Label("Don't see Developer Mode in Settings?", systemImage: "questionmark.circle")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(muted)
-        }
-        .padding(14)
-        .background(bgCard, in: RoundedRectangle(cornerRadius: 16))
-    }
-
-    private var actionButtonTip: some View {
-        DisclosureGroup(isExpanded: $showHelp) {
-            Text("Add PhoneDive to Control Center (+ → PhoneDive), or set Settings → Action Button → Shortcut → “Start PhoneDive” for 1-tap voice control from any screen.")
-                .font(.caption)
-                .foregroundStyle(muted)
-                .padding(.top, 6)
-        } label: {
-            Label("Launch in 1 tap (Control Center & Action Button)", systemImage: "button.horizontal.top.press")
+            Label(t("pair.devmode_question"), systemImage: "questionmark.circle")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(muted)
         }

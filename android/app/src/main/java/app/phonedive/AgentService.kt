@@ -65,9 +65,23 @@ class AgentService : AccessibilityService(), Voice.Listener {
         wake = WakeWord(this) { onWakeWordDetected() }
         agent = Agent(this)
         instance = this
-        registerReceiver(debug, IntentFilter(DEBUG_ACTION), "android.permission.DUMP", null, Context.RECEIVER_EXPORTED)
+        if (BuildConfig.DEBUG) {
+            registerReceiver(debug, IntentFilter(DEBUG_ACTION), "android.permission.DUMP", null, Context.RECEIVER_EXPORTED)
+        }
         TileService.requestListeningState(this, ComponentName(this, StartTile::class.java))
         L.i(TAG, "PhoneDive 10x service connected")
+        // The setup sent the user to the Accessibility settings. Bring PhoneDive back for the next step.
+        val sentAt = prefs.accessSetupAt
+        if (sentAt != 0L) {
+            prefs.accessSetupAt = 0L
+            if (System.currentTimeMillis() - sentAt < 10 * 60_000L) {
+                runCatching {
+                    startActivity(Intent(this, MainActivity::class.java).addFlags(
+                        Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
+                    ))
+                }.onFailure { L.i(TAG, "return to setup failed: ${it.message}") }
+            }
+        }
         if (prefs.resumeUntil > System.currentTimeMillis()) {
             prefs.resumeUntil = 0
             L.i(TAG, "auto-resuming session after system Settings pause")
@@ -163,14 +177,15 @@ class AgentService : AccessibilityService(), Voice.Listener {
 
     override fun onDestroy() {
         instance = null
-        runCatching { unregisterReceiver(debug) }
+        if (BuildConfig.DEBUG) runCatching { unregisterReceiver(debug) }
         if (::agent.isInitialized) {
             if (sessionOn) {
                 prefs.resumeUntil = System.currentTimeMillis() + RESUME_WINDOW_MS
-                Toast.makeText(applicationContext,
-                    if (agent.userArabic) "توقفت الخدمة مؤقتاً في الإعدادات وستعود تلقائياً."
-                    else "Paused in Settings. Will resume automatically.",
-                    Toast.LENGTH_SHORT).show()
+                Toast.makeText(
+                    applicationContext,
+                    Strings.of(applicationContext, prefs).getString(R.string.toast_paused_in_settings),
+                    Toast.LENGTH_SHORT
+                ).show()
             }
             endSession("service destroyed"); agent.shutdown(); voice.release(); wake.release()
         }
@@ -268,8 +283,7 @@ class AgentService : AccessibilityService(), Voice.Listener {
         overlay.state(AgentState.RECORDING)
         overlay.detail(name.take(16))
         overlay.agentText(
-            if (agent.userArabic) "بدأ تسجيل «$name». اضغط الزر عند الانتهاء."
-            else "Recording \"$name\". Tap pill to save.",
+            Strings.of(this, prefs).getString(R.string.macro_recording_fmt, name),
             3500
         )
     }
@@ -319,7 +333,8 @@ class AgentService : AccessibilityService(), Voice.Listener {
 
     private val debug = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
-            val relisten = intent.hasExtra("provider") || intent.hasExtra("mic_mode") || intent.hasExtra("live_model") || intent.hasExtra("openai_realtime_model") || intent.hasExtra("language_mode")
+            val relisten = intent.hasExtra("provider") || intent.hasExtra("mic_mode") || intent.hasExtra("live_model") || intent.hasExtra("openai_realtime_model") || intent.hasExtra("language_mode") || intent.hasExtra("app_language")
+            intent.getStringExtra("app_language")?.let { prefs.appLanguage = it }
             intent.getStringExtra("provider")?.let { prefs.provider = it }
             intent.getStringExtra("mic_mode")?.let { prefs.micMode = it }
             intent.getStringExtra("language_mode")?.let { prefs.languageMode = it }

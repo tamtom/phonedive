@@ -63,7 +63,7 @@ enum LocalTools {
             UIDevice.current.isBatteryMonitoringEnabled = true
             let pct = Int(round(max(0, UIDevice.current.batteryLevel) * 100))
             let charging = UIDevice.current.batteryState == .charging || UIDevice.current.batteryState == .full
-            return ar ? "البطارية \(pct)%\(charging ? " (قيد الشحن)" : "")" : "Battery \(pct)%\(charging ? " (charging)" : "")"
+            return L10n.f(charging ? "local.battery_charging" : "local.battery", lang: ar ? "ar" : "en", pct)
         }
 
         let storageKeys: Set<String> = ["storage", "free storage", "how much storage is left", "المساحه", "التخزين", "كم ضايل مساحه", "قديش المساحه"]
@@ -73,9 +73,7 @@ enum LocalTools {
                let total = values.volumeTotalCapacity {
                 let freeGB = Double(free) / 1_000_000_000.0
                 let totalGB = Double(total) / 1_000_000_000.0
-                return ar
-                    ? String(format: "المساحة المتاحة %.1f GB من %.0f GB", freeGB, totalGB)
-                    : String(format: "%.1f GB free / %.0f GB", freeGB, totalGB)
+                return L10n.f("local.storage", lang: ar ? "ar" : "en", freeGB, totalGB)
             }
         }
 
@@ -85,7 +83,7 @@ enum LocalTools {
             f.locale = Locale(identifier: "en_US")
             f.dateFormat = "h:mm a"
             let t = f.string(from: Date())
-            return ar ? "الساعة الآن \(t)" : t
+            return L10n.f("local.time_now", lang: ar ? "ar" : "en", t)
         }
 
         let dateKeys: Set<String> = ["what day is it", "what is the date", "today s date", "اليوم شو", "كم التاريخ", "شو التاريخ اليوم"]
@@ -132,7 +130,7 @@ enum LocalTools {
         f.timeZone = tz
         f.dateFormat = "HH:mm (h:mm a), EEE d MMM"
         let s = f.string(from: Date())
-        return ar ? "الوقت في \(city): \(s)" : "Time in \(city.capitalized): \(s)"
+        return L10n.f("local.time_in", lang: ar ? "ar" : "en", ar ? city : city.capitalized, s)
     }
 
     // MARK: - Unit Conversions

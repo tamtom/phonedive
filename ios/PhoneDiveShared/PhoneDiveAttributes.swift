@@ -29,11 +29,13 @@ public struct PhoneDiveAttributes: ActivityAttributes, Sendable {
         public var stepCount: Int
         /// When the current phase started. The island shows a timer from this time.
         public var phaseSince: Date
+        /// The interface language code (`"en"` or `"ar"`). The Live Activity process reads it from here.
+        public var appLanguage: String
 
         public init(
             phase: Phase = .idle,
             providerLabel: String = "Gemini Live",
-            statusText: String = "Ready",
+            statusText: String = L10n.t("status.ready", lang: "en"),
             detailText: String? = nil,
             confirmQuestion: String? = nil,
             confirmYesLabel: String? = nil,
@@ -42,7 +44,8 @@ public struct PhoneDiveAttributes: ActivityAttributes, Sendable {
             userText: String? = nil,
             stepText: String? = nil,
             stepCount: Int = 0,
-            phaseSince: Date = Date()
+            phaseSince: Date = Date(),
+            appLanguage: String = "en"
         ) {
             self.phase = phase
             self.providerLabel = providerLabel
@@ -56,6 +59,30 @@ public struct PhoneDiveAttributes: ActivityAttributes, Sendable {
             self.stepText = stepText
             self.stepCount = stepCount
             self.phaseSince = phaseSince
+            self.appLanguage = appLanguage
+        }
+
+        enum CodingKeys: String, CodingKey {
+            case phase, providerLabel, statusText, detailText, confirmQuestion, confirmYesLabel
+            case confirmNoLabel, micActive, userText, stepText, stepCount, phaseSince, appLanguage
+        }
+
+        /// An older saved state has no language. It reads as English.
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            phase = try c.decode(Phase.self, forKey: .phase)
+            providerLabel = try c.decode(String.self, forKey: .providerLabel)
+            statusText = try c.decode(String.self, forKey: .statusText)
+            detailText = try c.decodeIfPresent(String.self, forKey: .detailText)
+            confirmQuestion = try c.decodeIfPresent(String.self, forKey: .confirmQuestion)
+            confirmYesLabel = try c.decodeIfPresent(String.self, forKey: .confirmYesLabel)
+            confirmNoLabel = try c.decodeIfPresent(String.self, forKey: .confirmNoLabel)
+            micActive = try c.decode(Bool.self, forKey: .micActive)
+            userText = try c.decodeIfPresent(String.self, forKey: .userText)
+            stepText = try c.decodeIfPresent(String.self, forKey: .stepText)
+            stepCount = try c.decode(Int.self, forKey: .stepCount)
+            phaseSince = try c.decode(Date.self, forKey: .phaseSince)
+            appLanguage = try c.decodeIfPresent(String.self, forKey: .appLanguage) ?? "en"
         }
     }
 

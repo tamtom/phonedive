@@ -312,7 +312,7 @@ class GeminiLiveClient(
                 .put("parameters", JSONObject()
                     .put("type", "OBJECT")
                     .put("properties", JSONObject()
-                        .put("query", JSONObject().put("type", "STRING").put("description", "Optional app name or Arabic alias to search (e.g. 'المسافر' or 'Almusafer').")))))
+                        .put("query", JSONObject().put("type", "STRING").put("description", "Optional app name or localized/phonetic alias to search.")))))
             .put(JSONObject()
                 .put("name", "device_info")
                 .put("description", LivePrompt.DEVICE_INFO_DESC)
@@ -750,7 +750,7 @@ class GeminiLiveClient(
         val arabic = svc.prefs.languageMode == "ar" || (svc.prefs.languageMode == "auto" && svc.agent.userArabic)
         // Multi-step delete/send confirmation dialogs share one 25-second category approval so it doesn't stall 3x in a row.
         if (riskCategory == approvedRisk && SystemClock.uptimeMillis() < approvedUntil) return true
-        val question = if (risk.startsWith("!")) Prompt.confirmQuestion(arabic, risk.drop(1)) else Prompt.riskyTap(arabic, risk)
+        val question = if (risk.startsWith("!")) Prompt.confirmQuestion(svc, arabic, risk.drop(1)) else Prompt.riskyTap(svc, arabic, risk)
         L.i(TAG, "live: waiting for user: $question")
         val box = CompletableDeferred<Boolean>()
         confirmHeardStart = false
@@ -758,7 +758,7 @@ class GeminiLiveClient(
         confirmBox = box
         if (!micStreaming) setMicActive(true)
         onState(AgentState.WAITING, null)
-        svc.overlay.showConfirm(question, Prompt.yes(arabic), Prompt.no(arabic))
+        svc.overlay.showConfirm(question, Prompt.yes(svc, arabic), Prompt.no(svc, arabic))
         svc.voice.sayCue(question)
         val ok = withTimeoutOrNull(CONFIRM_TIMEOUT_MS) { box.await() } ?: false
         confirmBox = null

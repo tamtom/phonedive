@@ -323,7 +323,7 @@ class OpenAIRealtimeClient(
                 .put("parameters", JSONObject()
                     .put("type", "object")
                     .put("properties", JSONObject()
-                        .put("query", JSONObject().put("type", "string").put("description", "Optional app name or Arabic alias to search (e.g. 'المسافر' or 'Almusafer').")))))
+                        .put("query", JSONObject().put("type", "string").put("description", "Optional app name or localized/phonetic alias to search.")))))
             .put(JSONObject()
                 .put("type", "function")
                 .put("name", "device_info")
@@ -349,8 +349,7 @@ class OpenAIRealtimeClient(
                     .put("required", JSONArray().put("source"))))
 
         val transcription = JSONObject().put("model", "gpt-4o-mini-transcribe")
-        if (svc.prefs.languageMode == "ar") transcription.put("language", "ar")
-        else if (svc.prefs.languageMode == "en") transcription.put("language", "en")
+        VoiceLanguages.iso639Code(svc.prefs.languageMode)?.let { transcription.put("language", it) }
 
         val pcmFormat = JSONObject().put("type", "audio/pcm").put("rate", 24000)
         val audio = JSONObject()
@@ -708,14 +707,14 @@ class OpenAIRealtimeClient(
         val riskCategory = Safety.category(risk)
         if (riskCategory == approvedRisk && SystemClock.uptimeMillis() < approvedUntil) return true
         val arabic = svc.prefs.languageMode == "ar" || (svc.prefs.languageMode == "auto" && svc.agent.userArabic)
-        val question = if (risk.startsWith("!")) Prompt.confirmQuestion(arabic, risk.drop(1)) else Prompt.riskyTap(arabic, risk)
+        val question = if (risk.startsWith("!")) Prompt.confirmQuestion(svc, arabic, risk.drop(1)) else Prompt.riskyTap(svc, arabic, risk)
         val box = CompletableDeferred<Boolean>()
         confirmHeardStart = false
         confirmShownAt = SystemClock.uptimeMillis()
         confirmBox = box
         if (!micStreaming) setMicActive(true)
         onState(AgentState.WAITING, null)
-        svc.overlay.showConfirm(question, Prompt.yes(arabic), Prompt.no(arabic))
+        svc.overlay.showConfirm(question, Prompt.yes(svc, arabic), Prompt.no(svc, arabic))
         svc.voice.sayCue(question)
         val ok = withTimeoutOrNull(CONFIRM_TIMEOUT_MS) { box.await() } ?: false
         confirmBox = null

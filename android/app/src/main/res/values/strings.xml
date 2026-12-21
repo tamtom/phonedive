@@ -4,4 +4,287 @@
     <string name="service_description">Lets PhoneDive read the screen, capture app windows, and tap, drag, scroll and type when you ask. Nothing runs until you trigger PhoneDive.</string>
     <string name="notif_service_name">PhoneDive Phone Brain</string>
     <string name="text_action_label">Ask PhoneDive</string>
+
+    <!-- Status & Header -->
+    <string name="status_active">Active</string>
+    <string name="status_ready">Ready</string>
+    <string name="status_setup">Setup</string>
+    <string name="action_done">Done</string>
+    <string name="action_back_cockpit">← Back to Cockpit</string>
+
+    <!-- Hero & Quick Run -->
+    <string name="btn_start_diving">Start Diving</string>
+    <string name="btn_stop_session">Stop Session</string>
+    <string name="btn_enable_controls">Enable Controls</string>
+    <string name="hint_quick_command">Ask or run a command…</string>
+    <string name="btn_run">Run</string>
+    <string name="toast_enable_controls_first">Enable Controls first</string>
+    <string name="toast_enable_accessibility_first">Enable Accessibility Controls first</string>
+
+    <!-- Setup Wizard -->
+    <string name="setup_title">Set up PhoneDive</string>
+    <string name="setup_step_of">Step %1$d of %2$d</string>
+    <string name="setup_step_mic">Allow the microphone</string>
+    <string name="setup_step_ai">Connect an AI model</string>
+    <string name="setup_step_access">Turn on phone control</string>
+    <string name="setup_mic_desc">PhoneDive hears your voice commands.</string>
+    <string name="setup_mic_blocked_desc">The microphone is off for PhoneDive. Turn it on in the app settings.</string>
+    <string name="btn_allow_mic">Allow microphone</string>
+    <string name="btn_open_app_settings">Open app settings</string>
+    <string name="link_type_instead">Type the commands instead</string>
+    <string name="setup_ai_desc">The AI model reads the screen and decides each tap.</string>
+    <string name="btn_signin_chatgpt">Sign in with ChatGPT</string>
+    <string name="toast_opening_chatgpt">Opening ChatGPT sign-in…</string>
+    <string name="hint_paste_gemini_key">Paste the Gemini API key</string>
+    <string name="btn_save">Save</string>
+    <string name="link_get_free_gemini_key">Get a free key from Google AI Studio ↗</string>
+    <string name="link_use_free_gemini_key">Use a free Gemini key instead</string>
+    <string name="setup_access_desc">PhoneDive can then read the screen and tap for you.\n\n1. Tap the button below.\n2. Tap PhoneDive Controls.\n3. Turn on the switch. PhoneDive opens again by itself.</string>
+    <string name="btn_open_accessibility">Open Accessibility settings</string>
+    <string name="setup_restricted_desc">Android blocks this switch for an app that does not come from Google Play. Open App info, tap ⋮ at the top right, then tap Allow restricted settings.</string>
+    <string name="link_open_app_info">Open App info</string>
+    <string name="link_switch_grey">Is the switch grey?</string>
+
+    <!-- Battery & Shortcut Tips -->
+    <string name="battery_tip_title">Keep PhoneDive on in the background</string>
+    <string name="battery_tip_desc">Some phones stop apps in the background to save battery. Allow unrestricted battery use to prevent this.</string>
+    <string name="btn_allow">Allow</string>
+    <string name="btn_not_now">Not now</string>
+    <string name="shortcut_tip_title">Start in 1 tap from anywhere</string>
+    <string name="shortcut_tip_desc">Add the PhoneDive Quick Settings tile (pull down status bar → Edit) or enable Default Assistant in Settings.</string>
+
+    <!-- Starter Chips -->
+    <string name="section_try_saying">TRY SAYING OR TAP</string>
+    <string name="starter_open_youtube">Open YouTube</string>
+    <string name="starter_battery">What\'s my battery?</string>
+    <string name="starter_open_settings">Open Settings</string>
+    <string name="starter_open_whatsapp">Open WhatsApp</string>
+
+    <!-- Settings Sections -->
+    <string name="section_app_language">APP LANGUAGE</string>
+    <string name="label_app_language">Interface Language</string>
+    <string name="hint_app_language_en">App interface in English (default).</string>
+    <string name="hint_app_language_ar">App interface in Arabic with right-to-left layout.</string>
+    <string name="lang_english">English</string>
+    <string name="lang_arabic">العربية</string>
+    <string name="lang_auto">Auto</string>
+    <string name="section_model">MODEL</string>
+    <string name="section_voice">VOICE</string>
+    <string name="section_required_access">REQUIRED ACCESS &amp; KEEP-ALIVE</string>
+    <string name="section_optional_shortcuts">OPTIONAL SHORTCUTS</string>
+    <string name="advanced_toggle_closed">Routines, Notes &amp; Options ▾</string>
+    <string name="advanced_toggle_open">Routines, Notes &amp; Options ▴</string>
+
+    <!-- Providers -->
+    <string name="provider_tag_free_voice_vision">Free · Voice + Vision</string>
+    <string name="provider_tag_voice_vision">Voice + Vision</string>
+    <string name="provider_tag_api_key">API Key</string>
+    <string name="provider_tag_connected">Connected</string>
+    <string name="provider_tag_your_plan">Your Plan</string>
+    <string name="provider_tag_ready">Ready</string>
+    <string name="provider_tag_free_api">Free API</string>
+    <string name="provider_tag_local_bridge">Local Bridge</string>
+    <string name="openai_rt_desc">Official OpenAI Realtime API · 24 kHz full-duplex voice + live screen + tools</string>
+    <string name="hint_key_saved_update">Key saved · paste to update</string>
+    <string name="hint_key_saved">Key saved</string>
+    <string name="hint_openai_key">OpenAI API key (sk-…)</string>
+    <string name="hint_gemini_key">AI Studio key (AIza…)</string>
+    <string name="hint_deepseek_key">DeepSeek key (sk-…)</string>
+    <string name="toast_openai_key_saved">OpenAI key saved</string>
+    <string name="toast_gemini_key_saved">Gemini key saved</string>
+    <string name="toast_deepseek_key_saved">DeepSeek key saved</string>
+    <string name="toast_saved">Saved</string>
+    <string name="btn_sign_out">Sign out</string>
+    <string name="gemini_live_model_1_desc">Newest Live model · free: 20 connections each day</string>
+    <string name="gemini_live_model_4_desc">Free: no daily limit set</string>
+    <string name="gemini_live_model_custom_desc">Custom Live model</string>
+    <string name="hint_claude_model">Model (sonnet)</string>
+    <string name="hint_claude_effort">Effort (low)</string>
+    <string name="hint_bridge_url">Bridge URL</string>
+
+    <!-- Thinking & ChatGPT Pickers -->
+    <string name="label_thinking">Thinking</string>
+    <string name="thinking_auto">Adaptive</string>
+    <string name="thinking_off">Off</string>
+    <string name="thinking_low">Always Low</string>
+    <string name="thinking_hint_off">Thinking always disabled for lowest latency on every turn.</string>
+    <string name="thinking_hint_low">Light reasoning enabled on every turn (slightly slower, smarter on complex screens).</string>
+    <string name="thinking_hint_auto">0-thinking speed on routine taps; auto-enables light reasoning when stuck, sparse, or multi-step.</string>
+    <string name="label_model">Model</string>
+    <string name="option_other_model">Other model…</string>
+    <string name="dialog_chatgpt_model_title">ChatGPT model</string>
+    <string name="btn_cancel">Cancel</string>
+    <string name="hint_no_model_list_refresh">No model list yet. Tap Refresh list.</string>
+    <string name="hint_signin_model_list">Sign in to load your model list.</string>
+    <string name="hint_model_not_in_list">This model is not in your list.</string>
+    <string name="label_reasoning">Reasoning</string>
+    <string name="dialog_reasoning_title">Reasoning level</string>
+    <string name="hint_reasoning_slower">Higher levels think longer, so each phone step takes more time.</string>
+    <string name="btn_refresh_list">Refresh list</string>
+    <string name="btn_refreshing">Refreshing…</string>
+    <string name="toast_models_count">%1$d models</string>
+    <string name="dialog_other_model_title">Other model</string>
+    <string name="hint_custom_model_id">Model id, for example gpt-6.1-terra</string>
+    <string name="btn_use">Use</string>
+    <string name="effort_xhigh">Extra high</string>
+    <string name="effort_high">High</string>
+    <string name="effort_medium">Medium</string>
+    <string name="effort_low">Low</string>
+    <string name="effort_minimal">Minimal</string>
+    <string name="effort_none">None</string>
+
+    <!-- Voice & Speech -->
+    <string name="label_listening">Listening</string>
+    <string name="mic_smart">Smart</string>
+    <string name="mic_smart_full">Smart PTT</string>
+    <string name="mic_wake">Hey Jarvis</string>
+    <string name="mic_live">Live</string>
+    <string name="mic_live_full">Hands-Free</string>
+    <string name="mic_type">Type</string>
+    <string name="mic_type_full">Type Only</string>
+    <string name="mic_hint_wake">Offline \"Hey Jarvis\" wake word · 0 cloud audio until triggered</string>
+    <string name="mic_hint_live">Always listening with noise gate</string>
+    <string name="mic_hint_type">Mic muted · tap orb to type</string>
+    <string name="mic_hint_smart">Mic off at rest · tap orb or hold Vol−</string>
+    <string name="label_voice_language">Voice &amp; AI Language</string>
+    <string name="lang_hint_locked_fmt">%1$s only · stays strictly in %1$s even when mentioning foreign app names</string>
+    <string name="lang_hint_auto">Auto-detects any language per turn without mixing languages in one reply</string>
+    <string name="dialog_voice_language_title">Voice &amp; AI Language</string>
+    <string name="option_other_language">Other language…</string>
+    <string name="dialog_other_language_title">Custom language code</string>
+    <string name="hint_custom_language_code">BCP-47 or ISO code (e.g. es, fr-CA, sv)</string>
+    <string name="label_pause_sentence">Pause that ends your sentence</string>
+    <string name="pause_seconds_fmt">%1$.1f s</string>
+    <string name="pause_hint_no_key">Android speech is in use. Add a Gemini key for multilingual speech and custom pause.</string>
+    <string name="pause_hint_android_fallback">Gemini speech is not available now. Android speech is in use.</string>
+    <string name="pause_hint_gemini">Gemini speech · multilingual · a longer pause lets you stop and think</string>
+    <string name="label_spoken_replies">Spoken Replies</string>
+    <string name="tts_off">Off</string>
+    <string name="tts_gemini">Gemini</string>
+    <string name="tts_system">System</string>
+    <string name="link_offline_voice">Get offline voice engine (Sherpa-ONNX) ↗</string>
+    <string name="switch_volume_ptt">Volume Down push-to-talk</string>
+    <string name="switch_quiet_after_actions">Quiet after actions</string>
+    <string name="hint_quiet_after_actions">On: Live speaks only when you ask a question. Off: it can say a short sentence after it acts.</string>
+
+    <!-- Permissions, Capabilities, Routines & Notes -->
+    <string name="perm_accessibility">Accessibility Controls</string>
+    <string name="perm_microphone">Microphone</string>
+    <string name="perm_battery">Unrestricted Battery (keep alive)</string>
+    <string name="perm_assistant">Default Assistant (Power Button)</string>
+    <string name="perm_notifications">Notifications Access (OTPs)</string>
+    <string name="status_on">On</string>
+    <string name="btn_enable">Enable</string>
+    <string name="cap_teleport">Intent Teleportation</string>
+    <string name="cap_som">960px Vision + Set-of-Marks</string>
+    <string name="cap_macro">Routine Replay</string>
+    <string name="cap_brain">Notifications &amp; Clipboard</string>
+    <string name="hint_speech_languages">Speech languages (en-US,ar-JO)</string>
+    <string name="label_routines">Routines</string>
+    <string name="hint_name">Name</string>
+    <string name="btn_record">Record</string>
+    <string name="routine_default_name">Routine %1$d</string>
+    <string name="empty_routines">No routines yet</string>
+    <string name="label_app_notes">App Notes</string>
+    <string name="hint_app_or_global">App or global</string>
+    <string name="hint_note">Note</string>
+    <string name="btn_add">Add</string>
+    <string name="empty_notes">No notes yet</string>
+
+    <!-- Overlay & Agent States -->
+    <string name="state_listening">Listening</string>
+    <string name="state_follow_up">Follow up</string>
+    <string name="state_processing">Processing</string>
+    <string name="state_thinking">Thinking</string>
+    <string name="state_acting">Acting</string>
+    <string name="state_confirm">Confirm</string>
+    <string name="state_recording">Recording</string>
+    <string name="state_done">Done</string>
+    <string name="btn_copy">Copy</string>
+    <string name="toast_copied">Copied</string>
+    <string name="btn_speak">Speak</string>
+    <string name="hint_follow_up">Follow up…</string>
+    <string name="btn_send">Send</string>
+    <string name="overlay_mode_smart">Mode: Smart</string>
+    <string name="overlay_mode_wake">Mode: Hey Jarvis</string>
+    <string name="overlay_mode_live">Mode: Live</string>
+    <string name="overlay_mode_type">Mode: Type</string>
+    <string name="overlay_chip_smart">Smart</string>
+    <string name="overlay_chip_wake">Jarvis</string>
+    <string name="overlay_chip_live">Live</string>
+    <string name="overlay_chip_type">Type</string>
+    <string name="hint_type_command">Type a command…</string>
+    <string name="confirm_say_yes_no">Say Yes or No</string>
+
+    <!-- Prompts, Confirmations & Runtime Alerts -->
+    <string name="prompt_yes">Yes</string>
+    <string name="prompt_no">No</string>
+    <string name="prompt_stopped">Stopped</string>
+    <string name="prompt_cancelled">Cancelled</string>
+    <string name="prompt_paused">Paused</string>
+    <string name="prompt_error_fmt">Error: %1$s</string>
+    <string name="prompt_risky_tap_fmt">Confirm \"%1$s\"?</string>
+    <string name="prompt_confirm_question_fmt">%1$s?</string>
+    <string name="err_add_openai_key">Add an OpenAI API key in Settings.</string>
+    <string name="err_add_gemini_key">Add a Gemini API key in Settings.</string>
+    <string name="err_signin_chatgpt">Sign in with ChatGPT in Settings.</string>
+    <string name="err_add_deepseek_key">Add a DeepSeek key in Settings.</string>
+    <string name="macro_saved_fmt">Saved \"%1$s\" (%2$d steps)</string>
+    <string name="macro_cancelled">Cancelled</string>
+    <string name="macro_detail_fmt">Macro \"%1$s\"</string>
+    <string name="macro_recording_fmt">Recording \"%1$s\". Tap pill to save.</string>
+    <string name="risk_system_permission">Interact with system permission dialog</string>
+    <string name="risk_enter_password">Enter password</string>
+    <string name="risk_send_message">Send message</string>
+    <string name="risk_call_fmt">Call %1$s</string>
+    <string name="toast_paused_in_settings">Paused in Settings. Will resume automatically.</string>
+    <string name="toast_turn_on_controls_first">Turn on PhoneDive Controls first.</string>
+
+    <!-- Action Step Verbs -->
+    <string name="step_tap">Tap</string>
+    <string name="step_hold">Hold</string>
+    <string name="step_drag">Drag</string>
+    <string name="step_type">Type</string>
+    <string name="step_replace">Replace</string>
+    <string name="step_search">Search</string>
+    <string name="step_scroll">Scroll</string>
+    <string name="step_wait">Wait</string>
+    <string name="step_swipe">Swipe</string>
+    <string name="step_open">Open</string>
+    <string name="step_maps">Maps</string>
+    <string name="step_youtube">YouTube</string>
+    <string name="step_store">Store</string>
+    <string name="step_whatsapp">WhatsApp</string>
+    <string name="step_sms">SMS</string>
+    <string name="step_email">Email</string>
+    <string name="step_call">Call</string>
+    <string name="step_volume">Volume</string>
+    <string name="step_copy">Copy</string>
+    <string name="step_hide_keyboard">Hide keyboard</string>
+    <string name="step_timer">Timer</string>
+    <string name="step_alarm">Alarm</string>
+    <string name="step_back">Back</string>
+    <string name="step_enter">Enter</string>
+    <string name="step_home">Home</string>
+    <string name="step_with_target_fmt">%1$s \"%2$s\"</string>
+
+    <!-- Foreground Notification, Tile, Widget & Voice -->
+    <string name="notif_channel_session">PhoneDive session</string>
+    <string name="notif_listening_title">PhoneDive is listening</string>
+    <string name="notif_listening_text">Talk to it at any time. Tap End to stop.</string>
+    <string name="notif_action_end">End</string>
+    <string name="tile_set_up">Set up</string>
+    <string name="tile_active">Active</string>
+    <string name="tile_tap_to_talk">Tap to talk</string>
+    <string name="widget_ask_phonedive">Ask PhoneDive</string>
+    <string name="voice_gemini_failed">Gemini transcription failed. PhoneDive uses Android speech for now.</string>
+    <string name="voice_mic_missing">Microphone permission is missing. Allow microphone in PhoneDive.</string>
+
+    <!-- Local Tools -->
+    <string name="local_battery_fmt">Battery %1$d%%</string>
+    <string name="local_battery_charging_fmt">Battery %1$d%% (charging)</string>
+    <string name="local_storage_fmt">%1$.1f GB free / %2$.0f GB</string>
+    <string name="local_time_fmt">%1$s</string>
+    <string name="local_world_time_fmt">Time in %1$s: %2$s</string>
+    <string name="text_action_explain_fmt">Explain or summarize this briefly: %1$s</string>
 </resources>

@@ -14,7 +14,7 @@ import Foundation
 ///   state            Log the current state.
 @MainActor
 final class DebugBridge {
-    static let notificationName = "com.omartamimi.phonedive.debug"
+    static let notificationName = "app.phonedive.debug"
     private weak var agent: PhoneDiveAgent?
 
     init(agent: PhoneDiveAgent) {

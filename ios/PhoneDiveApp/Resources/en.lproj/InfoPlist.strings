@@ -1,0 +1,5 @@
+/* PhoneDive — en */
+"CFBundleDisplayName" = "PhoneDive";
+"NSMicrophoneUsageDescription" = "PhoneDive listens to your voice commands and conversations when you start a session.";
+"NSSpeechRecognitionUsageDescription" = "PhoneDive uses on-device speech recognition as an offline fallback when no Gemini key or network is available.";
+"NSLocalNetworkUsageDescription" = "PhoneDive uses the local network and embedded loopback tunnel to pair with and control this iPhone on-device.";

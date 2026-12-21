@@ -120,7 +120,13 @@ class TtsEngine(private val context: Context, private val prefs: Prefs) {
         initSystemTts()
         val eng = sysTts
         if (eng == null || !sysReady) { finish(); return }
-        eng.language = if (Words.hasArabic(text)) Locale.forLanguageTag("ar-JO") else Locale.US
+        eng.language = if (prefs.languageMode != VoiceLanguages.AUTO_CODE) {
+            Locale.forLanguageTag(VoiceLanguages.bcp47Locale(prefs.languageMode))
+        } else if (Words.hasArabic(text)) {
+            Locale.forLanguageTag("ar-JO")
+        } else {
+            Locale.US
+        }
         eng.speak(text, TextToSpeech.QUEUE_FLUSH, null, "u" + System.nanoTime())
     }
 
