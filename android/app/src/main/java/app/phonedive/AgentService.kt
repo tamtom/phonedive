@@ -193,7 +193,8 @@ class AgentService : AccessibilityService(), Voice.Listener {
             TileService.requestListeningState(this, ComponentName(this, StartTile::class.java))
             L.i(TAG, "session started (provider=${prefs.provider}, micMode=${prefs.micMode})")
         }
-        if (prefs.provider == "gemini_live" && !prefs.geminiKey.isNullOrBlank()) {
+        if ((prefs.provider == "gemini_live" && !prefs.geminiKey.isNullOrBlank()) ||
+            (prefs.provider == "openai_realtime" && !prefs.openaiKey.isNullOrBlank())) {
             if (agent.startLiveIfSelected()) {
                 if (listenNow) agent.liveClient?.setMicActive(true)
                 else if (prefs.micMode == "wake") armWakeIfEnabled()
@@ -318,10 +319,11 @@ class AgentService : AccessibilityService(), Voice.Listener {
 
     private val debug = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
-            val relisten = intent.hasExtra("provider") || intent.hasExtra("mic_mode") || intent.hasExtra("live_model")
+            val relisten = intent.hasExtra("provider") || intent.hasExtra("mic_mode") || intent.hasExtra("live_model") || intent.hasExtra("openai_realtime_model")
             intent.getStringExtra("provider")?.let { prefs.provider = it }
             intent.getStringExtra("mic_mode")?.let { prefs.micMode = it }
             intent.getStringExtra("live_model")?.let { prefs.geminiLiveModel = it }
+            intent.getStringExtra("openai_realtime_model")?.let { prefs.openaiRealtimeModel = it }
             intent.getStringExtra("chatgpt_effort")?.let { prefs.setChatGptEffort(prefs.chatGptModel, it) }
             intent.getStringExtra("live_mic")?.let { prefs.liveMicSource = it }
             intent.getStringExtra("tts_mode")?.let { prefs.ttsMode = it }
@@ -331,12 +333,14 @@ class AgentService : AccessibilityService(), Voice.Listener {
                     "chatgpt" -> prefs.chatGptModel = it
                     "gemini_flash" -> prefs.geminiFlashModel = it
                     "gemini_live" -> prefs.geminiLiveModel = it
+                    "openai_realtime" -> prefs.openaiRealtimeModel = it
                     else -> prefs.claudeModel = it
                 }
             }
             intent.getStringExtra("bridge")?.let { prefs.bridgeUrl = it }
             intent.getStringExtra("deepseek_key")?.let { prefs.deepseekKey = it; L.i(TAG, "DeepSeek key saved") }
             intent.getStringExtra("gemini_key")?.let { prefs.geminiKey = it; L.i(TAG, "Gemini key saved") }
+            intent.getStringExtra("openai_key")?.let { prefs.openaiKey = it; L.i(TAG, "OpenAI key saved") }
             intent.getStringExtra("languages")?.let { prefs.languages = it }
             intent.getStringExtra("stt")?.let { prefs.sttEngine = it }
             intent.getStringExtra("stt_model")?.let { prefs.sttModel = it }

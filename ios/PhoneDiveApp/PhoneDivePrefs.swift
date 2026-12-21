@@ -4,6 +4,7 @@ import Security
 
 public enum AIProvider: String, CaseIterable, Identifiable, Codable, Sendable {
     case geminiLive = "gemini_live"
+    case openaiRealtime = "openai_realtime"
     case chatgpt = "chatgpt"
     case deepseek = "deepseek"
     case geminiFlash = "gemini_flash"
@@ -11,9 +12,14 @@ public enum AIProvider: String, CaseIterable, Identifiable, Codable, Sendable {
 
     public var id: String { rawValue }
 
+    public var isLive: Bool {
+        self == .geminiLive || self == .openaiRealtime
+    }
+
     public var displayName: String {
         switch self {
         case .geminiLive: return "Gemini Live"
+        case .openaiRealtime: return "OpenAI Realtime"
         case .chatgpt: return "ChatGPT"
         case .deepseek: return "DeepSeek"
         case .geminiFlash: return "Gemini Flash"
@@ -23,8 +29,9 @@ public enum AIProvider: String, CaseIterable, Identifiable, Codable, Sendable {
 
     public var subtitle: String {
         switch self {
-        case .geminiLive: return "Full-duplex real-time voice + screen"
-        case .chatgpt: return "Official Sign in with ChatGPT (Responses API)"
+        case .geminiLive: return "Full-duplex real-time voice + screen (Gemini)"
+        case .openaiRealtime: return "Skydive-style full-duplex voice + screen (OpenAI API)"
+        case .chatgpt: return "Official Sign in with ChatGPT (fast Responses API)"
         case .deepseek: return "Ultra-fast streaming actions ($0.003/1M cached)"
         case .geminiFlash: return "Free AI Studio vision + streaming"
         case .claude: return "Your Claude Pro/Max via local bridge"
@@ -108,6 +115,16 @@ final class PhoneDivePrefs {
     var geminiVoice: String {
         didSet { defaults.set(geminiVoice, forKey: "gemini_voice") }
     }
+    var openaiRealtimeModel: String {
+        didSet { defaults.set(openaiRealtimeModel, forKey: "openai_realtime_model") }
+    }
+    var openaiVoice: String {
+        didSet { defaults.set(openaiVoice, forKey: "openai_voice") }
+    }
+    /// Screenshot mode for turn-based providers: "auto" (OCR-first, image only when sparse/stuck/visual), "always", or "never".
+    var screenshotsMode: String {
+        didSet { defaults.set(screenshotsMode, forKey: "screenshots_mode") }
+    }
     var chatGptModel: String {
         didSet { defaults.set(chatGptModel, forKey: "chatgpt_model") }
     }
@@ -130,10 +147,11 @@ final class PhoneDivePrefs {
         return ChatGptModelInfo.standardEfforts
     }
 
-    /// The reasoning level to send: the user's choice if the model supports it, else the model default.
+    /// The reasoning level to send: the user's choice if the model supports it, else the fastest supported level (`none`/`minimal`/`low`) for Skydive-like responsiveness.
     func chatGptEffectiveEffort(_ model: String) -> String {
         let allowed = chatGptAllowedEfforts(model)
         if let chosen = chatGptEfforts[model], allowed.contains(chosen) { return chosen }
+        for fast in ["none", "minimal", "low"] where allowed.contains(fast) { return fast }
         if let def = chatGptModels.first(where: { $0.id == model })?.defaultEffort, allowed.contains(def) { return def }
         return allowed[0]
     }
@@ -225,6 +243,9 @@ final class PhoneDivePrefs {
     var deepseekKey: String {
         didSet { setSecret("dsk", value: deepseekKey) }
     }
+    var openaiKey: String {
+        didSet { setSecret("oak", value: openaiKey) }
+    }
     var chatGptAccessToken: String? {
         didSet { setSecret("cg_at", value: chatGptAccessToken ?? "") }
     }
@@ -248,6 +269,9 @@ final class PhoneDivePrefs {
         self.geminiFlashModel = d.string(forKey: "gemini_flash_model") ?? "gemini-3.8-flash"
         self.geminiTtsModel = d.string(forKey: "gemini_tts_model") ?? "gemini-3.8-flash-tts"
         self.geminiVoice = d.string(forKey: "gemini_voice") ?? "Kore"
+        self.openaiRealtimeModel = d.string(forKey: "openai_realtime_model") ?? "gpt-realtime"
+        self.openaiVoice = d.string(forKey: "openai_voice") ?? "alloy"
+        self.screenshotsMode = d.string(forKey: "screenshots_mode") ?? "auto"
         // "gpt-5.4" was the old default, and it is not in the ChatGPT model list.
         let savedModel = d.string(forKey: "chatgpt_model")
         self.chatGptModel = (savedModel == nil || savedModel == "gpt-5.4") ? ChatGptModelInfo.defaultModel : savedModel!
@@ -299,6 +323,7 @@ final class PhoneDivePrefs {
         let seedDsk = (Bundle.main.object(forInfoDictionaryKey: "PhoneDiveSeedDeepSeekKey") as? String ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         self.deepseekKey = savedDsk.isEmpty ? seedDsk : savedDsk
+        self.openaiKey = Self.readKeychain(service: "app.phonedive.secrets", account: "oak") ?? ""
 
         self.chatGptAccessToken = Self.readKeychain(service: "app.phonedive.secrets", account: "cg_at")
         self.chatGptRefreshToken = Self.readKeychain(service: "app.phonedive.secrets", account: "cg_rt")

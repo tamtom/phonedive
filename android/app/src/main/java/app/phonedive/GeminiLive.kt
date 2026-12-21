@@ -61,7 +61,7 @@ class GeminiLiveClient(
     private val onRms: (Float) -> Unit,
     private val onMicSleep: () -> Unit,
     private val onError: (String) -> Unit,
-) {
+) : LiveSession {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val main = Handler(Looper.getMainLooper())
 
@@ -85,7 +85,7 @@ class GeminiLiveClient(
     private var lastFrameAt = 0L
     private var lastFrameFingerprint = 0
 
-    @Volatile var micStreaming = false
+    @Volatile override var micStreaming = false
         private set
     @Volatile private var holdOpen = false
     @Volatile private var userSpeaking = false
@@ -94,6 +94,7 @@ class GeminiLiveClient(
     private val tools = AtomicInteger(0)
     private val toolsRunning get() = tools.get()
     @Volatile private var lastActivityAt = 0L
+    @Volatile private var lastKeepAliveAt = 0L
 
     private val userTurn = StringBuilder()
     private val agentTurn = StringBuilder()
@@ -108,13 +109,13 @@ class GeminiLiveClient(
     private var approvedRisk: String? = null
     private var approvedUntil = 0L
 
-    fun start() {
+    override fun start() {
         closed = false
         if (!autoSleep) setMicActive(true)
     }
 
     /** Opens or closes the microphone. [hold] keeps it open until [releaseHold] (push-to-talk). */
-    fun setMicActive(active: Boolean, hold: Boolean = false) {
+    override fun setMicActive(active: Boolean, hold: Boolean) {
         holdOpen = active && hold
         if (micStreaming == active) return
         micStreaming = active
@@ -137,13 +138,13 @@ class GeminiLiveClient(
     }
 
     /** Push-to-talk released. The microphone stays open for a follow-up, then sleeps by itself. */
-    fun releaseHold() {
+    override fun releaseHold() {
         holdOpen = false
         lastActivityAt = SystemClock.uptimeMillis()
     }
 
     /** Sends a typed message into the live session. */
-    fun sendText(text: String) {
+    override fun sendText(text: String) {
         stopPlayback()
         ensureConnected()
         lastActivityAt = SystemClock.uptimeMillis()
@@ -158,12 +159,12 @@ class GeminiLiveClient(
         onState(AgentState.THINKING, null)
     }
 
-    fun confirmTapped(yes: Boolean) { confirmBox?.complete(yes) }
+    override fun confirmTapped(yes: Boolean) { confirmBox?.complete(yes) }
 
     /** Sends a screen frame when the screen changed. Only while a conversation is active (maximum 1 frame a second). */
-    fun pushScreenIfChanged(force: Boolean = false) {
+    override fun pushScreenIfChanged(force: Boolean) {
         if (!setupReady || closed) return
-        if (!micStreaming && !modelBusy && toolsRunning == 0) return
+        if (!force && !micStreaming && !modelBusy && toolsRunning == 0) return
         val now = SystemClock.uptimeMillis()
         if (!force && now - lastFrameAt < 1100) return
         lastFrameAt = now
@@ -176,19 +177,20 @@ class GeminiLiveClient(
      * frame of the new screen: when the frame came later, the model read the old screen and retried.
      * 768 px at quality 75 gave the best tap accuracy in the iPhone vision test.
      */
-    private suspend fun pushScreenNow(force: Boolean) = withContext(Dispatchers.Main) {
-        if (!setupReady || closed) return@withContext
+    private suspend fun pushScreenNow(force: Boolean): Int = withContext(Dispatchers.Main) {
+        if (!setupReady || closed) return@withContext 0
         val obs = svc.screen.tree()
-        if (!force && obs.fingerprint == lastFrameFingerprint) return@withContext
+        if (!force && obs.fingerprint == lastFrameFingerprint) return@withContext 0
         lastFrameFingerprint = obs.fingerprint
         lastFrameAt = SystemClock.uptimeMillis()
         val b64 = svc.screen.captureClean(maxDim = 768, quality = 75, somFor = if (obs.labelled < 6) obs else null)
         if (b64 != null) {
             send("{\"realtimeInput\":{\"video\":{\"mimeType\":\"image/jpeg\",\"data\":\"$b64\"}}}")
-        }
+            b64.length * 3 / 4
+        } else 0
     }
 
-    fun stopPlayback() {
+    override fun stopPlayback() {
         playQueue.clear()
         playbackEndsAt = 0L
         runCatching {
@@ -198,7 +200,7 @@ class GeminiLiveClient(
         }
     }
 
-    fun close() {
+    override fun close() {
         closed = true
         micStreaming = false
         confirmBox?.complete(false)
@@ -257,8 +259,15 @@ class GeminiLiveClient(
                 val now = SystemClock.uptimeMillis()
                 // A lost "end of activity" message must not keep the microphone open for all time.
                 if (userSpeaking && now - userSpeakingSince > 60_000) userSpeaking = false
-                val quiet = !userSpeaking && !modelBusy && toolsRunning == 0 && confirmBox == null
                 val idleFor = now - maxOf(lastActivityAt, playbackEndsAt)
+                if (modelBusy && toolsRunning == 0 && confirmBox == null && idleFor > 20_000) {
+                    L.w(TAG, "live: no answer for ${idleFor} ms, back to ready")
+                    modelBusy = false
+                    main.post {
+                        if (!closed) onState(if (micStreaming) AgentState.LISTENING else AgentState.IDLE, null)
+                    }
+                }
+                val quiet = !userSpeaking && !modelBusy && toolsRunning == 0 && confirmBox == null
                 if (micStreaming && autoSleep && !holdOpen && quiet && idleFor > sleepAfterMs) {
                     L.i(TAG, "live: microphone sleeps after ${idleFor} ms with no activity")
                     main.post {
@@ -267,36 +276,30 @@ class GeminiLiveClient(
                         onMicSleep()
                     }
                 }
-                if (!micStreaming && ws != null && quiet && idleFor > DISCONNECT_IDLE_MS) {
-                    L.i(TAG, "live: disconnecting after ${idleFor} ms idle")
-                    disconnect()
+                if (!micStreaming && ws != null && setupReady && quiet) {
+                    if (idleFor > DISCONNECT_IDLE_MS) {
+                        L.i(TAG, "live: disconnecting after ${idleFor} ms idle")
+                        disconnect()
+                    } else if (now - lastKeepAliveAt >= 50_000) {
+                        lastKeepAliveAt = now
+                        send("{\"realtimeInput\":{\"audio\":{\"mimeType\":\"audio/pcm;rate=16000\",\"data\":\"$SILENT_FRAME_PCM\"}}}")
+                    }
                 }
             }
         }
     }
 
     private fun buildSetupFrame(): String {
-        val sys = """
-You are PhoneDive Live, an ultra-fast real-time Android voice & screen agent (better than Skydive).
-- Understand Arabic (all dialects), English, and mixed Arabic+English seamlessly.
-- CRITICAL PRIVACY & NOISE RULE: If you hear distant background speech, TV, or the user talking to someone else beside them (not addressing the phone), stay COMPLETELY SILENT and call NO tools.
-${actionRule()}
-- Speak only in two cases: (1) the user asked a question that needs a spoken answer; (2) you cannot continue without one missing detail, then ask one short question.
-- Act on each finished part of a request at once. If the user continues the sentence, continue from the current screen.
-- Use Android Intent Teleportation commands (`maps`, `navigate`, `yt`, `playstore`, `websearch`, `settings`, `default`, `timer`, `alarm`) whenever possible. To open an app use `open "App"`.
-- Call `read_screen` first whenever you need exact element `#N` IDs before tapping/typing.
-- The phone asks the user to confirm each risky action (send, pay, buy, delete, post, install, call). Do not ask again yourself. If a tool result says the user declined, stop that action.
-- Keep spoken answers direct and concise in clear, normal Arabic (no forced dialect slang) or English matching the user.
-        """.trimIndent()
+        val sys = LivePrompt.systemInstruction(svc.prefs.quietAfterActions)
 
         val tools = JSONArray().put(JSONObject().put("functionDeclarations", JSONArray()
             .put(JSONObject()
                 .put("name", "read_screen")
-                .put("description", "Read the current Android app's numbered UI element table (#1, #2, ...) and active app name.")
+                .put("description", LivePrompt.READ_SCREEN_DESC)
                 .put("parameters", JSONObject().put("type", "OBJECT").put("properties", JSONObject())))
             .put(JSONObject()
                 .put("name", "run_commands")
-                .put("description", "Execute one or more PhoneDive Android commands separated by newlines: tap #N, tap X Y, long #N, drag #A #B, scroll down|up, type \"text\" [#N], key backspace|search|select_all, enter, back, home, open \"App\", open \"App\" -> \"Tab\", settings \"wifi|bluetooth|display|sound|battery|storage|apps\", default \"camera|browser|maps|calculator\", maps \"query\", navigate \"place\", yt \"query\", playstore \"app\", websearch \"query\", timer SECONDS, alarm HOUR MIN, point #N \"label\", arrow #A #B \"label\", box #N \"label\", clear.")
+                .put("description", LivePrompt.RUN_COMMANDS_DESC)
                 .put("parameters", JSONObject()
                     .put("type", "OBJECT")
                     .put("properties", JSONObject()
@@ -304,7 +307,7 @@ ${actionRule()}
                     .put("required", JSONArray().put("commands"))))
             .put(JSONObject()
                 .put("name", "phone_brain")
-                .put("description", "Read recent notifications, latest SMS/app OTP code, or current clipboard text.")
+                .put("description", LivePrompt.PHONE_BRAIN_DESC)
                 .put("parameters", JSONObject()
                     .put("type", "OBJECT")
                     .put("properties", JSONObject()
@@ -357,6 +360,7 @@ ${actionRule()}
             val now = SystemClock.uptimeMillis()
             if (msg.has("setupComplete")) {
                 failures = 0
+                lastKeepAliveAt = now
                 L.i(TAG, "live: connected in ${now - connectStartedAt} ms ($model)")
                 initAudioOut()
                 synchronized(pending) {
@@ -364,7 +368,7 @@ ${actionRule()}
                     for (m in pending) webSocket.send(m)
                     pending.clear()
                 }
-                if (micStreaming) pushScreenIfChanged(force = true)
+                pushScreenIfChanged(force = true)
                 return
             }
             msg.optJSONObject("sessionResumptionUpdate")?.let { upd ->
@@ -495,12 +499,6 @@ ${actionRule()}
 
     // ---- Tools ----
 
-    /** True when the model changes something on the phone. A mark on the screen (point, arrow, box) is part of an answer. */
-    private fun actionRule(): String = if (svc.prefs.quietAfterActions)
-        "- SILENT ACTIONS: when the user asks you to DO something on the phone, your whole reply is tool calls. Say nothing before, between, or after the tool calls. No \"okay\", no \"done\", no summary, no offer of more help. When the task is finished, end your turn with no speech."
-    else
-        "- ACTIONS: when the user asks you to DO something on the phone, use the tools. When the task is finished, you may say one short sentence about the result. Do not narrate each step."
-
     private fun isPhoneAction(tc: JSONObject): Boolean {
         val calls = tc.optJSONArray("functionCalls") ?: return false
         for (i in 0 until calls.length()) {
@@ -564,6 +562,7 @@ ${actionRule()}
     }
 
     private suspend fun runCommands(raw: String): String {
+        val t0 = SystemClock.uptimeMillis()
         val before = svc.screen.tree()
         val log = ArrayList<String>()
         for (line in raw.lines()) {
@@ -595,9 +594,13 @@ ${actionRule()}
                 }
             }
         }
+        val tAct = SystemClock.uptimeMillis()
         svc.awaitIdle(quietMs = 200, maxMs = 1100)
+        val tSettle = SystemClock.uptimeMillis()
         val after = svc.screen.tree()
-        pushScreenNow(force = true)
+        val bytes = pushScreenNow(force = true)
+        val tEnd = SystemClock.uptimeMillis()
+        L.i(TAG, "BENCH[gemini-live]: cmd=\"${raw.replace('\n', ';').take(80)}\" act_ms=${tAct - t0} settle_ms=${tSettle - tAct} frame_ms=${tEnd - tSettle} total_ms=${tEnd - t0} kb=${"%.1f".format(bytes / 1024.0)}")
         return "Executed:\n${log.joinToString("\n")}\nScreen diff: ${Observation.diff(before, after)}\n" +
             "Current app: ${after.app}\n${after.describe().take(2400)}"
     }
@@ -746,11 +749,12 @@ ${actionRule()}
         private const val TAG = "PhoneDiveLive"
         /** Silence that makes the model answer. Short, so it acts on each part of a sentence. */
         private const val SILENCE_MS = 550
-        private const val DISCONNECT_IDLE_MS = 45_000L
+        private const val DISCONNECT_IDLE_MS = 10 * 60_000L
         private const val HANDLE_MAX_AGE_MS = 30 * 60_000L
         private const val CONFIRM_TIMEOUT_MS = 30_000L
         private const val MAX_RETRIES = 2
         private const val MAX_PENDING = 80
+        private val SILENT_FRAME_PCM = Base64.encodeToString(ByteArray(3200), Base64.NO_WRAP)
         private val MARK_VERBS = setOf("point", "arrow", "box", "clear")
         private val STRICT_YES = setOf("yes", "yeah", "yep", "ok", "okay", "sure", "confirm", "go ahead", "do it",
             "yes please", "نعم", "اه", "ايوه", "ايوا", "اكيد", "تمام", "ماشي", "موافق", "اوكي", "يلا", "نعم نعم", "اه اه")

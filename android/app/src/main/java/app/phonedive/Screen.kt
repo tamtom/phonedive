@@ -14,8 +14,10 @@ import android.view.Display
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.ByteArrayOutputStream
 import kotlin.coroutines.resume
@@ -243,7 +245,7 @@ class Screen(private val svc: AgentService) {
             }
         }
         bmp ?: return null
-        return encode(bmp, maxDim, quality, somFor)
+        return withContext(Dispatchers.Default) { encode(bmp, maxDim, quality, somFor) }
     }
 
     @android.annotation.TargetApi(34)

@@ -44,7 +44,7 @@ class Agent(private val svc: AgentService) {
     private var prefetch: Deferred<Observation>? = null
     private var lastUserTouch = 0L
     private var planner: Planner? = null
-    var liveClient: GeminiLiveClient? = null
+    var liveClient: LiveSession? = null
         private set
 
     // Early open: "open X and ..." opens X while the user still speaks.
@@ -62,10 +62,60 @@ class Agent(private val svc: AgentService) {
 
     private fun log(msg: String) = L.i(TAG, msg)
 
-    // ---- Gemini Live Session Lifecycle ----
+    // ---- Live Session Lifecycle (Gemini Live + OpenAI Realtime) ----
 
     fun startLiveIfSelected(): Boolean {
-        if (prefs.provider != "gemini_live") return false
+        val isGemini = prefs.provider == "gemini_live"
+        val isOpenAI = prefs.provider == "openai_realtime"
+        if (!isGemini && !isOpenAI) return false
+
+        val autoSleep = prefs.micMode != "live"
+        val sleepAfterMs = prefs.followUpSeconds.coerceAtLeast(4) * 1000L
+        val onStateCb: (AgentState, String?) -> Unit = { st, det ->
+            svc.overlay.state(st)
+            if (det != null) svc.overlay.detail(det)
+        }
+        val onUserCb: (String) -> Unit = { txt ->
+            if (Words.hasArabic(txt)) userArabic = true
+            svc.overlay.userText(txt)
+        }
+        val onAgentCb: (String) -> Unit = { txt ->
+            svc.overlay.showAnswer(txt, anchorBounds = null, onFollowUp = { sendFollowUp(it) })
+        }
+        val onRmsCb: (Float) -> Unit = { rms -> svc.overlay.level(rms) }
+        val onMicSleepCb: () -> Unit = {
+            if (prefs.micMode == "wake") svc.armWakeIfEnabled() else svc.overlay.state(AgentState.IDLE)
+        }
+        val onErrCb: (String) -> Unit = { err ->
+            svc.overlay.agentText(err, 6000)
+            svc.overlay.state(AgentState.IDLE)
+            if (prefs.micMode == "wake") svc.armWakeIfEnabled()
+        }
+
+        if (isOpenAI) {
+            val key = prefs.openaiKey
+            if (key.isNullOrBlank()) {
+                svc.overlay.agentText(if (userArabic) "أضف مفتاح OpenAI في الإعدادات." else "Add an OpenAI API key in Settings.", 4500)
+                return false
+            }
+            stopLive()
+            liveClient = OpenAIRealtimeClient(
+                svc = svc,
+                apiKey = key,
+                model = prefs.openaiRealtimeModel,
+                voiceName = prefs.openaiVoice,
+                autoSleep = autoSleep,
+                sleepAfterMs = sleepAfterMs,
+                onState = onStateCb,
+                onUserTranscript = onUserCb,
+                onAgentTranscript = onAgentCb,
+                onRms = onRmsCb,
+                onMicSleep = onMicSleepCb,
+                onError = onErrCb,
+            ).also { it.start() }
+            return true
+        }
+
         val key = prefs.geminiKey
         if (key.isNullOrBlank()) {
             svc.overlay.agentText(if (userArabic) "أضف مفتاح Gemini في الإعدادات." else "Add a Gemini API key in Settings.", 4500)
@@ -77,24 +127,14 @@ class Agent(private val svc: AgentService) {
             apiKey = key,
             model = prefs.geminiLiveModel,
             voiceName = prefs.geminiVoice,
-            autoSleep = prefs.micMode != "live",
-            sleepAfterMs = prefs.followUpSeconds.coerceAtLeast(4) * 1000L,
-            onState = { st, det ->
-                svc.overlay.state(st)
-                if (det != null) svc.overlay.detail(det)
-            },
-            onUserTranscript = { txt ->
-                if (Words.hasArabic(txt)) userArabic = true
-                svc.overlay.userText(txt)
-            },
-            onAgentTranscript = { txt -> svc.overlay.showAnswer(txt, anchorBounds = null, onFollowUp = { sendFollowUp(it) }) },
-            onRms = { rms -> svc.overlay.level(rms) },
-            onMicSleep = { if (prefs.micMode == "wake") svc.armWakeIfEnabled() else svc.overlay.state(AgentState.IDLE) },
-            onError = { err ->
-                svc.overlay.agentText(err, 6000)
-                svc.overlay.state(AgentState.IDLE)
-                if (prefs.micMode == "wake") svc.armWakeIfEnabled()
-            },
+            autoSleep = autoSleep,
+            sleepAfterMs = sleepAfterMs,
+            onState = onStateCb,
+            onUserTranscript = onUserCb,
+            onAgentTranscript = onAgentCb,
+            onRms = onRmsCb,
+            onMicSleep = onMicSleepCb,
+            onError = onErrCb,
         ).also { it.start() }
         return true
     }
@@ -182,9 +222,8 @@ class Agent(private val svc: AgentService) {
         svc.overlay.hideAnswer()
         svc.overlay.hideCommandBar()
 
-        // If Gemini Live is running and user typed a request, route straight into Live session.
-        // The wake word keeps its microphone: a typed request does not open the Live microphone.
-        if (liveClient != null && prefs.provider == "gemini_live") {
+        // If a Live session (Gemini Live / OpenAI Realtime) is running and user typed a request, route straight into it.
+        if (liveClient != null && (prefs.provider == "gemini_live" || prefs.provider == "openai_realtime")) {
             liveClient?.sendText(trimmed)
             return
         }
@@ -349,13 +388,14 @@ class Agent(private val svc: AgentService) {
 
     private fun enterFollowUpIfSmart() {
         if (liveClient != null) return
-        if ((prefs.micMode == "smart" || prefs.micMode == "wake") && prefs.followUpSeconds > 0 && svc.sessionOn) {
+        if (prefs.micMode == "live" && svc.sessionOn) {
+            if (!svc.voice.listening) svc.voice.start(oneShot = false)
+            svc.overlay.state(AgentState.LISTENING)
+        } else if ((prefs.micMode == "smart" || prefs.micMode == "wake") && prefs.followUpSeconds > 0 && svc.sessionOn) {
             svc.wake.stop()
             svc.voice.start(oneShot = true, followUpMs = prefs.followUpSeconds * 1000L)
         } else if (prefs.micMode == "wake" && svc.sessionOn) {
             svc.armWakeIfEnabled()
-        } else if (prefs.micMode == "live" && svc.sessionOn && !svc.voice.listening) {
-            svc.voice.start(oneShot = false)
         } else {
             svc.overlay.state(restState())
         }
@@ -391,7 +431,7 @@ class Agent(private val svc: AgentService) {
                 taskRunning = false
             }
             svc.overlay.state(AgentState.DONE)
-            delay(900)
+            delay(160)
             if (!busy && reply == null) enterFollowUpIfSmart()
         }
     }
@@ -456,7 +496,7 @@ class Agent(private val svc: AgentService) {
             }
             if (completed) {
                 svc.overlay.state(AgentState.DONE)
-                delay(1100)
+                delay(160)
                 if (!busy && reply == null) enterFollowUpIfSmart()
             } else if (prefs.micMode == "wake" && svc.sessionOn) {
                 svc.armWakeIfEnabled()
@@ -535,10 +575,15 @@ class Agent(private val svc: AgentService) {
                 if (finished) {
                     svc.overlay.state(AgentState.DONE)
                     main.postDelayed({
-                        if (!busy && reply == null && svc.overlay.state == AgentState.DONE) {
+                        if (!busy && reply == null) {
                             enterFollowUpIfSmart()
                         }
-                    }, 1200)
+                    }, 160)
+                } else if (!ignored && svc.sessionOn && (prefs.micMode == "live" || (prefs.micMode == "smart" && prefs.followUpSeconds > 0))) {
+                    // Seamless mic continuity: keep Hands-Free listening or open Smart follow-up immediately.
+                    main.postDelayed({
+                        if (!busy && reply == null) enterFollowUpIfSmart()
+                    }, 160)
                 } else {
                     if (prefs.micMode == "wake" && svc.sessionOn) {
                         svc.voice.stop()

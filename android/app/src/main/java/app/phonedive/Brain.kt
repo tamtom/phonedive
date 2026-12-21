@@ -116,16 +116,31 @@ class DeepSeekPlanner(private val key: String, private val model: String) : Plan
     override val name = "deepseek:$model"
 
     override suspend fun stream(turn: Turn, onText: (String) -> Unit) {
-        val content = JSONArray().put(JSONObject().put("type", "text").put("text", turn.text))
-        turn.image?.let {
-            content.put(JSONObject().put("type", "image_url").put("image_url", JSONObject().put("url", "data:image/jpeg;base64,$it")))
+        try {
+            streamOnce(turn, includeImage = turn.image != null, onText = onText)
+        } catch (e: PlannerError) {
+            val msg = e.message.orEmpty().lowercase()
+            if (turn.image != null && (msg.contains("image_url") || msg.contains("unknown variant") || msg.contains("vision") || msg.contains("http 400"))) {
+                // DeepSeek text-only endpoints reject multimodal image_url blocks: transparently fall back to OCR text!
+                streamOnce(turn, includeImage = false, onText = onText)
+            } else throw e
+        }
+    }
+
+    private suspend fun streamOnce(turn: Turn, includeImage: Boolean, onText: (String) -> Unit) {
+        val userContent: Any = if (includeImage && turn.image != null) {
+            JSONArray()
+                .put(JSONObject().put("type", "text").put("text", turn.text))
+                .put(JSONObject().put("type", "image_url").put("image_url", JSONObject().put("url", "data:image/jpeg;base64,${turn.image}")))
+        } else {
+            turn.text
         }
         val body = JSONObject()
             .put("model", model).put("stream", true).put("max_tokens", 700).put("temperature", 0.15)
             .put("thinking", JSONObject().put("type", "disabled"))
             .put("messages", JSONArray()
                 .put(JSONObject().put("role", "system").put("content", turn.system))
-                .put(JSONObject().put("role", "user").put("content", content)))
+                .put(JSONObject().put("role", "user").put("content", userContent)))
             .toString()
 
         val req = Request.Builder()

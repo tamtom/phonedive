@@ -105,6 +105,16 @@ Rules:
         return out
     }
 
+    static func visual(_ text: String) -> Bool {
+        let low = text.lowercased()
+        let hints = [
+            "photo", "image", "picture", "color", "colour", "icon", "video", "chart", "graph", "map",
+            "look", "see", "describe", "what is this", "on screen", "screenshot",
+            "صورة", "صور", "لون", "ايقونة", "فيديو", "خريطة", "شوف", "اوصف", "شو هاد", "شو هذا", "عالشاشة"
+        ]
+        return hints.contains { low.contains($0) }
+    }
+
     static func confirmQuestion(arabic: Bool, what: String) -> String {
         let clean = what.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "?؟")))
         return arabic ? "\(clean)؟" : "\(clean)?"

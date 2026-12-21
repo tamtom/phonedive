@@ -6,7 +6,7 @@ import PhoneProbeCore
 /// Full-duplex Gemini Live client (`gemini-live-1` & `gemini-4-live`, `BidiGenerateContent`) for iOS.
 /// Features 1:1 parity with Android `GeminiLive.kt` + 50s silence keep-alive for 10-minute session retention.
 @MainActor
-final class GeminiLiveClient {
+final class GeminiLiveClient: LiveSessionClient {
     var onPhase: ((PhoneDiveAttributes.ContentState.Phase, String) -> Void)?
     var onUserTranscript: ((String) -> Void)?
     var onAgentTranscript: ((String) -> Void)?
@@ -156,7 +156,7 @@ final class GeminiLiveClient {
     func pushScreenIfChanged(force: Bool = false) {
         guard setupReady, !closed else { return }
         guard toolsRunning == 0 && !isProcessingToolQueue else { return }
-        guard micStreaming || modelBusy else { return }
+        guard force || micStreaming || modelBusy else { return }
         let now = Date()
         if !force && now.timeIntervalSince(lastFrameAt) < 1.0 { return }
         guard let frame = controller.latestFrame else { return }
@@ -336,32 +336,18 @@ final class GeminiLiveClient {
     }
 
     private func buildSetupFrame() -> String {
-        let sys = """
-You are PhoneDive Live, an ultra-fast real-time iPhone voice & screen agent on iOS 27.
-- Understand Arabic (all dialects including Jordanian Arabic), English, and mixed Arabic+English seamlessly.
-- CRITICAL PRIVACY & NOISE RULE: If you hear distant background speech, TV, or the user talking to someone else beside them (not addressing the phone), stay COMPLETELY SILENT and call NO tools.
-\(prefs.quietAfterActions
-    ? "- SILENT ACTIONS: when the user asks you to DO something on the phone, your whole reply is tool calls. Say nothing before, between, or after the tool calls. No \"okay\", no \"done\", no summary, no offer of more help. When the task is finished, end your turn with no speech."
-    : "- ACTIONS: when the user asks you to DO something on the phone, use the tools. When the task is finished, you may say one short sentence about the result. Do not narrate each step.")
-- Speak only in two cases: (1) the user asked a question that needs a spoken answer; (2) you cannot continue without one missing detail, then ask one short question.
-- Act on each finished part of a request at once. If the user continues the sentence, continue from the current screen.
-- Use fast direct commands (`open "App"`, `open "App" -> "Tab"`, `maps`, `navigate`, `yt`, `appstore`, `websearch`, `settings`, `shortcut`) whenever possible.
-- Every `run_commands` result automatically sends you the newly settled screenshot AND its numbered OCR table (`#1, #2, ...`). Wait for that result before sending the next action, and stop immediately as soon as the requested goal is visible on screen — never tap extra items or repeat a completed action.
-- Call `read_screen` only if you have not yet received OCR element `#N` IDs for the current screen.
-- The phone asks the user to confirm each risky action (send, pay, buy, delete, post, install, call). Do not ask again yourself. If a tool result says the user declined, stop that action.
-- Keep spoken answers direct and concise in clear, natural Arabic or English matching the user.
-"""
+        let sys = LivePrompt.systemInstruction(quietAfterActions: prefs.quietAfterActions)
 
         let tools: [[String: Any]] = [[
             "functionDeclarations": [
                 [
                     "name": "read_screen",
-                    "description": "Read the current iPhone screen's numbered OCR element table (#1, #2, ...) on a 0-1000 coordinate grid.",
+                    "description": LivePrompt.readScreenDescription,
                     "parameters": ["type": "OBJECT", "properties": [:]]
                 ],
                 [
                     "name": "run_commands",
-                    "description": "Execute one or more PhoneDive iOS commands separated by newlines: tap #N, tap X Y, double #N, long #N, drag #A #B, scroll down|up|left|right, type \"text\" [#N], key backspace|enter|select_all|copy|paste|undo, enter, back, home, recents, spotlight, open \"App\", open \"App\" -> \"Tab\", settings \"wifi|bluetooth|display|sound|battery|storage|notifications|location|vpn|about\", maps \"query\", navigate \"place\", yt \"query\", appstore \"app\", websearch \"query\", shortcut \"Name\", url \"https://...\".",
+                    "description": LivePrompt.runCommandsDescription,
                     "parameters": [
                         "type": "OBJECT",
                         "properties": [
@@ -372,7 +358,7 @@ You are PhoneDive Live, an ultra-fast real-time iPhone voice & screen agent on i
                 ],
                 [
                     "name": "phone_brain",
-                    "description": "Read current clipboard text or extract a recent OTP code from clipboard.",
+                    "description": LivePrompt.phoneBrainDescription,
                     "parameters": [
                         "type": "OBJECT",
                         "properties": [
@@ -471,7 +457,7 @@ You are PhoneDive Live, an ultra-fast real-time iPhone voice & screen agent on i
                 for pending in pendingMessages { sendRaw(pending, on: ws) }
                 pendingMessages.removeAll()
             }
-            if micStreaming { pushScreenIfChanged(force: true) }
+            pushScreenIfChanged(force: true)
             return
         }
 

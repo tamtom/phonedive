@@ -256,7 +256,8 @@ class GeminiTranscriber(private val context: Context, private val prefs: Prefs, 
         val outbox = ArrayList<String>()
         var ready = false
         var readyAt = 0L
-        var reconnected = false
+        var consecutiveReconnectFails = 0
+        var lastKeepAliveAt = startedAt
         var micOpen = true
         var state = WAITING
         var waitingSince = startedAt
@@ -337,6 +338,8 @@ class GeminiTranscriber(private val context: Context, private val prefs: Prefs, 
                 READY -> {
                     ready = true
                     readyAt = now
+                    lastKeepAliveAt = now
+                    consecutiveReconnectFails = 0
                     L.d(TAG, "stt: connected in ${now - startedAt} ms, ${outbox.size} queued messages")
                     for (m in outbox) r.ws?.send(m)
                     outbox.clear()
@@ -358,9 +361,10 @@ class GeminiTranscriber(private val context: Context, private val prefs: Prefs, 
                     if (state == AWAIT && (finals.isNotBlank() || partial.isNotBlank())) {
                         if (finishTurn(now, timedOut = true)) return true
                     }
-                    // A socket that was healthy and then closed while idle reconnects one time. All other cases fail.
-                    if (state == WAITING && ready && now - readyAt > 3000 && !reconnected) {
-                        reconnected = true
+                    // Seamless always-on mic: healthy sockets that close while idle (e.g. Google's ~120s timeout)
+                    // reconnect cleanly across the whole session (up to 3 consecutive failures before falling back).
+                    if (state == WAITING && (ready && now - readyAt > 3000 || (r.continuous && consecutiveReconnectFails < 3))) {
+                        consecutiveReconnectFails = if (ready && now - readyAt > 3000) 0 else consecutiveReconnectFails + 1
                         ready = false
                         r.connect()
                     } else {
@@ -378,7 +382,11 @@ class GeminiTranscriber(private val context: Context, private val prefs: Prefs, 
                 var end = false
                 while (!end) { val ev = r.events.poll() ?: break; end = handle(ev, now0) }
                 if (end || !r.alive) break
-                if (!ready && now0 - startedAt > SETUP_TIMEOUT_MS && !reconnected) { fail(r, "no answer from the server in $SETUP_TIMEOUT_MS ms"); break }
+                if (!ready && now0 - startedAt > SETUP_TIMEOUT_MS && consecutiveReconnectFails == 0) { fail(r, "no answer from the server in $SETUP_TIMEOUT_MS ms"); break }
+                if (state == WAITING && ready && r.continuous && now0 - lastKeepAliveAt >= 45_000L) {
+                    lastKeepAliveAt = now0
+                    r.ws?.send("{\"realtimeInput\":{\"audio\":{\"data\":\"$SILENT_FRAME_PCM\",\"mimeType\":\"audio/pcm;rate=16000\"}}}")
+                }
                 if (state == AWAIT && now0 - endSentAt > FINAL_TIMEOUT_MS) { if (finishTurn(now0, timedOut = true)) break }
 
                 if (!micOpen) {
@@ -553,5 +561,6 @@ class GeminiTranscriber(private val context: Context, private val prefs: Prefs, 
         private const val FINAL_TIMEOUT_MS = 4000L
         private const val MAX_TURN_MS = 60_000L
         private const val KEEP_CLIPS = 10
+        private val SILENT_FRAME_PCM = Base64.encodeToString(ByteArray(3200), Base64.NO_WRAP)
     }
 }

@@ -36,7 +36,7 @@ final class PhoneDiveAgent {
     @ObservationIgnored private var phaseSince = Date()
     @ObservationIgnored private var islandUpdatePending = false
 
-    @ObservationIgnored private var liveClient: GeminiLiveClient?
+    @ObservationIgnored private var liveClient: (any LiveSessionClient)?
     @ObservationIgnored private var runTask: Task<Void, Never>?
     @ObservationIgnored private var confirmCont: CheckedContinuation<Bool, Never>?
     @ObservationIgnored private var confirmToken = 0
@@ -78,10 +78,23 @@ final class PhoneDiveAgent {
             self.handle(text)
         }
         transcriber.onRms = { [weak self] rms in self?.micLevel = rms }
+        transcriber.onAutoSleep = { [weak self] in
+            guard let self, self.sessionActive, !self.prefs.provider.isLive else { return }
+            if self.runTask == nil && self.pendingConfirmQuestion == nil {
+                self.setPhase(.idle, status: "Ready")
+            }
+        }
         transcriber.onError = { [weak self] msg in
             guard let self else { return }
             self.errorBanner = msg
             self.appendLog("stt error: \(msg)")
+        }
+        speaker.onFinished = { [weak self] in
+            guard let self, self.sessionActive, !self.prefs.provider.isLive else { return }
+            self.transcriber.setPaused(false)
+            if self.runTask == nil && self.pendingConfirmQuestion == nil {
+                self.scheduleFollowUpIfNeeded()
+            }
         }
     }
 
@@ -121,15 +134,15 @@ final class PhoneDiveAgent {
         setPhase(.idle, status: controller.hasSession ? "Ready" : "Ready (no phone control)")
         startLiveActivity()
 
-        if prefs.provider == .geminiLive {
+        if prefs.provider.isLive {
             setupLiveClient()
             liveClient?.start()
             if listenNow && prefs.micMode != .type {
                 liveClient?.setMicActive(true)
             }
         } else {
-            if listenNow && prefs.micMode != .type {
-                startListeningTurn()
+            if prefs.micMode == .live || (listenNow && prefs.micMode != .type) {
+                startListeningTurn(followUp: false)
             } else {
                 setPhase(.idle, status: "Ready")
             }
@@ -151,15 +164,38 @@ final class PhoneDiveAgent {
         appendLog("session stopped")
     }
 
+    /// Restarts the active listening / Live client cleanly when provider or mic mode changes mid-session.
+    func applySettingsIfActive() {
+        guard sessionActive else { return }
+        followUpTask?.cancel(); followUpTask = nil
+        transcriber.stop()
+        speaker.stop()
+        liveClient?.close(); liveClient = nil
+        if prefs.provider.isLive {
+            setupLiveClient()
+            liveClient?.start()
+            if prefs.micMode == .live {
+                liveClient?.setMicActive(true)
+            } else {
+                setPhase(.idle, status: "Ready")
+            }
+        } else if prefs.micMode == .live {
+            startListeningTurn(followUp: false)
+        } else {
+            setPhase(.idle, status: "Ready")
+        }
+        appendLog("settings applied (\(prefs.provider.displayName), \(prefs.micMode.title))")
+    }
+
     func toggleMic() {
         if !sessionActive {
             Task { await startSession(listenNow: true) }
             return
         }
         // A new utterance starts: the island must not show the old words while it listens.
-        let turningOn = prefs.provider == .geminiLive ? !(liveClient?.micStreaming ?? false) : !transcriber.listening
+        let turningOn = prefs.provider.isLive ? !(liveClient?.micStreaming ?? false) : !transcriber.listening
         if turningOn { islandUserText = nil }
-        if prefs.provider == .geminiLive {
+        if prefs.provider.isLive {
             if let lc = liveClient {
                 lc.setMicActive(!lc.micStreaming)
             } else {
@@ -171,22 +207,26 @@ final class PhoneDiveAgent {
                 transcriber.stop()
                 setPhase(.idle, status: "Ready")
             } else {
-                startListeningTurn()
+                startListeningTurn(followUp: false)
             }
         }
     }
 
-    private func startListeningTurn() {
+    private func startListeningTurn(followUp: Bool = false) {
         followUpTask?.cancel()
         speaker.stop()
         earlyOpenedBundle = nil
-        setPhase(.listening, status: "Listening…")
-        transcriber.start()
+        let continuous = prefs.micMode == .live
+        let windowSec: Int? = continuous ? nil : (followUp ? max(4, prefs.followUpSeconds) : max(10, prefs.followUpSeconds))
+        setPhase(.listening, status: followUp ? "Listening (follow-up)…" : "Listening…")
+        transcriber.start(continuous: continuous, followUpSeconds: windowSec)
     }
 
     private func setupLiveClient() {
         liveClient?.close()
-        let lc = GeminiLiveClient(prefs: prefs, controller: controller)
+        let lc: any LiveSessionClient = prefs.provider == .openaiRealtime
+            ? OpenAIRealtimeClient(prefs: prefs, controller: controller)
+            : GeminiLiveClient(prefs: prefs, controller: controller)
         lc.onPhase = { [weak self] p, s in self?.setPhase(p, status: s) }
         lc.onUserTranscript = { [weak self] t in
             self?.liveTranscript = t
@@ -214,7 +254,7 @@ final class PhoneDiveAgent {
         lc.onConfirmSpoken = { [weak self] yes in
             self?.resolveConfirm(yes)
         }
-        controller.onNewFrame = { [weak lc] _ in lc?.pushScreenIfChanged() }
+        controller.onNewFrame = { [weak lc] _ in lc?.pushScreenIfChanged(force: false) }
         liveClient = lc
     }
 
@@ -246,11 +286,12 @@ final class PhoneDiveAgent {
         if let instantAnswer = LocalTools.answer(text) {
             appendLog("local-tool: \(instantAnswer)")
             presentAnswer(instantAnswer)
+            scheduleFollowUpIfNeeded()
             return
         }
 
-        // 2. Gemini Live active session -> route directly into live session
-        if prefs.provider == .geminiLive {
+        // 2. Live voice+screen session (Gemini Live / OpenAI Realtime) -> route directly into live session
+        if prefs.provider.isLive {
             Task {
                 if !sessionActive { await startSession(listenNow: false) }
                 if liveClient == nil { setupLiveClient() }
@@ -263,6 +304,7 @@ final class PhoneDiveAgent {
         runTask?.cancel()
         runTask = Task { [weak self] in
             guard let self else { return }
+            defer { self.runTask = nil }
             if !self.sessionActive {
                 self.sessionActive = true
                 self.startLiveActivity()
@@ -319,12 +361,29 @@ final class PhoneDiveAgent {
             turnNum += 1
             setPhase(.thinking, status: "Thinking (\(turnNum))…")
             let beforeSample = controller.currentViewportSample()
-            let obs = await controller.observe(
-                includeImage: true,
-                maxDim: 960,
-                quality: 0.78,
-                annotateSoM: prefs.setOfMarks
-            ) ?? ScreenObservation(width: 1000, height: 2000, appHint: controller.activeAppHint, elements: [], fingerprint: 0, imageBase64: nil, somAnnotated: false)
+            // Fast OCR-first observation: in "auto" mode, skip heavy 960px JPEG when OCR already has >= 6 elements
+            // (makes DeepSeek & ChatGPT turns 3-4x faster while still attaching images on sparse/stuck/visual turns).
+            let quickObs = await controller.observe(includeImage: false, annotateSoM: false)
+            let sparse = (quickObs?.elements.count ?? 0) < 6
+            let wantImage: Bool = switch prefs.screenshotsMode {
+            case "always": true
+            case "never": false
+            default:
+                task.lookNext || task.stuck > 0 || sparse || (turnNum == 1 && Prompt.visual(task.text))
+            }
+            task.lookNext = false
+            let obs: ScreenObservation
+            if wantImage {
+                let useSom = prefs.setOfMarks && (sparse || task.stuck > 0)
+                obs = await controller.observe(
+                    includeImage: true,
+                    maxDim: 960,
+                    quality: 0.78,
+                    annotateSoM: useSom
+                ) ?? quickObs ?? ScreenObservation(width: 1000, height: 2000, appHint: controller.activeAppHint, elements: [], fingerprint: 0, imageBase64: nil, somAnnotated: false)
+            } else {
+                obs = quickObs ?? ScreenObservation(width: 1000, height: 2000, appHint: controller.activeAppHint, elements: [], fingerprint: 0, imageBase64: nil, somAnnotated: false)
+            }
 
             let note = memory.noteFor(appName: obs.appHint)
             let promptText = Prompt.turn(task: task, obs: obs, turnNumber: turnNum, appNote: note)
@@ -552,7 +611,7 @@ final class PhoneDiveAgent {
             return GeminiFlashPlanner(apiKey: prefs.geminiKey, model: prefs.geminiFlashModel)
         case .claude:
             return ClaudeBridgePlanner(baseURL: prefs.bridgeUrl, model: prefs.claudeModel, effort: prefs.claudeEffort)
-        case .geminiLive:
+        case .geminiLive, .openaiRealtime:
             return nil
         }
     }
@@ -562,6 +621,9 @@ final class PhoneDiveAgent {
     func presentAnswer(_ text: String) {
         answerText = text
         setPhase(.answering, status: "Answer", detail: text)
+        if prefs.ttsMode != .off {
+            transcriber.setPaused(true)
+        }
         speaker.speak(text)
     }
 
@@ -593,14 +655,15 @@ final class PhoneDiveAgent {
     }
 
     private func scheduleFollowUpIfNeeded(forceListen: Bool = false) {
-        guard sessionActive else { return }
-        if prefs.micMode == .live || forceListen {
-            followUpTask?.cancel()
-            followUpTask = Task { @MainActor [weak self] in
-                try? await Task.sleep(for: .milliseconds(350))
-                guard let self, self.sessionActive, !self.speaker.speaking else { return }
-                self.startListeningTurn()
-            }
+        guard sessionActive, !prefs.provider.isLive else { return }
+        let wantHandsFree = prefs.micMode == .live
+        let wantSmartFollowUp = prefs.micMode == .smart && prefs.followUpSeconds > 0
+        guard wantHandsFree || wantSmartFollowUp || forceListen else { return }
+        followUpTask?.cancel()
+        followUpTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(160))
+            guard let self, self.sessionActive, !self.speaker.speaking else { return }
+            self.startListeningTurn(followUp: !wantHandsFree && !forceListen)
         }
     }
 
@@ -691,7 +754,7 @@ final class PhoneDiveAgent {
     }
 
     private func makeContentState(detail: String?, confirm: (String, String, String)?) -> PhoneDiveAttributes.ContentState {
-        let micOn = (prefs.provider == .geminiLive ? (liveClient?.micStreaming ?? false) : transcriber.listening)
+        let micOn = (prefs.provider.isLive ? (liveClient?.micStreaming ?? false) : transcriber.listening)
         return PhoneDiveAttributes.ContentState(
             phase: phase,
             providerLabel: prefs.provider.displayName,

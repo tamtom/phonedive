@@ -143,10 +143,12 @@ class Voice(private val context: Context, private val prefs: Prefs, private val 
 
     fun say(text: String, force: Boolean = false, then: (() -> Unit)? = null) {
         onMain {
-            if (wanted) { stt.stop(); runCatching { recognizer?.cancel() } }
+            val wasListening = wanted
+            val wasFollowUp = inFollowUp
+            if (wasListening) { stt.stop(); runCatching { recognizer?.cancel() } }
             tts.speak(text, force = force) {
                 if (then != null) then.invoke()
-                else if (wanted && !singleShot && !tts.speaking) begin()
+                else if (wanted && (!singleShot || wasFollowUp) && !tts.speaking) begin()
             }
         }
     }

@@ -5,8 +5,9 @@ import Speech
 /// Strictly `nonisolated` CoreAudio / Speech callback helpers so Swift 6 NEVER inserts
 /// a `@MainActor` `dispatch_assert_queue` trap on CoreAudio's `RealtimeMessenger.mServiceQueue`!
 enum AudioTapBridge {
-    /// Installs a 16 kHz mono Int16 PCM capture tap completely off the MainActor.
-    nonisolated static func installPCM16kTap(
+    /// Installs a mono Int16 PCM capture tap at the requested sample rate (16 kHz or 24 kHz) completely off the MainActor.
+    nonisolated static func installPCMTap(
+        sampleRate: Double,
         on input: AVAudioInputNode,
         hwFormat: AVAudioFormat,
         onChunk: @escaping @Sendable (Data, Float) -> Void
@@ -14,7 +15,7 @@ enum AudioTapBridge {
         guard hwFormat.sampleRate > 0, hwFormat.channelCount > 0 else { return false }
         guard let targetFmt = AVAudioFormat(
             commonFormat: .pcmFormatInt16,
-            sampleRate: 16000,
+            sampleRate: sampleRate,
             channels: 1,
             interleaved: true
         ), let converter = AVAudioConverter(from: hwFormat, to: targetFmt) else {
@@ -22,8 +23,9 @@ enum AudioTapBridge {
         }
 
         input.removeTap(onBus: 0)
-        input.installTap(onBus: 0, bufferSize: 1600, format: hwFormat) { buffer, _ in
-            let ratio = 16000.0 / hwFormat.sampleRate
+        let bufferFrames = AVAudioFrameCount(max(1024, Int(hwFormat.sampleRate * 0.1)))
+        input.installTap(onBus: 0, bufferSize: bufferFrames, format: hwFormat) { buffer, _ in
+            let ratio = sampleRate / hwFormat.sampleRate
             let cap = AVAudioFrameCount(Double(buffer.frameLength) * ratio + 64)
             guard let outBuf = AVAudioPCMBuffer(pcmFormat: targetFmt, frameCapacity: cap) else { return }
             var err: NSError?
@@ -46,6 +48,15 @@ enum AudioTapBridge {
             onChunk(data, rms)
         }
         return true
+    }
+
+    /// Installs a 16 kHz mono Int16 PCM capture tap completely off the MainActor.
+    nonisolated static func installPCM16kTap(
+        on input: AVAudioInputNode,
+        hwFormat: AVAudioFormat,
+        onChunk: @escaping @Sendable (Data, Float) -> Void
+    ) -> Bool {
+        installPCMTap(sampleRate: 16000, on: input, hwFormat: hwFormat, onChunk: onChunk)
     }
 
     /// Installs an Apple Speech recognizer audio tap completely off the MainActor.
@@ -91,34 +102,66 @@ enum AudioTapBridge {
 }
 
 /// Streaming bilingual Speech-to-Text (`gemini-transcribe-live-1` + Apple `SFSpeechRecognizer` fallback)
-/// with configurable end-of-speech pause (default 1.2s) and WAV recording ring buffer in `Documents/stt/`.
+/// with adaptive noise-floor VAD, 450ms pre-roll, handshake outbox, seamless continuous/follow-up listening,
+/// configurable end-of-speech pause (default 1.2s), and WAV debug ring buffer in `Documents/stt/`.
 @MainActor
 final class SpeechTranscriber {
     var onPartial: ((String) -> Void)?
     var onFinal: ((String) -> Void)?
     var onRms: ((Float) -> Void)?
+    var onAutoSleep: (() -> Void)?
     var onError: ((String) -> Void)?
 
     private let prefs: PhoneDivePrefs
     private var audioEngine: AVAudioEngine?
     private var wsTask: URLSessionWebSocketTask?
     private var receiveTask: Task<Void, Never>?
+    private var idleTimerTask: Task<Void, Never>?
+    private var finalizeTimerTask: Task<Void, Never>?
     private var sfTask: SFSpeechRecognitionTask?
     private var sfRequest: SFSpeechAudioBufferRecognitionRequest?
     private(set) var listening = false
 
+    private var continuousMode = false
+    private var followUpWindowSec: Int? = nil
+    private var paused = false
+
+    // Gemini Live STT state
+    private var sockID = 0
+    private var setupReady = false
+    private var outbox: [String] = []
+    private var preRoll: [Data] = []
+    private var noiseFloor: Float = 0.006
+    private var speechRunFrames = 0
     private var heardSpeech = false
     private var lastSpeechAt = Date()
+    private var waitingSince = Date()
     private var transcriptBuffer = ""
     private var recordedPCM = Data()
     private var finalized = false
+    private var reconnectFailures = 0
 
     init(prefs: PhoneDivePrefs) {
         self.prefs = prefs
     }
 
-    func start() {
+    /// Starts listening.
+    /// - `continuous`: keeps the microphone and WebSocket warm across utterances (Hands-Free mode).
+    /// - `followUpSeconds`: when set and no speech begins within this window, auto-sleeps cleanly (Smart PTT follow-up).
+    func start(continuous: Bool = false, followUpSeconds: Int? = nil) {
+        let reuseWarm = listening && continuousMode == continuous && wsTask != nil && audioEngine?.isRunning == true
+        continuousMode = continuous
+        followUpWindowSec = followUpSeconds
+        paused = false
+        if reuseWarm {
+            waitingSince = Date()
+            armIdleSleepTimerIfNeeded()
+            return
+        }
         stop()
+        continuousMode = continuous
+        followUpWindowSec = followUpSeconds
+        paused = false
         Task { @MainActor [weak self] in
             guard let self else { return }
             let granted = await AVAudioApplication.requestRecordPermission()
@@ -135,8 +178,23 @@ final class SpeechTranscriber {
         }
     }
 
+    /// Temporarily mutes audio dispatch (e.g. while TTS speaks) without tearing down the audio engine.
+    func setPaused(_ isPaused: Bool) {
+        paused = isPaused
+        if !isPaused && listening {
+            waitingSince = Date()
+            armIdleSleepTimerIfNeeded()
+        }
+    }
+
     func stop() {
         listening = false
+        sockID += 1
+        setupReady = false
+        outbox.removeAll()
+        preRoll.removeAll()
+        idleTimerTask?.cancel(); idleTimerTask = nil
+        finalizeTimerTask?.cancel(); finalizeTimerTask = nil
         receiveTask?.cancel(); receiveTask = nil
         wsTask?.cancel(with: .normalClosure, reason: nil); wsTask = nil
         sfRequest?.endAudio(); sfRequest = nil
@@ -148,42 +206,146 @@ final class SpeechTranscriber {
         audioEngine = nil
     }
 
+    private func armIdleSleepTimerIfNeeded() {
+        idleTimerTask?.cancel()
+        idleTimerTask = nil
+        guard !continuousMode, let sec = followUpWindowSec, sec > 0 else { return }
+        idleTimerTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(sec))
+            guard let self, self.listening, !self.heardSpeech, !self.continuousMode else { return }
+            self.stop()
+            self.onAutoSleep?()
+        }
+    }
+
+    private func resetUtteranceState() {
+        heardSpeech = false
+        finalized = false
+        speechRunFrames = 0
+        transcriptBuffer = ""
+        recordedPCM.removeAll(keepingCapacity: true)
+        lastSpeechAt = Date()
+        waitingSince = Date()
+        finalizeTimerTask?.cancel()
+        finalizeTimerTask = nil
+    }
+
     // MARK: - Gemini Transcribe Live (`gemini-transcribe-live-1`)
 
     private func startGeminiTranscribe() {
+        guard !prefs.geminiKey.isEmpty else {
+            startAppleSpeech()
+            return
+        }
+        listening = true
+        noiseFloor = 0.006
+        reconnectFailures = 0
+        resetUtteranceState()
+        preRoll.removeAll(keepingCapacity: true)
+        armIdleSleepTimerIfNeeded()
+        openGeminiSocket()
+
+        startMicEngine { [weak self] pcmData, rms in
+            guard let self, self.listening else { return }
+            self.onRms?(rms)
+            if self.paused || self.finalized { return }
+
+            let now = Date()
+            let startThreshold = max(0.014, self.noiseFloor * 2.6)
+            let keepThreshold = max(0.010, self.noiseFloor * 1.9)
+
+            if !self.heardSpeech {
+                // Track ambient noise floor smoothly while waiting for speech.
+                if rms < startThreshold {
+                    self.noiseFloor = min(0.030, max(0.004, self.noiseFloor * 0.92 + rms * 0.08))
+                }
+                self.preRoll.append(pcmData)
+                if self.preRoll.count > 5 { self.preRoll.removeFirst() }
+
+                if rms >= startThreshold {
+                    self.speechRunFrames += 1
+                } else {
+                    self.speechRunFrames = 0
+                }
+                if self.speechRunFrames >= 2 {
+                    self.heardSpeech = true
+                    self.lastSpeechAt = now
+                    self.idleTimerTask?.cancel(); self.idleTimerTask = nil
+                    if self.wsTask == nil { self.openGeminiSocket() }
+                    self.sendGeminiJSON(["realtimeInput": ["activityStart": [:]]])
+                    for chunk in self.preRoll {
+                        self.recordedPCM.append(chunk)
+                        self.sendGeminiJSON([
+                            "realtimeInput": [
+                                "audio": ["mimeType": "audio/pcm;rate=16000", "data": chunk.base64EncodedString()]
+                            ]
+                        ])
+                    }
+                    self.preRoll.removeAll(keepingCapacity: true)
+                }
+                return
+            }
+
+            // Actively capturing an utterance
+            self.recordedPCM.append(pcmData)
+            if rms >= keepThreshold {
+                self.lastSpeechAt = now
+            }
+            self.sendGeminiJSON([
+                "realtimeInput": [
+                    "audio": ["mimeType": "audio/pcm;rate=16000", "data": pcmData.base64EncodedString()]
+                ]
+            ])
+
+            let silenceMs = now.timeIntervalSince(self.lastSpeechAt) * 1000.0
+            if silenceMs >= Double(self.prefs.pauseMs) {
+                self.finalized = true
+                self.saveDebugWav(self.recordedPCM)
+                self.sendGeminiJSON(["realtimeInput": ["activityEnd": [:]]])
+                self.finalizeTimerTask?.cancel()
+                self.finalizeTimerTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .milliseconds(900))
+                    guard let self, self.listening, self.finalized else { return }
+                    self.completeGeminiUtterance()
+                }
+            }
+        }
+    }
+
+    private func openGeminiSocket() {
         let key = prefs.geminiKey
         let model = prefs.sttModel
         guard let url = URL(string: "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=\(key)") else {
             startAppleSpeech()
             return
         }
-        listening = true
-        heardSpeech = false
-        finalized = false
-        transcriptBuffer = ""
-        recordedPCM.removeAll(keepingCapacity: true)
-        lastSpeechAt = Date()
+        sockID += 1
+        let id = sockID
+        setupReady = false
+        outbox.removeAll()
+        receiveTask?.cancel()
+        wsTask?.cancel(with: .normalClosure, reason: nil)
 
         let ws = URLSession.shared.webSocketTask(with: url)
         wsTask = ws
         ws.resume()
 
-        // Manual activity detection so PhoneDive enforces the user's exact pause_ms (default 1.2s)!
+        // Manual activity detection so PhoneDive enforces the user's exact pauseMs (default 1.2s)!
         let setup: [String: Any] = [
             "setup": [
                 "model": "models/\(model)",
+                "generationConfig": ["responseModalities": ["TEXT"]],
                 "realtimeInputConfig": [
                     "automaticActivityDetection": ["disabled": true]
                 ],
                 "inputAudioTranscription": [:]
             ]
         ]
-        sendJSON(ws, setup)
-        sendJSON(ws, ["realtimeInput": ["activityStart": [:]]])
+        sendRaw(setup, on: ws)
 
         receiveTask = Task { [weak self] in
             guard let self else { return }
-            while !Task.isCancelled && self.listening {
+            while !Task.isCancelled && self.listening && id == self.sockID {
                 do {
                     let msg = try await ws.receive()
                     let raw: String
@@ -192,9 +354,20 @@ final class SpeechTranscriber {
                     case .data(let d): raw = String(data: d, encoding: .utf8) ?? ""
                     @unknown default: continue
                     }
-                    self.handleGeminiMessage(raw)
+                    self.handleGeminiMessage(raw, sock: id)
                 } catch {
-                    if self.listening && !self.finalized {
+                    guard self.listening && id == self.sockID else { return }
+                    if self.finalized && !self.transcriptBuffer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        self.completeGeminiUtterance()
+                    }
+                    // If idle in continuous mode (Google closes idle sockets after ~120s), reconnect cleanly!
+                    if self.continuousMode && !self.heardSpeech && self.reconnectFailures < 3 {
+                        self.reconnectFailures += 1
+                        self.wsTask = nil
+                        self.setupReady = false
+                        try? await Task.sleep(for: .milliseconds(400))
+                        if self.listening && self.continuousMode { self.openGeminiSocket() }
+                    } else if self.listening && !self.finalized {
                         self.stop()
                         self.startAppleSpeech()
                     }
@@ -202,56 +375,69 @@ final class SpeechTranscriber {
                 }
             }
         }
+    }
 
-        startMicEngine { [weak self] pcmData, rms in
-            guard let self, self.listening, !self.finalized else { return }
-            self.onRms?(rms)
-            self.recordedPCM.append(pcmData)
-            let now = Date()
-            if rms > 0.045 {
-                self.heardSpeech = true
-                self.lastSpeechAt = now
-            }
-            let b64 = pcmData.base64EncodedString()
-            if let ws = self.wsTask {
-                self.sendJSON(ws, [
-                    "realtimeInput": [
-                        "audio": ["mimeType": "audio/pcm;rate=16000", "data": b64]
-                    ]
-                ])
-            }
-            let silenceMs = now.timeIntervalSince(self.lastSpeechAt) * 1000.0
-            if self.heardSpeech && silenceMs >= Double(self.prefs.pauseMs) {
-                self.finalized = true
-                self.saveDebugWav(self.recordedPCM)
-                if let ws = self.wsTask {
-                    self.sendJSON(ws, ["realtimeInput": ["activityEnd": [:]]])
-                }
-                Task { @MainActor [weak self] in
-                    try? await Task.sleep(for: .milliseconds(750))
-                    guard let self, self.listening else { return }
-                    let final = self.transcriptBuffer.trimmingCharacters(in: .whitespacesAndNewlines)
-                    self.stop()
-                    if !final.isEmpty { self.onFinal?(final) }
-                }
-            }
+    private func sendGeminiJSON(_ dict: [String: Any]) {
+        guard let data = try? JSONSerialization.data(withJSONObject: dict),
+              let str = String(data: data, encoding: .utf8) else { return }
+        if setupReady, let ws = wsTask {
+            ws.send(.string(str)) { _ in }
+        } else {
+            outbox.append(str)
+            if outbox.count > 120 { outbox.removeFirst() }
         }
     }
 
-    private func handleGeminiMessage(_ raw: String) {
-        guard let data = raw.data(using: .utf8),
+    private func sendRaw(_ dict: [String: Any], on ws: URLSessionWebSocketTask) {
+        guard let data = try? JSONSerialization.data(withJSONObject: dict),
+              let str = String(data: data, encoding: .utf8) else { return }
+        ws.send(.string(str)) { _ in }
+    }
+
+    private func completeGeminiUtterance() {
+        finalizeTimerTask?.cancel()
+        finalizeTimerTask = nil
+        let finalText = transcriptBuffer.trimmingCharacters(in: .whitespacesAndNewlines)
+        if continuousMode {
+            // Keep AVAudioEngine & WebSocket warm for zero-gap next utterance!
+            resetUtteranceState()
+        } else {
+            stop()
+        }
+        if !finalText.isEmpty {
+            onFinal?(finalText)
+        } else if !continuousMode {
+            onAutoSleep?()
+        }
+    }
+
+    private func handleGeminiMessage(_ raw: String, sock: Int) {
+        guard sock == sockID,
+              let data = raw.data(using: .utf8),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
+        if obj["setupComplete"] != nil {
+            setupReady = true
+            reconnectFailures = 0
+            if let ws = wsTask {
+                for msg in outbox { ws.send(.string(msg)) { _ in } }
+                outbox.removeAll()
+            }
+            return
+        }
         guard let sc = obj["serverContent"] as? [String: Any] else { return }
+        if let interim = sc["interimInputTranscription"] as? [String: Any],
+           let text = interim["text"] as? String, !text.isEmpty {
+            onPartial?(text.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
         if let input = sc["inputTranscription"] as? [String: Any],
            let text = input["text"] as? String, !text.isEmpty {
             transcriptBuffer += text
             let clean = transcriptBuffer.trimmingCharacters(in: .whitespacesAndNewlines)
             if !clean.isEmpty { onPartial?(clean) }
         }
-        if (sc["turnComplete"] as? Bool) == true && finalized {
-            let final = transcriptBuffer.trimmingCharacters(in: .whitespacesAndNewlines)
-            stop()
-            if !final.isEmpty { onFinal?(final) }
+        let done = (sc["turnComplete"] as? Bool) == true || (sc["generationComplete"] as? Bool) == true
+        if done && finalized {
+            completeGeminiUtterance()
         }
     }
 
@@ -265,10 +451,9 @@ final class SpeechTranscriber {
             return
         }
         listening = true
-        finalized = false
-        heardSpeech = false
-        transcriptBuffer = ""
-        lastSpeechAt = Date()
+        noiseFloor = 0.006
+        resetUtteranceState()
+        armIdleSleepTimerIfNeeded()
 
         let request = SFSpeechAudioBufferRecognitionRequest()
         request.shouldReportPartialResults = true
@@ -282,16 +467,27 @@ final class SpeechTranscriber {
                         self.transcriptBuffer = txt
                         self.heardSpeech = true
                         self.lastSpeechAt = Date()
+                        self.idleTimerTask?.cancel(); self.idleTimerTask = nil
                         self.onPartial?(txt)
                     }
                     if isFinal && !self.finalized {
                         self.finalized = true
+                        let keepGoing = self.continuousMode
                         self.stop()
                         if !txt.isEmpty { self.onFinal?(txt) }
+                        if keepGoing { self.start(continuous: true, followUpSeconds: nil) }
                     }
                 } else if let errMsg, !self.finalized {
+                    let keepGoing = self.continuousMode
                     self.stop()
-                    self.onError?(errMsg)
+                    if keepGoing {
+                        Task { @MainActor [weak self] in
+                            try? await Task.sleep(for: .milliseconds(350))
+                            self?.start(continuous: true, followUpSeconds: nil)
+                        }
+                    } else {
+                        self.onError?(errMsg)
+                    }
                 }
             }
         }
@@ -306,15 +502,25 @@ final class SpeechTranscriber {
             let fmt = input.outputFormat(forBus: 0)
             let ok = AudioTapBridge.installSpeechTap(on: input, hwFormat: fmt, request: request) { [weak self] rms in
                 Task { @MainActor [weak self] in
-                    guard let self, self.listening, !self.finalized else { return }
+                    guard let self, self.listening, !self.finalized, !self.paused else { return }
                     self.onRms?(rms)
-                    if rms > 0.045 { self.heardSpeech = true; self.lastSpeechAt = Date() }
+                    let startThreshold = max(0.014, self.noiseFloor * 2.6)
+                    if !self.heardSpeech && rms < startThreshold {
+                        self.noiseFloor = min(0.030, max(0.004, self.noiseFloor * 0.92 + rms * 0.08))
+                    }
+                    if rms >= startThreshold {
+                        self.heardSpeech = true
+                        self.lastSpeechAt = Date()
+                        self.idleTimerTask?.cancel(); self.idleTimerTask = nil
+                    }
                     let silenceMs = Date().timeIntervalSince(self.lastSpeechAt) * 1000.0
                     if self.heardSpeech && silenceMs >= Double(self.prefs.pauseMs) && !self.transcriptBuffer.isEmpty {
                         self.finalized = true
                         let final = self.transcriptBuffer
+                        let keepGoing = self.continuousMode
                         self.stop()
                         self.onFinal?(final)
+                        if keepGoing { self.start(continuous: true, followUpSeconds: nil) }
                     }
                 }
             }
@@ -333,9 +539,10 @@ final class SpeechTranscriber {
         do {
             let session = AVAudioSession.sharedInstance()
             if session.category != .playAndRecord || session.mode != .voiceChat { try session.setCategory(.playAndRecord, mode: .voiceChat, options: BackgroundKeepAlive.voiceOptions) }
-            try session.setPreferredSampleRate(16000)
+            try? session.setPreferredSampleRate(16000)
             try session.setActive(true)
             let input = engine.inputNode
+            try? input.setVoiceProcessingEnabled(true)
             let hwFormat = input.outputFormat(forBus: 0)
             let ok = AudioTapBridge.installPCM16kTap(on: input, hwFormat: hwFormat) { data, rms in
                 Task { @MainActor in onChunk(data, rms) }
@@ -351,12 +558,6 @@ final class SpeechTranscriber {
             stop()
             onError?("Could not start mic: \(error.localizedDescription)")
         }
-    }
-
-    private func sendJSON(_ ws: URLSessionWebSocketTask, _ dict: [String: Any]) {
-        guard let data = try? JSONSerialization.data(withJSONObject: dict),
-              let str = String(data: data, encoding: .utf8) else { return }
-        ws.send(.string(str)) { _ in }
     }
 
     private func saveDebugWav(_ pcm: Data) {
@@ -391,6 +592,7 @@ final class SpeechTranscriber {
 /// Bilingual natural TTS engine: `off` | `gemini_tts` (`gemini-3.8-flash-tts`) | `system` (`AVSpeechSynthesizer`).
 @MainActor
 final class SpeechSpeaker: NSObject, AVSpeechSynthesizerDelegate {
+    var onFinished: (() -> Void)?
     private let prefs: PhoneDivePrefs
     private let synth = AVSpeechSynthesizer()
     private var player: AVAudioPlayer?
@@ -414,7 +616,10 @@ final class SpeechSpeaker: NSObject, AVSpeechSynthesizerDelegate {
                 guard let self else { return }
                 let ok = await self.speakGemini(text)
                 if !ok && !Task.isCancelled { self.speakSystem(text) }
-                else { self.speaking = false }
+                else {
+                    self.speaking = false
+                    self.onFinished?()
+                }
             }
         } else {
             speakSystem(text)
@@ -497,6 +702,9 @@ final class SpeechSpeaker: NSObject, AVSpeechSynthesizerDelegate {
     }
 
     nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
-        Task { @MainActor in self.speaking = false }
+        Task { @MainActor in
+            self.speaking = false
+            self.onFinished?()
+        }
     }
 }

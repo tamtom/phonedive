@@ -354,6 +354,7 @@ class MainActivity : Activity() {
         providerChips.removeAllViews()
         val items = listOf(
             Triple("gemini_live", "Gemini Live", "Free · Voice + Vision"),
+            Triple("openai_realtime", "OpenAI Realtime", if (prefs.openaiKey != null) "Voice + Vision" else "API Key"),
             Triple("chatgpt", "ChatGPT", if (prefs.chatGptSignedIn) "Connected" else "Your Plan"),
             Triple("deepseek", "DeepSeek Flash", if (prefs.deepseekKey != null) "Ready" else "API Key"),
             Triple("gemini_flash", "Gemini 3.8 Flash", "Free API"),
@@ -402,6 +403,28 @@ class MainActivity : Activity() {
         providerConfig.removeAllViews()
         providerConfig.addView(divider(), lp(bottom = 10))
         when (prefs.provider) {
+            "openai_realtime" -> {
+                val models = listOf("gpt-realtime", "gpt-realtime-2.1", "gpt-realtime-mini")
+                val bar = segmentedContainer()
+                (models + prefs.openaiRealtimeModel).distinct().forEach { m ->
+                    bar.addView(segmentBtn(m.removePrefix("gpt-"), prefs.openaiRealtimeModel == m) {
+                        prefs.openaiRealtimeModel = m
+                        AgentService.instance?.applySettings()
+                        renderProviders()
+                    })
+                }
+                providerConfig.addView(bar, lp(bottom = 6))
+                providerConfig.addView(mutedText("Official OpenAI Realtime API · 24 kHz full-duplex voice + live screen + tools"), lp(bottom = 10))
+                val key = cleanInput(if (prefs.openaiKey != null) "Key saved · paste to update" else "OpenAI API key (sk-…)", "", secret = true)
+                providerConfig.addView(keySaveRow(key, "Save") {
+                    key.text.toString().trim().takeIf { it.isNotEmpty() }?.let {
+                        prefs.openaiKey = it; key.setText(""); key.hint = "Key saved"
+                        AgentService.instance?.applySettings()
+                        Toast.makeText(this, "OpenAI key saved", Toast.LENGTH_SHORT).show()
+                        renderProviders()
+                    }
+                })
+            }
             "chatgpt" -> {
                 val btn = pillButton(
                     if (prefs.chatGptSignedIn) "Sign out" else "Sign in with ChatGPT",

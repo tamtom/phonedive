@@ -387,7 +387,7 @@ struct ContentView: View {
 
     private var providerSection: some View {
         VStack(alignment: .leading, spacing: 10) {
-            sectionTitle("MODEL (5 PROVIDERS)")
+            sectionTitle("MODEL (6 PROVIDERS)")
             VStack(alignment: .leading, spacing: 12) {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
@@ -395,6 +395,7 @@ struct ContentView: View {
                             let selected = agent.prefs.provider == p
                             Button {
                                 agent.prefs.provider = p
+                                agent.applySettingsIfActive()
                             } label: {
                                 Text(p.displayName)
                                     .font(.caption.weight(.bold))
@@ -449,6 +450,26 @@ struct ContentView: View {
                     agent.prefs.liveIdleDisconnectSeconds = 600
                 }
             }
+
+        case .openaiRealtime:
+            secureField("OpenAI API Key (sk-…)", text: $agent.prefs.openaiKey)
+            HStack(spacing: 8) {
+                ForEach(["gpt-realtime", "gpt-realtime-2.1", "gpt-realtime-mini"], id: \.self) { m in
+                    chipButton(m, selected: agent.prefs.openaiRealtimeModel == m) {
+                        agent.prefs.openaiRealtimeModel = m
+                    }
+                }
+            }
+            Toggle(isOn: $agent.prefs.quietAfterActions) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Quiet after actions").font(.subheadline)
+                    Text("On: Live speaks only when you ask a question. Off: it can say a short sentence after it acts.")
+                        .font(.caption2).foregroundStyle(textMuted)
+                }
+            }
+            .tint(accentGreen)
+            Text("Uses the official OpenAI Realtime API (24 kHz voice + live screen + tools) with your OpenAI API key.")
+                .font(.caption2).foregroundStyle(textMuted)
 
         case .chatgpt:
             HStack(spacing: 10) {
@@ -524,6 +545,7 @@ struct ContentView: View {
                     ForEach(MicMode.allCases) { m in
                         chipButton(m.title, selected: agent.prefs.micMode == m) {
                             agent.prefs.micMode = m
+                            agent.applySettingsIfActive()
                         }
                     }
                 }

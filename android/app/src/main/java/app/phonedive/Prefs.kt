@@ -28,11 +28,13 @@ class Prefs(context: Context) {
     private fun put(name: String, value: Long) = sp.edit().putLong(name, value).apply()
 
     // ---- Active AI Provider ----
-    // "gemini_live" | "chatgpt" | "deepseek" | "gemini_flash" | "claude"
+    // "gemini_live" | "openai_realtime" | "chatgpt" | "deepseek" | "gemini_flash" | "claude"
     var provider: String get() = str("provider", "deepseek"); set(v) = put("provider", v)
 
     // ---- Models per provider ----
     var geminiLiveModel: String get() = str("gemini_live_model", "gemini-live-1"); set(v) = put("gemini_live_model", v)
+    var openaiRealtimeModel: String get() = str("openai_realtime_model", "gpt-realtime"); set(v) = put("openai_realtime_model", v)
+    var openaiVoice: String get() = str("openai_voice", "alloy"); set(v) = put("openai_voice", v)
     var geminiFlashModel: String get() = str("gemini_flash_model", "gemini-3.8-flash"); set(v) = put("gemini_flash_model", v)
     var geminiTtsModel: String get() = str("gemini_tts_model", "gemini-3.8-flash-tts"); set(v) = put("gemini_tts_model", v)
     var geminiVoice: String get() = str("gemini_voice", "Kore"); set(v) = put("gemini_voice", v)
@@ -47,13 +49,16 @@ class Prefs(context: Context) {
     fun chatGptEffort(model: String): String? = sp.getString("chatgpt_effort_$model", null)
     fun setChatGptEffort(model: String, effort: String) = put("chatgpt_effort_$model", effort)
     val chatGptModels: List<ChatGptModelInfo> get() = ChatGptModelInfo.listFromJson(chatGptModelsJson)
-    /** The reasoning level to send: the user's choice if the model supports it, else the model default. */
+    /** The reasoning level to send: the user's choice if supported, else fastest (`none`/`minimal`/`low`) for Skydive-like speed. */
     fun chatGptEffectiveEffort(model: String): String {
         val info = chatGptModels.firstOrNull { it.id == model }
         val allowed = info?.efforts?.ifEmpty { null } ?: ChatGptModelInfo.STANDARD_EFFORTS
         val chosen = chatGptEffort(model)
+        if (chosen != null && chosen in allowed) return chosen
+        for (fast in listOf("none", "minimal", "low")) {
+            if (fast in allowed) return fast
+        }
         return when {
-            chosen != null && chosen in allowed -> chosen
             info?.defaultEffort != null && info.defaultEffort in allowed -> info.defaultEffort
             else -> allowed.first()
         }
@@ -119,6 +124,7 @@ class Prefs(context: Context) {
     var geminiKey: String?
         get() = getSecret("gmk") ?: BuildConfig.SEED_GEMINI_KEY.takeIf { it.isNotBlank() }?.also { setSecret("gmk", it) }
         set(v) = setSecret("gmk", v)
+    var openaiKey: String? get() = getSecret("oak"); set(v) = setSecret("oak", v)
     var chatGptAccessToken: String? get() = getSecret("cg_at"); set(v) = setSecret("cg_at", v)
     var chatGptRefreshToken: String? get() = getSecret("cg_rt"); set(v) = setSecret("cg_rt", v)
 

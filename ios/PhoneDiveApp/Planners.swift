@@ -26,6 +26,23 @@ extension Planner {
     func end(taskID: String) async {}
 }
 
+private func readErrorDetail(from bytes: URLSession.AsyncBytes, limit: Int = 300) async -> String {
+    var data = Data()
+    do {
+        for try await byte in bytes {
+            data.append(byte)
+            if data.count >= limit { break }
+        }
+    } catch {}
+    let raw = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+       let err = json["error"] as? [String: Any],
+       let msg = err["message"] as? String, !msg.isEmpty {
+        return msg
+    }
+    return raw
+}
+
 // MARK: - 1. Official ChatGPT Subscription Planner (OpenAI Responses API)
 
 struct ChatGptPlanner: Planner {
@@ -72,7 +89,8 @@ struct ChatGptPlanner: Planner {
         let (bytes, resp) = try await URLSession.shared.bytes(for: req)
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
         guard (200...299).contains(code) else {
-            throw PlannerError("ChatGPT HTTP \(code)")
+            let detail = await readErrorDetail(from: bytes)
+            throw PlannerError(detail.isEmpty ? "ChatGPT HTTP \(code)" : "ChatGPT HTTP \(code): \(detail)")
         }
         for try await line in bytes.lines {
             try Task.checkCancellation()
@@ -100,9 +118,32 @@ struct DeepSeekPlanner: Planner {
     var name: String { "deepseek:\(model)" }
 
     func stream(turn: PlannerTurn, onText: @escaping @MainActor @Sendable (String) async -> Void) async throws {
-        var content: [[String: Any]] = [["type": "text", "text": turn.text]]
-        if let img = turn.imageBase64 {
-            content.append(["type": "image_url", "image_url": ["url": "data:image/jpeg;base64,\(img)"]])
+        do {
+            try await streamOnce(turn: turn, includeImage: turn.imageBase64 != nil, onText: onText)
+        } catch let err as PlannerError where turn.imageBase64 != nil && (
+            err.message.lowercased().contains("image_url")
+                || err.message.lowercased().contains("unknown variant")
+                || err.message.lowercased().contains("vision")
+                || err.message.contains("HTTP 400")
+        ) {
+            // DeepSeek text-only endpoints reject multimodal image_url blocks: transparently fall back to OCR text!
+            try await streamOnce(turn: turn, includeImage: false, onText: onText)
+        }
+    }
+
+    private func streamOnce(
+        turn: PlannerTurn,
+        includeImage: Bool,
+        onText: @escaping @MainActor @Sendable (String) async -> Void
+    ) async throws {
+        let userContent: Any
+        if includeImage, let img = turn.imageBase64 {
+            userContent = [
+                ["type": "text", "text": turn.text],
+                ["type": "image_url", "image_url": ["url": "data:image/jpeg;base64,\(img)"]]
+            ]
+        } else {
+            userContent = turn.text
         }
         let body: [String: Any] = [
             "model": model,
@@ -112,7 +153,7 @@ struct DeepSeekPlanner: Planner {
             "thinking": ["type": "disabled"],
             "messages": [
                 ["role": "system", "content": turn.system],
-                ["role": "user", "content": content]
+                ["role": "user", "content": userContent]
             ]
         ]
 
@@ -126,7 +167,8 @@ struct DeepSeekPlanner: Planner {
         let (bytes, resp) = try await URLSession.shared.bytes(for: req)
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
         guard (200...299).contains(code) else {
-            throw PlannerError("DeepSeek HTTP \(code)")
+            let detail = await readErrorDetail(from: bytes)
+            throw PlannerError(detail.isEmpty ? "DeepSeek HTTP \(code)" : "DeepSeek HTTP \(code): \(detail)")
         }
         for try await line in bytes.lines {
             try Task.checkCancellation()
@@ -175,7 +217,8 @@ struct GeminiFlashPlanner: Planner {
         let (bytes, resp) = try await URLSession.shared.bytes(for: req)
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
         guard (200...299).contains(code) else {
-            throw PlannerError("Gemini Flash HTTP \(code)")
+            let detail = await readErrorDetail(from: bytes)
+            throw PlannerError(detail.isEmpty ? "Gemini Flash HTTP \(code)" : "Gemini Flash HTTP \(code): \(detail)")
         }
         for try await line in bytes.lines {
             try Task.checkCancellation()
@@ -223,7 +266,8 @@ struct ClaudeBridgePlanner: Planner {
         let (bytes, resp) = try await URLSession.shared.bytes(for: req)
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
         guard (200...299).contains(code) else {
-            throw PlannerError("Claude Bridge HTTP \(code)")
+            let detail = await readErrorDetail(from: bytes)
+            throw PlannerError(detail.isEmpty ? "Claude Bridge HTTP \(code)" : "Claude Bridge HTTP \(code): \(detail)")
         }
         for try await line in bytes.lines {
             try Task.checkCancellation()
