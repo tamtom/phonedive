@@ -1,10 +1,39 @@
 import AppIntents
 import Foundation
 
-/// Receives the Live Activity buttons inside the app process. The app sets the handler at launch.
+/// Receives Live Activity and Control Center buttons inside the app process.
 @MainActor
 public enum PhoneDiveActivityActions {
     public static var handler: (@MainActor (String) -> Void)?
+    private static var pendingAction: String?
+
+    public static func dispatch(_ action: String) {
+        if let handler {
+            handler(action)
+        } else {
+            pendingAction = action
+        }
+    }
+
+    public static func consumePending() -> String? {
+        defer { pendingAction = nil }
+        return pendingAction
+    }
+}
+
+/// Control Center & Lock Screen 1-tap button that opens PhoneDive and starts listening immediately.
+public struct StartPhoneDiveControlIntent: AppIntent {
+    public static let title: LocalizedStringResource = "Start PhoneDive"
+    public static let description = IntentDescription("Open PhoneDive and start voice control.")
+    public static let openAppWhenRun = true
+
+    public init() {}
+
+    @MainActor
+    public func perform() async throws -> some IntentResult {
+        PhoneDiveActivityActions.dispatch("start")
+        return .result()
+    }
 }
 
 /// A Live Activity button that acts without opening PhoneDive, so the user stays in the current app.
@@ -24,7 +53,7 @@ public struct PhoneDiveActivityButtonIntent: LiveActivityIntent {
 
     @MainActor
     public func perform() async throws -> some IntentResult {
-        PhoneDiveActivityActions.handler?(action)
+        PhoneDiveActivityActions.dispatch(action)
         return .result()
     }
 }
@@ -39,7 +68,7 @@ public struct PhoneDiveListenIntent: AudioRecordingIntent, LiveActivityIntent {
 
     @MainActor
     public func perform() async throws -> some IntentResult {
-        PhoneDiveActivityActions.handler?("listen")
+        PhoneDiveActivityActions.dispatch("listen")
         return .result()
     }
 }

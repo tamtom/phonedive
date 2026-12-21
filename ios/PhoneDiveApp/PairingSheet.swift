@@ -73,6 +73,11 @@ struct PairingSheet: View {
         .onChange(of: scenePhase) { _, phase in
             if phase == .active { Task { await autoAdvance() } }
         }
+        .onChange(of: c.pairingCode) { _, code in
+            if let code, !code.isEmpty {
+                copy(code)
+            }
+        }
         .onChange(of: c.isReady) { _, ready in
             if ready {
                 UINotificationFeedbackGenerator().notificationOccurred(.success)
@@ -88,7 +93,10 @@ struct PairingSheet: View {
     private func autoAdvance() async {
         c.refreshTunnelStatus()
         if !c.tunnelConnected && !c.tunnelBusy { await c.ensureTunnelUp() }
-        if paired && !c.hasSession && !c.connecting && !c.pairing {
+        if !paired && c.tunnelConnected && !c.pairing && c.pairingError == nil {
+            copied = false
+            c.startPairing()
+        } else if paired && !c.hasSession && !c.connecting && !c.pairing {
             _ = await c.connect()
         }
     }
@@ -152,7 +160,7 @@ struct PairingSheet: View {
                     .onTapGesture { copy(code) }
 
                 HStack(spacing: 10) {
-                    secondaryButton(copied ? "Copied" : "Copy code", systemImage: copied ? "checkmark" : "doc.on.doc") {
+                    secondaryButton(copied ? "Copied automatically" : "Copy code", systemImage: copied ? "checkmark" : "doc.on.doc") {
                         copy(code)
                     }
                     primaryButton("Open Settings", systemImage: "gearshape.fill") { openDeveloperMode() }

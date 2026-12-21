@@ -12,6 +12,7 @@ import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Bundle
+import android.os.PowerManager
 import android.provider.Settings
 import android.text.InputType
 import android.view.Gravity
@@ -19,6 +20,7 @@ import android.view.View
 import android.view.inputmethod.EditorInfo
 import android.widget.Button
 import android.widget.EditText
+import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.Switch
@@ -42,8 +44,15 @@ class MainActivity : Activity() {
 
     private lateinit var statusDot: View
     private lateinit var statusBadge: TextView
+    private lateinit var settingsToggleBtn: TextView
+    private lateinit var cockpitPage: LinearLayout
+    private lateinit var settingsPage: LinearLayout
+    private lateinit var heroSummary: TextView
+    private lateinit var setupBanner: LinearLayout
+    private lateinit var quickModelStrip: LinearLayout
     private lateinit var startButton: Button
     private lateinit var permList: LinearLayout
+    private lateinit var optionalPermList: LinearLayout
     private lateinit var providerChips: LinearLayout
     private lateinit var providerConfig: LinearLayout
     private lateinit var micBar: LinearLayout
@@ -58,6 +67,8 @@ class MainActivity : Activity() {
     private lateinit var notesContainer: LinearLayout
     private lateinit var advancedBody: LinearLayout
     private lateinit var advancedToggle: TextView
+    private var showingSettings = false
+    private var pendingStartAfterMicGrant = false
 
     private val d get() = resources.displayMetrics.density
     private fun dp(v: Float) = (v * d).toInt()
@@ -113,21 +124,40 @@ class MainActivity : Activity() {
         }
         badgeWrap.addView(statusDot, LinearLayout.LayoutParams(dp(8f), dp(8f)))
         badgeWrap.addView(statusBadge)
-        header.addView(badgeWrap)
+        header.addView(badgeWrap, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(8f) })
+
+        settingsToggleBtn = TextView(this).apply {
+            text = "⚙"
+            textSize = 16f
+            setTextColor(textPrimary)
+            gravity = Gravity.CENTER
+            setPadding(dp(10f), dp(4f), dp(10f), dp(5f))
+            background = rounded(bgCard, 20f, strokeSubtle)
+            setOnClickListener { setSettingsVisible(!showingSettings) }
+        }
+        header.addView(settingsToggleBtn)
         root.addView(header, lp(bottom = 16))
 
-        // ---- Hero Start / Stop Button ----
-        startButton = pillButton("Start", accentBlue) {
-            val svc = AgentService.instance ?: run {
-                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-                return@pillButton
-            }
-            if (svc.sessionOn) svc.endSession("hub") else { svc.startSession(listenNow = false); moveTaskToBack(true) }
-            refresh()
-        }
-        root.addView(startButton, lp(bottom = 14))
+        // ==================== PAGE 1: CLEAN 1-SCREEN SKYDIVE COCKPIT ====================
+        cockpitPage = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
 
-        // ---- Quick Run Bar (instant test) ----
+        // Compact Setup Card (ONLY shown while required permissions or keep-alive need attention)
+        setupBanner = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        cockpitPage.addView(setupBanner, lp(bottom = 14))
+
+        // Hero Cockpit Card
+        val heroCard = card()
+        heroSummary = TextView(this).apply {
+            textSize = 13f
+            setTextColor(textMuted)
+            setPadding(dp(2f), 0, 0, dp(12f))
+        }
+        heroCard.addView(heroSummary)
+        startButton = pillButton("Start Diving", accentBlue) { handleStartOrStopTap() }
+        heroCard.addView(startButton)
+        cockpitPage.addView(heroCard, lp(bottom = 14))
+
+        // Quick Run Bar (instant typed command)
         val runWrap = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -135,7 +165,7 @@ class MainActivity : Activity() {
             background = rounded(bgCard, 16f, strokeSubtle)
         }
         val quickInput = EditText(this).apply {
-            hint = "Ask or run a command…"
+            hint = "Ask or run a command… (AR / EN)"
             setHintTextColor(0xFF64748B.toInt())
             setTextColor(textPrimary)
             textSize = 14.5f
@@ -169,10 +199,39 @@ class MainActivity : Activity() {
         }
         runWrap.addView(quickInput, LinearLayout.LayoutParams(0, -2, 1f))
         runWrap.addView(runBtn)
-        root.addView(runWrap, lp(bottom = 20))
+        cockpitPage.addView(runWrap, lp(bottom = 14))
+
+        // Compact 1-row Quick Model Switcher
+        quickModelStrip = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val modelScroller = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            addView(quickModelStrip)
+        }
+        cockpitPage.addView(modelScroller, lp(bottom = 10))
+        root.addView(cockpitPage)
+
+        // ==================== PAGE 2: SETTINGS (ALL CONFIG, KEYS, VOICE, PERMISSIONS) ====================
+        settingsPage = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+        }
+        val backRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 0, 0, dp(12f))
+        }
+        backRow.addView(TextView(this).apply {
+            text = "← Back to Cockpit"
+            textSize = 14f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(0xFF60A5FA.toInt())
+            setPadding(dp(2f), dp(4f), dp(12f), dp(4f))
+            setOnClickListener { setSettingsVisible(false) }
+        })
+        settingsPage.addView(backRow)
 
         // ---- Section 1: Model ----
-        root.addView(sectionLabel("MODEL"), lp(bottom = 8))
+        settingsPage.addView(sectionLabel("MODEL"), lp(bottom = 8))
         val modelCard = card()
         providerChips = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         providerConfig = LinearLayout(this).apply {
@@ -181,10 +240,10 @@ class MainActivity : Activity() {
         }
         modelCard.addView(providerChips)
         modelCard.addView(providerConfig)
-        root.addView(modelCard, lp(bottom = 18))
+        settingsPage.addView(modelCard, lp(bottom = 18))
 
         // ---- Section 2: Voice & Input ----
-        root.addView(sectionLabel("VOICE"), lp(bottom = 8))
+        settingsPage.addView(sectionLabel("VOICE"), lp(bottom = 8))
         val voiceCard = card()
         voiceCard.addView(rowLabel("Listening"), lp(bottom = 6))
         micBar = segmentedContainer()
@@ -214,23 +273,29 @@ class MainActivity : Activity() {
         voiceCard.addView(switchRow("Volume Down push-to-talk", prefs.volumePtt) { prefs.volumePtt = it })
         voiceCard.addView(switchRow("Quiet after actions", prefs.quietAfterActions) { prefs.quietAfterActions = it })
         voiceCard.addView(mutedText("On: Live speaks only when you ask a question. Off: it can say a short sentence after it acts."), lp(bottom = 6))
-        root.addView(voiceCard, lp(bottom = 18))
+        settingsPage.addView(voiceCard, lp(bottom = 18))
 
-        // ---- Section 3: Access ----
-        root.addView(sectionLabel("ACCESS"), lp(bottom = 8))
+        // ---- Section 3: Access (Required + Keep Alive) ----
+        settingsPage.addView(sectionLabel("REQUIRED ACCESS & KEEP-ALIVE"), lp(bottom = 8))
         val accessCard = card()
         permList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         accessCard.addView(permList)
-        root.addView(accessCard, lp(bottom = 18))
+        settingsPage.addView(accessCard, lp(bottom = 14))
 
-        // ---- Section 4: Routines & More (Collapsible so Home stays spotless!) ----
+        settingsPage.addView(sectionLabel("OPTIONAL SHORTCUTS"), lp(bottom = 8))
+        val optAccessCard = card()
+        optionalPermList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        optAccessCard.addView(optionalPermList)
+        settingsPage.addView(optAccessCard, lp(bottom = 18))
+
+        // ---- Section 4: Routines & More ----
         advancedToggle = TextView(this).apply {
             text = "Routines, Notes & Options ▾"
             textSize = 13.5f
             setTextColor(textMuted)
             setPadding(dp(4f), dp(6f), dp(4f), dp(10f))
         }
-        root.addView(advancedToggle)
+        settingsPage.addView(advancedToggle)
 
         advancedBody = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -305,12 +370,80 @@ class MainActivity : Activity() {
         noteCard.addView(notesContainer)
         advancedBody.addView(noteCard)
 
-        root.addView(advancedBody)
+        settingsPage.addView(advancedBody)
+        root.addView(settingsPage)
 
         setContentView(ScrollView(this).apply {
             setBackgroundColor(bgPage)
             addView(root)
         })
+    }
+
+    private fun setSettingsVisible(show: Boolean) {
+        showingSettings = show
+        cockpitPage.visibility = if (show) View.GONE else View.VISIBLE
+        settingsPage.visibility = if (show) View.VISIBLE else View.GONE
+        settingsToggleBtn.text = if (show) "Done" else "⚙"
+        settingsToggleBtn.textSize = if (show) 13f else 16f
+    }
+
+    @Deprecated("Deprecated in Java")
+    @Suppress("DEPRECATION")
+    override fun onBackPressed() {
+        if (showingSettings) {
+            setSettingsVisible(false)
+        } else {
+            super.onBackPressed()
+        }
+    }
+
+    private fun handleStartOrStopTap() {
+        val svc = AgentService.instance ?: run {
+            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+            return
+        }
+        if (svc.sessionOn) {
+            svc.endSession("hub")
+            refresh()
+            return
+        }
+        val wantVoice = prefs.micMode != "type"
+        val hasMic = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        if (wantVoice && !hasMic) {
+            pendingStartAfterMicGrant = true
+            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.POST_NOTIFICATIONS), REQ_MIC_AND_START)
+            return
+        }
+        svc.startSession(listenNow = wantVoice)
+        moveTaskToBack(true)
+        refresh()
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQ_MIC_AND_START && pendingStartAfterMicGrant) {
+            pendingStartAfterMicGrant = false
+            val granted = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+            AgentService.instance?.let { svc ->
+                svc.startSession(listenNow = granted && prefs.micMode != "type")
+                moveTaskToBack(true)
+            }
+        }
+        refresh()
+    }
+
+    private fun isBatteryUnrestricted(): Boolean {
+        val pm = getSystemService(PowerManager::class.java) ?: return true
+        return pm.isIgnoringBatteryOptimizations(packageName)
+    }
+
+    private fun requestUnrestrictedBattery() {
+        val direct = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:$packageName"))
+        try {
+            startActivity(direct)
+        } catch (_: Exception) {
+            try { startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) } catch (_: Exception) {}
+        }
     }
 
     override fun onResume() {
@@ -326,23 +459,46 @@ class MainActivity : Activity() {
 
     private fun refresh() {
         val access = AgentService.instance != null
+        val mic = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
         val on = AgentService.instance?.sessionOn == true
 
         (statusDot.background as GradientDrawable).setColor(when {
             on -> accentGreen
-            access -> accentBlue
+            access && mic -> accentBlue
             else -> accentRed
         })
         statusBadge.text = when {
             on -> "Active"
-            access -> "Ready"
+            access && mic -> "Ready"
             else -> "Setup"
         }
 
+        val providerTitle = when (prefs.provider) {
+            "gemini_live" -> "Gemini Live"
+            "openai_realtime" -> "OpenAI Realtime"
+            "chatgpt" -> "ChatGPT"
+            "deepseek" -> "DeepSeek"
+            "gemini_flash" -> "Gemini Flash"
+            "claude" -> "Claude"
+            else -> prefs.provider
+        }
+        val micTitle = when (prefs.micMode) {
+            "live" -> "Hands-Free"
+            "wake" -> "Hey Jarvis"
+            "type" -> "Type Only"
+            else -> "Smart PTT"
+        }
+        val langTitle = when (prefs.languageMode) {
+            "ar" -> "العربية"
+            "en" -> "English"
+            else -> "Auto"
+        }
+        heroSummary.text = "$providerTitle · $micTitle · $langTitle"
+
         startButton.text = when {
             !access -> "Enable Controls"
-            on -> "Stop"
-            else -> "Start"
+            on -> "Stop Session"
+            else -> "Start Diving"
         }
         startButton.background = rounded(when {
             !access -> 0xFF334155.toInt()
@@ -350,10 +506,73 @@ class MainActivity : Activity() {
             else -> accentBlue
         }, 16f)
 
+        renderSetupBanner(access, mic)
+        renderQuickModelStrip()
         renderProviders()
         renderVoiceControls()
         renderPermissions()
         renderMemory()
+    }
+
+    private fun renderSetupBanner(access: Boolean, mic: Boolean) {
+        setupBanner.removeAllViews()
+        val batteryOk = isBatteryUnrestricted()
+        if (access && mic && batteryOk) {
+            setupBanner.visibility = View.GONE
+            return
+        }
+        setupBanner.visibility = View.VISIBLE
+        val box = card()
+        box.addView(rowLabel(if (!access || !mic) "Quick 1-Time Setup" else "Keep Alive Recommended"), lp(bottom = 6))
+        var needDiv = false
+        if (!access) {
+            box.addView(accessRow("1. Accessibility Controls (required)", false) {
+                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+            })
+            needDiv = true
+        }
+        if (!mic) {
+            if (needDiv) box.addView(divider())
+            box.addView(accessRow("2. Microphone (required for voice)", false) {
+                requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.POST_NOTIFICATIONS), 1)
+            })
+            needDiv = true
+        }
+        if (!batteryOk) {
+            if (needDiv) box.addView(divider())
+            box.addView(accessRow("Unrestricted Battery (prevents background kill)", false) {
+                requestUnrestrictedBattery()
+            })
+        }
+        setupBanner.addView(box)
+    }
+
+    private fun renderQuickModelStrip() {
+        quickModelStrip.removeAllViews()
+        val items = listOf(
+            "gemini_live" to "Gemini Live",
+            "openai_realtime" to "OpenAI Realtime",
+            "chatgpt" to "ChatGPT",
+            "deepseek" to "DeepSeek",
+            "gemini_flash" to "Gemini Flash",
+            "claude" to "Claude",
+        )
+        for ((id, label) in items) {
+            val active = prefs.provider == id
+            quickModelStrip.addView(TextView(this).apply {
+                text = label
+                textSize = 12.5f
+                setTypeface(typeface, Typeface.BOLD)
+                setTextColor(if (active) Color.WHITE else textMuted)
+                setPadding(dp(13f), dp(8f), dp(13f), dp(8f))
+                background = rounded(if (active) accentBlue else bgCard, 20f, if (active) accentBlue else strokeSubtle)
+                setOnClickListener {
+                    prefs.provider = id
+                    AgentService.instance?.applySettings()
+                    refresh()
+                }
+            }, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(8f) })
+        }
     }
 
     // ---- Contextual Provider Selector (Shows ONLY selected provider's settings!) ----
@@ -578,8 +797,10 @@ class MainActivity : Activity() {
 
     private fun renderPermissions() {
         permList.removeAllViews()
+        optionalPermList.removeAllViews()
         val access = AgentService.instance != null
         val mic = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        val battery = isBatteryUnrestricted()
         val assist = getSystemService(RoleManager::class.java)?.isRoleHeld(RoleManager.ROLE_ASSISTANT) == true
         val notif = PhoneBrain.isEnabled(this)
 
@@ -591,14 +812,18 @@ class MainActivity : Activity() {
             requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.POST_NOTIFICATIONS), 1)
         })
         permList.addView(divider())
-        permList.addView(accessRow("Default Assistant", assist) {
+        permList.addView(accessRow("Unrestricted Battery (keep alive)", battery) {
+            requestUnrestrictedBattery()
+        })
+
+        optionalPermList.addView(accessRow("Default Assistant (Power Button)", assist) {
             val rm = getSystemService(RoleManager::class.java)
             if (rm != null && rm.isRoleAvailable(RoleManager.ROLE_ASSISTANT)) {
                 startActivityForResult(rm.createRequestRoleIntent(RoleManager.ROLE_ASSISTANT), 42)
             } else startActivity(Intent(Settings.ACTION_VOICE_INPUT_SETTINGS))
         })
-        permList.addView(divider())
-        permList.addView(accessRow("Notifications Access", notif) {
+        optionalPermList.addView(divider())
+        optionalPermList.addView(accessRow("Notifications Access (OTPs)", notif) {
             startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
         })
     }
@@ -860,4 +1085,8 @@ class MainActivity : Activity() {
 
     private fun lp(top: Int = 0, bottom: Int = 0) =
         LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(top.toFloat()); bottomMargin = dp(bottom.toFloat()) }
+
+    private companion object {
+        const val REQ_MIC_AND_START = 101
+    }
 }

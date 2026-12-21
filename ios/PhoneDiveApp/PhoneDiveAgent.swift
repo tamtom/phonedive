@@ -108,6 +108,24 @@ final class PhoneDiveAgent {
         let box = liveActivityBox
         await box.clearAll()
         await controller.prepare(useEmbeddedTunnel: prefs.useEmbeddedTunnel, peerIP: prefs.vpnPeerIP)
+        // Consume any action queued before boot (e.g. cold launch from Control Center widget).
+        if let pending = PhoneDiveActivityActions.consumePending() {
+            appendLog("intent-pending: \(pending)")
+            handleDeepLink(URL(string: "phonedive://\(pending)")!)
+            return
+        }
+        // Pre-warm paired iPhone control immediately on launch so tapping Start Diving is instant!
+        if !controller.devices.isEmpty && !controller.hasSession && prefs.useEmbeddedTunnel {
+            if prefs.autoStartOnOpen {
+                await startSession(listenNow: prefs.micMode != .type)
+            } else {
+                Task { @MainActor [weak self] in
+                    guard let self, !self.controller.hasSession, !self.sessionActive else { return }
+                    let ok = await self.controller.connect()
+                    self.appendLog("auto-connect: \(ok ? "live (\(self.controller.lastTransportMode))" : (self.controller.lastError ?? "deferred"))")
+                }
+            }
+        }
     }
 
     // MARK: - Session Lifecycle
@@ -161,7 +179,10 @@ final class PhoneDiveAgent {
         resolveConfirm(false)
         setPhase(.idle, status: "Stopped")
         endLiveActivity()
-        appendLog("session stopped")
+        if !prefs.keepTunnelWhenStopped {
+            await controller.stopTunnel()
+        }
+        appendLog("session stopped (tunnel=\(controller.tunnelText))")
     }
 
     /// Restarts the active listening / Live client cleanly when provider or mic mode changes mid-session.
@@ -709,6 +730,12 @@ final class PhoneDiveAgent {
     func handleDeepLink(_ url: URL) {
         guard url.scheme == "phonedive" else { return }
         switch url.host {
+        case "start":
+            if !sessionActive {
+                Task { await startSession(listenNow: prefs.micMode != .type) }
+            } else {
+                toggleMic()
+            }
         case "confirm-yes": resolveConfirm(true)
         case "confirm-no": resolveConfirm(false)
         case "listen": toggleMic()

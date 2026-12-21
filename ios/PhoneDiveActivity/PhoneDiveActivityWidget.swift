@@ -221,9 +221,28 @@ private struct DetailPanel: View {
     }
 }
 
-// MARK: - Widget
+// MARK: - Widget Bundle (Dynamic Island Live Activity + Control Center / Lock Screen Control)
 
 @main
+struct PhoneDiveWidgetBundle: WidgetBundle {
+    var body: some Widget {
+        PhoneDiveActivityWidget()
+        PhoneDiveControlWidget()
+    }
+}
+
+struct PhoneDiveControlWidget: ControlWidget {
+    var body: some ControlWidgetConfiguration {
+        StaticControlConfiguration(kind: "com.omartamimi.phonedive.control.start") {
+            ControlWidgetButton(action: StartPhoneDiveControlIntent()) {
+                Label("PhoneDive", systemImage: "waveform.circle.fill")
+            }
+        }
+        .displayName("Start PhoneDive")
+        .description("Launch PhoneDive and start voice control in one tap.")
+    }
+}
+
 struct PhoneDiveActivityWidget: Widget {
     var body: some WidgetConfiguration {
         ActivityConfiguration(for: PhoneDiveAttributes.self) { context in

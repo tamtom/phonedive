@@ -274,6 +274,14 @@ final class PhoneDivePrefs {
     var vpnPeerIP: String {
         didSet { defaults.set(vpnPeerIP, forKey: "vpn_peer_ip") }
     }
+    /// False (default): Stop Session also shuts down the local loopback tunnel so the iOS VPN badge disappears.
+    var keepTunnelWhenStopped: Bool {
+        didSet { defaults.set(keepTunnelWhenStopped, forKey: "keep_tunnel_stopped") }
+    }
+    /// Optional 0-tap startup: auto-start listening as soon as PhoneDive opens (when already paired).
+    var autoStartOnOpen: Bool {
+        didSet { defaults.set(autoStartOnOpen, forKey: "auto_start_open") }
+    }
 
     // ChatGPT SIWC metadata
     var chatGptHostId: String {
@@ -350,7 +358,7 @@ final class PhoneDivePrefs {
         self.claudeEffort = d.string(forKey: "claude_effort") ?? "low"
         self.bridgeUrl = d.string(forKey: "bridge_url") ?? "http://127.0.0.1:8765"
 
-        self.micMode = MicMode(rawValue: d.string(forKey: "mic_mode") ?? "smart") ?? .smart
+        self.micMode = MicMode(rawValue: d.string(forKey: "mic_mode") ?? "live") ?? .live
         self.followUpSeconds = d.object(forKey: "follow_up_sec") as? Int ?? 8
         self.languages = d.string(forKey: "languages") ?? "ar-JO,en-US"
         self.languageMode = LanguageMode(rawValue: d.string(forKey: "language_mode") ?? "ar") ?? .arabic
@@ -367,6 +375,8 @@ final class PhoneDivePrefs {
         self.phoneBrainEnabled = d.object(forKey: "phone_brain") as? Bool ?? true
         self.useEmbeddedTunnel = d.object(forKey: "use_embedded_tunnel") as? Bool ?? true
         self.vpnPeerIP = d.string(forKey: "vpn_peer_ip") ?? "10.7.0.1"
+        self.keepTunnelWhenStopped = d.object(forKey: "keep_tunnel_stopped") as? Bool ?? false
+        self.autoStartOnOpen = d.object(forKey: "auto_start_open") as? Bool ?? false
 
         if let host = d.string(forKey: "cg_host"), !host.isEmpty {
             self.chatGptHostId = host

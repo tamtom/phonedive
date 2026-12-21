@@ -57,12 +57,16 @@ final class PhoneController {
     /// A pairing error for the user, in plain words.
     private(set) var pairingError: String?
     private(set) var justPaired: DeviceSummary?
+    private(set) var lastTransportMode: String = ""
 
     @ObservationIgnored var onNewFrame: ((RemoteDisplayFrame) -> Void)?
     @ObservationIgnored private var frameWaiters: [UUID: (RemoteDisplayFrame) -> Void] = [:]
     @ObservationIgnored private var hidBusy = false
     @ObservationIgnored private var hidWaiters: [CheckedContinuation<Void, Never>] = []
     @ObservationIgnored private var client: DeviceHubClient?
+    @ObservationIgnored private var nativeSessions: NativeSessionClient?
+    @ObservationIgnored private var pairingPersistence: PairingPersistenceClient?
+    @ObservationIgnored private var activeRoute: ConnectionRoute?
     @ObservationIgnored private var session: DeviceSession?
     @ObservationIgnored private let availability = AvailabilityObserver<[DeviceSummary]>()
     @ObservationIgnored private var pairingTask: Task<Void, Never>?
@@ -156,6 +160,9 @@ final class PhoneController {
             let persistence = PairingPersistenceClient.live(
                 descriptor: .pairingVault(service: "\(Bundle.main.bundleIdentifier ?? "app.phonedive").pairing")
             )
+            self.nativeSessions = native
+            self.pairingPersistence = persistence
+            self.activeRoute = route
             client = DeviceHubClient.live(
                 nativeSessions: native,
                 configuration: config,
@@ -203,6 +210,18 @@ final class PhoneController {
     func stopTunnel() async {
         await disconnect()
         tunnel.disconnect()
+        refreshTunnelStatus()
+    }
+
+    func probeLoopback() async -> DirectLoopbackConnector.ProbeReport? {
+        await ensureTunnelUp()
+        guard let nativeSessions, let pairingPersistence, let activeRoute else { return nil }
+        return await DirectLoopbackConnector.probe(
+            nativeSessions: nativeSessions,
+            persistence: pairingPersistence,
+            route: activeRoute,
+            deviceID: reachableDevice?.id
+        )
     }
 
     func startDiscovery() {
@@ -361,78 +380,127 @@ final class PhoneController {
         // Discovery ends when the tunnel or the network changes. Start it again if it stopped.
         startDiscovery()
 
-        // Connect only to a device that discovery reports as reachable. A connection to an
-        // unreachable device fails at once with DeviceHubError.deviceOffline.
-        statusMessage = "Looking for this iPhone…"
+        guard !devices.isEmpty else {
+            connecting = false
+            lastError = "This iPhone is not paired yet."
+            statusMessage = lastError!
+            return false
+        }
+
         let wanted = device?.id ?? reachableDevice?.id
         func reachable() -> DeviceSummary? {
             devices.first { $0.reachability == .reachable && (wanted == nil || $0.id == wanted) }
                 ?? devices.first { $0.reachability == .reachable }
         }
-        let findDeadline = ContinuousClock.now.advanced(by: .seconds(25))
-        while reachable() == nil || UIApplication.shared.applicationState != .active {
+
+        // Fast Path 1: Direct local loopback (`10.7.0.1:49152`) without waiting 25s for Wi-Fi mDNS / Bonjour.
+        // Uses the exact same cryptographic Pair Verify + TLS-PSK + CoreDevice RSD stack.
+        if let nativeSessions, let pairingPersistence, let activeRoute, tunnelConnected, reachable() == nil {
+            statusMessage = "Connecting directly via local tunnel…"
+            beginBackgroundLease()
+            do {
+                let directSession = try await DirectLoopbackConnector.connect(
+                    nativeSessions: nativeSessions,
+                    persistence: pairingPersistence,
+                    route: activeRoute,
+                    deviceID: wanted
+                )
+                lastTransportMode = "loopback"
+                return await attachSession(directSession, name: directSession.device.name)
+            } catch {
+                NSLog("PhoneDive: direct loopback connect failed (\(error)), falling back to Bonjour")
+            }
+        }
+
+        // Fast Path 2 / Fallback: Bonjour discovery (bounded to 6s instead of 25s).
+        statusMessage = "Looking for this iPhone…"
+        let findDeadline = ContinuousClock.now.advanced(by: .seconds(6))
+        while reachable() == nil {
             if ContinuousClock.now > findDeadline { break }
             try? await Task.sleep(for: .milliseconds(200))
-            if Int.random(in: 0..<25) == 0 { startDiscovery() }
-        }
-        guard let target = reachable() else {
-            connecting = false
-            lastError = devices.isEmpty
-                ? "This iPhone is not paired yet."
-                : "PhoneDive cannot find this iPhone. Keep Wi-Fi on and the iPhone unlocked, then try again."
-            statusMessage = lastError!
-            return false
         }
 
-        statusMessage = "Connecting to \(target.name)…"
-        beginBackgroundLease()
+        if let target = reachable() {
+            statusMessage = "Connecting to \(target.name)…"
+            beginBackgroundLease()
+            do {
+                let newSession = try await client.connect(target.id)
+                lastTransportMode = "bonjour"
+                return await attachSession(newSession, name: target.name)
+            } catch {
+                connecting = false
+                lastError = Self.friendlyConnectError(error)
+                statusMessage = lastError!
+                endBackgroundLease()
+                return false
+            }
+        }
 
-        do {
-            let newSession = try await client.connect(target.id)
-            session = newSession
-            UserDefaults.standard.set(target.id.rawValue, forKey: lastDeviceIDKey)
-            connecting = false
-            statusMessage = "Connected to \(target.name)"
+        // Final direct loopback retry once tunnel routes settle.
+        if let nativeSessions, let pairingPersistence, let activeRoute, tunnelConnected {
+            beginBackgroundLease()
+            do {
+                let directSession = try await DirectLoopbackConnector.connect(
+                    nativeSessions: nativeSessions,
+                    persistence: pairingPersistence,
+                    route: activeRoute,
+                    deviceID: wanted
+                )
+                lastTransportMode = "loopback"
+                return await attachSession(directSession, name: directSession.device.name)
+            } catch {
+                connecting = false
+                lastError = Self.friendlyConnectError(error)
+                statusMessage = lastError!
+                endBackgroundLease()
+                return false
+            }
+        }
 
-            framesTask = Task { [weak self] in
-                for await frame in newSession.frames {
+        connecting = false
+        lastError = "PhoneDive cannot reach this iPhone. Check that the local tunnel is connected and the iPhone is unlocked, then try again."
+        statusMessage = lastError!
+        return false
+    }
+
+    private func attachSession(_ newSession: DeviceSession, name: String) async -> Bool {
+        session = newSession
+        UserDefaults.standard.set(newSession.device.id.rawValue, forKey: lastDeviceIDKey)
+        connecting = false
+        statusMessage = "Connected to \(name)"
+
+        framesTask = Task { [weak self] in
+            for await frame in newSession.frames {
+                guard let self, !Task.isCancelled else { break }
+                self.latestFrame = frame
+                self.receivedFrames += 1
+                for waiter in self.frameWaiters.values {
+                    waiter(frame)
+                }
+                self.onNewFrame?(frame)
+            }
+        }
+
+        eventsTask = Task { [weak self] in
+            do {
+                for try await update in newSession.events {
                     guard let self, !Task.isCancelled else { break }
-                    self.latestFrame = frame
-                    self.receivedFrames += 1
-                    for waiter in self.frameWaiters.values {
-                        waiter(frame)
-                    }
-                    self.onNewFrame?(frame)
+                    self.handleSessionUpdate(update)
                 }
+            } catch {
+                guard let self, !Task.isCancelled else { return }
+                self.lastError = error.localizedDescription
+                self.statusMessage = "Session ended: \(error.localizedDescription)"
+                await self.disconnect()
             }
-
-            eventsTask = Task { [weak self] in
-                do {
-                    for try await update in newSession.events {
-                        guard let self, !Task.isCancelled else { break }
-                        self.handleSessionUpdate(update)
-                    }
-                } catch {
-                    guard let self, !Task.isCancelled else { return }
-                    self.lastError = error.localizedDescription
-                    self.statusMessage = "Session ended: \(error.localizedDescription)"
-                    await self.disconnect()
-                }
-            }
-
-            // Wait up to 4 seconds for first frame + inputReady
-            let deadline = ContinuousClock.now.advanced(by: .seconds(4))
-            while ContinuousClock.now < deadline && (!inputReady || latestFrame == nil) {
-                try? await Task.sleep(for: .milliseconds(100))
-            }
-            return true
-        } catch {
-            connecting = false
-            lastError = Self.friendlyConnectError(error)
-            statusMessage = lastError!
-            endBackgroundLease()
-            return false
         }
+
+        // Wait up to 4 seconds for first frame + inputReady
+        let deadline = ContinuousClock.now.advanced(by: .seconds(4))
+        while ContinuousClock.now < deadline && (!inputReady || latestFrame == nil) {
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+        return true
     }
 
     private func handleSessionUpdate(_ update: SessionUpdate) {
@@ -1227,13 +1295,22 @@ final class PhoneController {
                 try? await Task.sleep(for: .milliseconds(22))
             }
         } else {
-            // Arabic / Emoji / Unicode: place on pasteboard and send hardware Cmd+V!
+            // Arabic / Emoji / Unicode: snapshot user's clipboard, paste via Cmd+V, and restore asynchronously!
+            let previousClipboard = UIPasteboard.general.string
+            let beforeSample = currentViewportSample()
             UIPasteboard.general.string = text
-            try? await Task.sleep(for: .milliseconds(60))
+            try? await Task.sleep(for: .milliseconds(55))
             try await session.command(.keyTap(.character("v"), modifiers: [.command]))
-            // iOS may show "would like to paste from PhoneDive" — auto-tap "Allow Paste" if it appears!
-            try? await Task.sleep(for: .milliseconds(240))
-            if let obs = await observe(includeImage: false, annotateSoM: false),
+            // Fast visual check: only run full Vision OCR for iOS's "Allow Paste" alert if the screen actually dimmed/changed.
+            try? await Task.sleep(for: .milliseconds(150))
+            let afterSample = currentViewportSample()
+            let mightHavePasteAlert: Bool = {
+                guard let b = beforeSample, let a = afterSample else { return true }
+                let diff = ViewportDiff.between(b, a)
+                return diff.meanL1 > 0.035 || diff.activeTileFraction > 0.12
+            }()
+            if mightHavePasteAlert,
+               let obs = await observe(includeImage: false, annotateSoM: false),
                obs.elements.contains(where: {
                    let t = $0.label.lowercased()
                    return t.contains("would like to paste") || t.contains("يريد اللصق") || t.contains("اللصق من")
@@ -1249,7 +1326,16 @@ final class PhoneController {
                     x: Double(allowBtn.gridX.clamped(to: 5...995)) / 1000.0 * w,
                     y: Double(allowBtn.gridY.clamped(to: 45...975)) / 1000.0 * h
                 )))
-                try? await Task.sleep(for: .milliseconds(160))
+                try? await Task.sleep(for: .milliseconds(140))
+            }
+            if let previousClipboard, previousClipboard != text {
+                let pasted = text
+                Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(650))
+                    if UIPasteboard.general.string == pasted {
+                        UIPasteboard.general.string = previousClipboard
+                    }
+                }
             }
         }
     }

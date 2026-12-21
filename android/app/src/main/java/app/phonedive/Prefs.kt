@@ -29,7 +29,9 @@ class Prefs(context: Context) {
 
     // ---- Active AI Provider ----
     // "gemini_live" | "openai_realtime" | "chatgpt" | "deepseek" | "gemini_flash" | "claude"
-    var provider: String get() = str("provider", "deepseek"); set(v) = put("provider", v)
+    var provider: String
+        get() = sp.getString("provider", null) ?: if (!geminiKey.isNullOrBlank()) "gemini_live" else "deepseek"
+        set(v) = put("provider", v)
 
     // ---- Models per provider ----
     var geminiLiveModel: String get() = str("gemini_live_model", "gemini-live-1"); set(v) = put("gemini_live_model", v)
@@ -79,7 +81,9 @@ class Prefs(context: Context) {
 
     // ---- Speaking & Voice UX ----
     // "smart" (Tap/Hold PTT + 8s follow-up, mic OFF at rest) | "live" (Skydive Hands-Free) | "type" (Silent)
-    var micMode: String get() = str("mic_mode", "smart"); set(v) = put("mic_mode", v)
+    var micMode: String
+        get() = sp.getString("mic_mode", null) ?: if (provider == "gemini_live" || provider == "openai_realtime") "live" else "smart"
+        set(v) = put("mic_mode", v)
     var followUpSeconds: Int get() = int("follow_up_sec", 8); set(v) = put("follow_up_sec", v.coerceIn(0, 30))
     var volumePtt: Boolean get() = bool("volume_ptt", true); set(v) = put("volume_ptt", v)
     var languages: String get() = str("languages", "ar-JO,en-US"); set(v) = put("languages", v)

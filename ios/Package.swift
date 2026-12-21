@@ -17,10 +17,10 @@ let package = Package(
             exclude: [
                 "AppIntents.swift", "BackgroundKeepAlive.swift", "ChatGptAuth.swift",
                 "ContentView.swift", "DebugBridge.swift", "DiagnosticsLog.swift",
-                "GeminiLiveClient.swift", "LocalTools.swift", "MemoryStore.swift",
-                "OpenAIRealtimeClient.swift", "PairingSheet.swift", "PhoneController.swift",
-                "PhoneDiveAgent.swift", "PhoneDiveApp.swift", "PhoneDiveBridge.h",
-                "PhoneDivePrefs.swift", "Planners.swift", "Prompt.swift",
+                "DirectLoopbackSession.swift", "GeminiLiveClient.swift", "LocalTools.swift",
+                "MemoryStore.swift", "OpenAIRealtimeClient.swift", "PairingSheet.swift",
+                "PhoneController.swift", "PhoneDiveAgent.swift", "PhoneDiveApp.swift",
+                "PhoneDiveBridge.h", "PhoneDivePrefs.swift", "Planners.swift", "Prompt.swift",
                 "VisionEngine.swift", "VoiceIO.swift"
             ],
             sources: ["Commands.swift", "Words.swift", "AppCatalog.swift", "ModelPrompts.swift"]

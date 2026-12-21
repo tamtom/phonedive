@@ -7,6 +7,7 @@ struct ContentView: View {
     @State private var quickCommand = ""
     @FocusState private var commandFocused: Bool
     @State private var showPairingSheet = false
+    @State private var showSettingsSheet = false
     @State private var showAdvanced = false
     @State private var showLogs = false
     @State private var authBusy = false
@@ -17,6 +18,8 @@ struct ContentView: View {
     @State private var newNoteText = ""
     @State private var newMacroName = ""
     @State private var newMacroStepsText = ""
+    @State private var probeBusy = false
+    @State private var probeResultText = ""
 
     private let bgPage = Color(red: 0.035, green: 0.047, blue: 0.071)
     private let bgCard = Color(red: 0.067, green: 0.086, blue: 0.133)
@@ -34,10 +37,14 @@ struct ContentView: View {
             bgPage.ignoresSafeArea()
 
             ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
+                VStack(alignment: .leading, spacing: 16) {
                     headerBar
+                    if agent.controller.devices.isEmpty {
+                        setupNeededBanner
+                    }
                     heroControlCard
                     quickCommandBar
+                    quickModelStrip
 
                     if let q = agent.pendingConfirmQuestion {
                         confirmCard(question: q)
@@ -50,20 +57,124 @@ struct ContentView: View {
                     if !agent.liveTranscript.isEmpty || agent.answerText != nil {
                         transcriptAndAnswerCard
                     }
-
-                    phoneControlCard
-                    providerSection
-                    voiceSection
-                    advancedSection
                 }
                 .padding(.horizontal, 18)
                 .padding(.top, 12)
-                .padding(.bottom, 40)
+                .padding(.bottom, 32)
             }
             .scrollDismissesKeyboard(.interactively)
         }
         .sheet(isPresented: $showPairingSheet) {
             PairingSheet(agent: agent)
+        }
+        .sheet(isPresented: $showSettingsSheet) {
+            settingsSheet
+        }
+    }
+
+    private var setupNeededBanner: some View {
+        Button {
+            showPairingSheet = true
+        } label: {
+            HStack(spacing: 10) {
+                Image(systemName: "iphone.radiowaves.left.and.right")
+                    .foregroundStyle(.orange)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Finish 1-time iPhone setup")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(textPrimary)
+                    Text("Pair once in Developer Mode so PhoneDive can see & tap.")
+                        .font(.caption2)
+                        .foregroundStyle(textMuted)
+                }
+                Spacer()
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(textMuted)
+            }
+            .padding(13)
+            .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 14))
+            .overlay(RoundedRectangle(cornerRadius: 14).stroke(Color.orange.opacity(0.35), lineWidth: 1))
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var quickModelStrip: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(AIProvider.allCases) { p in
+                    let selected = agent.prefs.provider == p
+                    Button {
+                        agent.prefs.provider = p
+                        agent.applySettingsIfActive()
+                    } label: {
+                        Text(p.displayName)
+                            .font(.caption.weight(.bold))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .background(selected ? accentBlue : bgCard, in: Capsule())
+                            .overlay(Capsule().stroke(selected ? accentBlue : strokeSubtle, lineWidth: 1))
+                            .foregroundStyle(selected ? .white : textMuted)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+    }
+
+    private var settingsSheet: some View {
+        NavigationStack {
+            ZStack {
+                bgPage.ignoresSafeArea()
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 18) {
+                        phoneControlCard
+                        providerSection
+                        voiceSection
+                        startupSection
+                        advancedSection
+                    }
+                    .padding(.horizontal, 18)
+                    .padding(.top, 12)
+                    .padding(.bottom, 40)
+                }
+                .scrollDismissesKeyboard(.interactively)
+            }
+            .navigationTitle("Settings")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { showSettingsSheet = false }
+                }
+            }
+            .preferredColorScheme(.dark)
+        }
+    }
+
+    private var startupSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            sectionTitle("STARTUP & TUNNEL")
+            VStack(spacing: 10) {
+                Toggle(isOn: $agent.prefs.autoStartOnOpen) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Auto-listen on open").font(.subheadline)
+                        Text("Start voice control automatically as soon as PhoneDive opens.")
+                            .font(.caption2).foregroundStyle(textMuted)
+                    }
+                }
+                Divider().overlay(strokeSubtle)
+                Toggle(isOn: $agent.prefs.keepTunnelWhenStopped) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Keep VPN tunnel on when stopped").font(.subheadline)
+                        Text("Off: shuts down the local tunnel on Stop so the VPN badge disappears.")
+                            .font(.caption2).foregroundStyle(textMuted)
+                    }
+                }
+            }
+            .tint(accentBlue)
+            .padding(14)
+            .background(bgCard, in: RoundedRectangle(cornerRadius: 16))
+            .overlay(RoundedRectangle(cornerRadius: 16).stroke(strokeSubtle, lineWidth: 1))
         }
     }
 
@@ -80,25 +191,40 @@ struct ContentView: View {
                     .foregroundStyle(textMuted)
             }
             Spacer()
-            Button {
-                showPairingSheet = true
-            } label: {
-                HStack(spacing: 7) {
-                    if agent.controller.connecting || agent.controller.pairing || agent.controller.tunnelBusy {
-                        ProgressView().controlSize(.mini).tint(textPrimary)
-                    } else {
-                        Circle()
-                            .fill(agent.controller.isReady ? accentGreen : (agent.controller.devices.isEmpty ? accentRed : .orange))
-                            .frame(width: 8, height: 8)
+            HStack(spacing: 8) {
+                Button {
+                    showPairingSheet = true
+                } label: {
+                    HStack(spacing: 6) {
+                        if agent.controller.connecting || agent.controller.pairing || agent.controller.tunnelBusy {
+                            ProgressView().controlSize(.mini).tint(textPrimary)
+                        } else {
+                            Circle()
+                                .fill(agent.controller.isReady ? accentGreen : (agent.controller.devices.isEmpty ? accentRed : accentCyan))
+                                .frame(width: 8, height: 8)
+                        }
+                        Text(agent.controller.connecting ? "Connecting"
+                             : agent.controller.isReady ? "Live"
+                             : (agent.controller.devices.isEmpty ? "Set up" : "Ready"))
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(textPrimary)
                     }
-                    Text(agent.controller.connecting ? "Connecting" : agent.controller.isReady ? "Live" : (agent.controller.devices.isEmpty ? "Set up" : "Connect"))
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(textPrimary)
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 7)
+                    .background(bgCard, in: Capsule())
+                    .overlay(Capsule().stroke(strokeSubtle, lineWidth: 1))
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 7)
-                .background(bgCard, in: Capsule())
-                .overlay(Capsule().stroke(strokeSubtle, lineWidth: 1))
+                Button {
+                    showSettingsSheet = true
+                } label: {
+                    Image(systemName: "gearshape.fill")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(textPrimary)
+                        .frame(width: 34, height: 34)
+                        .background(bgCard, in: Circle())
+                        .overlay(Circle().stroke(strokeSubtle, lineWidth: 1))
+                }
+                .accessibilityLabel("Settings")
             }
         }
     }
@@ -129,11 +255,12 @@ struct ContentView: View {
                     Text(agent.statusText)
                         .font(.headline)
                         .foregroundStyle(textPrimary)
-                    Text("\(agent.prefs.provider.displayName) · \(agent.prefs.micMode.title)")
+                    Text("\(agent.prefs.provider.displayName) · \(agent.prefs.micMode.title) · \(agent.prefs.languageMode.title)")
                         .font(.caption)
                         .foregroundStyle(textMuted)
                     if agent.controller.receivedFrames > 0 {
-                        Text("Vision active · \(agent.controller.receivedFrames) frames")
+                        let via = agent.controller.lastTransportMode.isEmpty ? "" : " · \(agent.controller.lastTransportMode)"
+                        Text("Vision active · \(agent.controller.receivedFrames) frames\(via)")
                             .font(.caption2)
                             .foregroundStyle(accentCyan)
                     }
@@ -380,6 +507,46 @@ struct ContentView: View {
             .padding(14)
             .background(bgCard, in: RoundedRectangle(cornerRadius: 16))
             .overlay(RoundedRectangle(cornerRadius: 16).stroke(strokeSubtle, lineWidth: 1))
+
+            if !agent.controller.devices.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Button {
+                            Task {
+                                probeBusy = true
+                                if let report = await agent.controller.probeLoopback() {
+                                    probeResultText = report.summaryLine
+                                } else {
+                                    probeResultText = "Controller not initialized."
+                                }
+                                probeBusy = false
+                            }
+                        } label: {
+                            HStack(spacing: 6) {
+                                if probeBusy { ProgressView().controlSize(.mini).tint(.white) }
+                                Text(probeBusy ? "Testing 10.7.0.1:49152…" : "Test Loopback / Cellular")
+                                    .font(.caption.weight(.semibold))
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 7)
+                            .background(bgField, in: Capsule())
+                            .overlay(Capsule().stroke(strokeSubtle, lineWidth: 1))
+                            .foregroundStyle(accentCyan)
+                        }
+                        .disabled(probeBusy)
+                        Spacer()
+                    }
+                    if !probeResultText.isEmpty {
+                        Text(probeResultText)
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(textMuted)
+                            .textSelection(.enabled)
+                    }
+                }
+                .padding(12)
+                .background(bgCard, in: RoundedRectangle(cornerRadius: 14))
+                .overlay(RoundedRectangle(cornerRadius: 14).stroke(strokeSubtle, lineWidth: 1))
+            }
         }
     }
 

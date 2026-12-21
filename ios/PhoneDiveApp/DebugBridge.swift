@@ -54,7 +54,24 @@ final class DebugBridge {
                 let c = agent.controller
                 agent.appendLog("debug: state phase=\(agent.phase) status=\(agent.statusText) session=\(agent.sessionActive) " +
                     "tunnel=\(c.tunnelText) paired=\(!c.devices.isEmpty) connected=\(c.hasSession) ready=\(c.isReady) " +
-                    "frames=\(c.receivedFrames) error=\(c.lastError ?? "-")")
+                    "transport=\(c.lastTransportMode) frames=\(c.receivedFrames) apps=\(c.launcher.installedApps().count) error=\(c.lastError ?? "-")")
+            case "probe-loopback":
+                let c = agent.controller
+                if let report = await c.probeLoopback() {
+                    agent.appendLog("debug: probe-loopback \(report.summaryLine)")
+                } else {
+                    agent.appendLog("debug: probe-loopback unavailable (controller not initialized)")
+                }
+            case "connect":
+                let ok = await agent.controller.connect()
+                let c = agent.controller
+                agent.appendLog("debug: connect ok=\(ok) transport=\(c.lastTransportMode) ready=\(c.isReady) frames=\(c.receivedFrames) launcher=\(c.launcher.isAvailable) error=\(c.lastError ?? "-")")
+            case "disconnect":
+                await agent.controller.disconnect()
+                agent.appendLog("debug: disconnected tunnel=\(agent.controller.tunnelText)")
+            case "stop-tunnel":
+                await agent.controller.stopTunnel()
+                agent.appendLog("debug: stopped-tunnel tunnel=\(agent.controller.tunnelText)")
             default:
                 agent.appendLog("debug: unknown command \(verb)")
             }
