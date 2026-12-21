@@ -11,7 +11,26 @@ let package = Package(
     targets: [
         .target(name: "CellUse"),
         .target(name: "CellUseTunnel"),
+        .target(
+            name: "PhoneDiveLogic",
+            path: "PhoneDiveApp",
+            exclude: [
+                "AppIntents.swift", "BackgroundKeepAlive.swift", "ChatGptAuth.swift",
+                "ContentView.swift", "DebugBridge.swift", "DiagnosticsLog.swift",
+                "GeminiLiveClient.swift", "LocalTools.swift", "MemoryStore.swift",
+                "OpenAIRealtimeClient.swift", "PairingSheet.swift", "PhoneController.swift",
+                "PhoneDiveAgent.swift", "PhoneDiveApp.swift", "PhoneDiveBridge.h",
+                "PhoneDivePrefs.swift", "Planners.swift", "Prompt.swift",
+                "VisionEngine.swift", "VoiceIO.swift"
+            ],
+            sources: ["Commands.swift", "Words.swift", "AppCatalog.swift"]
+        ),
         .testTarget(name: "CellUseTests", dependencies: ["CellUse"]),
-        .testTarget(name: "CellUseTunnelTests", dependencies: ["CellUseTunnel"])
+        .testTarget(name: "CellUseTunnelTests", dependencies: ["CellUseTunnel"]),
+        .testTarget(
+            name: "PhoneDiveLogicTests",
+            dependencies: ["PhoneDiveLogic"],
+            path: "Tests/PhoneDiveLogicTests"
+        )
     ]
 )

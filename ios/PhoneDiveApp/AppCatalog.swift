@@ -1,5 +1,7 @@
 import Foundation
+#if canImport(UIKit)
 import UIKit
+#endif
 
 /// Comprehensive iOS app catalog (50+ Apple & 3rd-party apps with Arabic & English aliases)
 /// + direct AppService launcher via Rust FFI + bilingual instant Teleportation engine.
@@ -608,6 +610,7 @@ enum AppCatalog {
     }
 }
 
+#if canImport(UIKit)
 /// Calls our upgraded Rust `phonedive_launch_bundle` & `phonedive_installed_apps_copy` FFI over the active paired AppService channel.
 @MainActor
 final class PairedLauncher {
@@ -918,3 +921,4 @@ enum Teleport {
         }
     }
 }
+#endif

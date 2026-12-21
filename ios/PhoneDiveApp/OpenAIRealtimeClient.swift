@@ -157,7 +157,8 @@ final class OpenAIRealtimeClient: LiveSessionClient {
     private var queuedToolCalls: [ToolCallItem] = []
     private var isProcessingToolQueue = false
     private var loopGuard = LoopProgressGuard(maxNoOpRepeats: 2)
-    private var lastSettledObservation: (hash: UInt64, obs: ScreenObservation)?
+    private var screenSeq = 0
+    private var lastSettledObservation: (hash: UInt64, obs: ScreenObservation, screenID: Int)?
 
     private var userTurn = ""
     private var agentTurn = ""
@@ -379,6 +380,7 @@ final class OpenAIRealtimeClient: LiveSessionClient {
         modelBusy = false
         pendingMessages.removeAll()
         queuedToolCalls.removeAll()
+        lastSettledObservation = nil
         receiveTask?.cancel(); receiveTask = nil
         ws?.cancel(with: .normalClosure, reason: nil)
         ws = nil
@@ -749,8 +751,9 @@ final class OpenAIRealtimeClient: LiveSessionClient {
                     })
                     _ = await pushScreenNow(cgImage: frame.image, visualHash: hash)
                     if let obs {
-                        if let hash { lastSettledObservation = (hash, obs) }
-                        resultText = "Screen \(obs.width)x\(obs.height) (\(obs.appHint))\n\(obs.describe())"
+                        screenSeq += 1
+                        lastSettledObservation = (hash ?? 0, obs, screenSeq)
+                        resultText = "[Screen #\(screenSeq)] Screen \(obs.width)x\(obs.height) (\(obs.appHint))\n\(obs.describe())"
                     } else {
                         resultText = "Screen not available (connect Phone Control first)."
                     }
@@ -815,6 +818,24 @@ final class OpenAIRealtimeClient: LiveSessionClient {
         return .typeOrKey
     }
 
+    private func staleRefReason(for cmd: Cmd, liveObs: ScreenObservation?, liveHash: UInt64) -> String? {
+        let refs = [cmd.ref, cmd.ref2].compactMap { $0 }
+        guard !refs.isEmpty else { return nil }
+        guard let cached = lastSettledObservation else {
+            return "no screen element table was read yet (refused #\(refs[0]))"
+        }
+        if liveHash != 0 && cached.hash == liveHash { return nil }
+        if let liveObs {
+            let allStillMatch = refs.allSatisfy { r in
+                guard let a = cached.obs.element(r), let b = liveObs.element(r) else { return false }
+                return Words.norm(a.label) == Words.norm(b.label)
+                    && hypot(Double(a.gridX - b.gridX), Double(a.gridY - b.gridY)) <= 45.0
+            }
+            if allStillMatch { return nil }
+        }
+        return "screen changed since Screen #\(cached.screenID); element #\(refs[0]) is stale"
+    }
+
     private func runLiveCommands(_ raw: String) async -> String {
         let tTotal0 = CFAbsoluteTimeGetCurrent()
         let lines = raw.split(separator: "\n").map(String.init)
@@ -864,6 +885,17 @@ final class OpenAIRealtimeClient: LiveSessionClient {
             beforeObs = nil
         }
 
+        if let first = parsedCmds.first, let reason = staleRefReason(for: first, liveObs: beforeObs, liveHash: beforeHash) {
+            if let frame = beforeFrame {
+                _ = await pushScreenNow(cgImage: frame.image, visualHash: beforeHash)
+            }
+            if let beforeObs {
+                screenSeq += 1
+                lastSettledObservation = (beforeHash, beforeObs, screenSeq)
+            }
+            return "STALE SCREEN: \(reason). Nothing ran. Use the fresh [Screen #\(screenSeq)] table below:\n\(beforeObs?.describe().prefix(2200) ?? "")"
+        }
+
         var logs = parseErrors
         var changedScreen = false
         var dominantAction: ScreenSettleTracker.ActionKind = .typeOrKey
@@ -888,9 +920,14 @@ final class OpenAIRealtimeClient: LiveSessionClient {
             }
             if idx + 1 < parsedCmds.count && out.ok {
                 let nextCmd = parsedCmds[idx + 1]
-                if Self.actionKind(for: cmd) == .appLaunch {
-                    if let midSettle = await controller.waitUntilSettled(before: stepBeforeSample, action: .appLaunch) {
+                if cmd.screenChanging {
+                    let midSettle = await controller.waitUntilSettled(before: stepBeforeSample, action: Self.actionKind(for: cmd))
+                    if let midSettle {
                         currentObs = await controller.observe(frame: midSettle.frame, includeImage: false, annotateSoM: false)
+                        if midSettle.didChange && (nextCmd.ref != nil || nextCmd.ref2 != nil) {
+                            logs.append("stopped batch before \(nextCmd.raw): screen changed after \(cmd.raw), so old #N IDs are stale")
+                            break
+                        }
                     }
                 } else if cmd.verb == "tap" && nextCmd.verb == "tap" {
                     try? await Task.sleep(for: .milliseconds(80))
@@ -918,8 +955,9 @@ final class OpenAIRealtimeClient: LiveSessionClient {
         if let frame = finalFrame {
             pushStats = await pushScreenNow(cgImage: frame.image, visualHash: afterHash)
         }
-        if let afterObs, afterHash != 0 {
-            lastSettledObservation = (afterHash, afterObs)
+        if let afterObs {
+            screenSeq += 1
+            lastSettledObservation = (afterHash, afterObs, screenSeq)
         }
 
         var guardTag = "allow"
@@ -947,7 +985,7 @@ final class OpenAIRealtimeClient: LiveSessionClient {
         } else {
             didChange ? "screen updated" : "no visual change"
         }
-        return "Executed:\n\(logs.joined(separator: "\n"))\nVisual: \(didChange ? "changed" : "unchanged") (\(reasonStr), \(settleMs)ms) | Text diff: \(diff)\(guardNote)\n\(afterObs?.describe().prefix(2200) ?? "")"
+        return "[Screen #\(screenSeq)] Executed:\n\(logs.joined(separator: "\n"))\nVisual: \(didChange ? "changed" : "unchanged") (\(reasonStr), \(settleMs)ms) | Text diff: \(diff)\(guardNote)\n\(afterObs?.describe().prefix(2200) ?? "")"
     }
 
     private func requestConfirmation(risk: String) async -> Bool {

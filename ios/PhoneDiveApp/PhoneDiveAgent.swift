@@ -355,9 +355,12 @@ final class PhoneDiveAgent {
         let task = AgentTask(text: text)
         var loopGuard = LoopProgressGuard(maxNoOpRepeats: 2)
         var turnNum = 0
+        let taskStartedAt = Date()
+        let maxTurns = 30
+        let maxTaskSeconds: TimeInterval = 15 * 60
         appendLog("task [\(planner.name)]: \(text)")
 
-        while !Task.isCancelled {
+        while !Task.isCancelled && turnNum < maxTurns && Date().timeIntervalSince(taskStartedAt) < maxTaskSeconds {
             turnNum += 1
             setPhase(.thinking, status: "Thinking (\(turnNum))…")
             let beforeSample = controller.currentViewportSample()
@@ -468,6 +471,11 @@ final class PhoneDiveAgent {
                     }
                 }
             }
+        }
+        if !Task.isCancelled && (turnNum >= maxTurns || Date().timeIntervalSince(taskStartedAt) >= maxTaskSeconds) {
+            appendLog("task stopped: reached limit (\(turnNum) turns, \(Int(Date().timeIntervalSince(taskStartedAt)))s)")
+            await planner.end(taskID: task.id)
+            setPhase(.idle, status: "Stopped (turn limit)")
         }
 
         await planner.end(taskID: task.id)

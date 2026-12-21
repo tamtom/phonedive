@@ -155,6 +155,8 @@ class OpenAIRealtimeClient(
 
     private var lastFrameAt = 0L
     private var lastFrameFingerprint = 0
+    private var screenSeq = 0
+    private var lastObservedTree: Observation? = null
 
     @Volatile override var micStreaming = false
         private set
@@ -321,6 +323,7 @@ class OpenAIRealtimeClient(
         sessionReady = false
         userSpeaking = false
         modelBusy = false
+        lastObservedTree = null
         synchronized(pending) { pending.clear() }
         runCatching { ws?.close(1000, "idle") }
         ws = null
@@ -615,7 +618,8 @@ class OpenAIRealtimeClient(
                     "read_screen" -> {
                         val obs = svc.screen.tree()
                         pushScreenNow(force = true)
-                        "App: ${obs.app} (${obs.pkg}), keyboard=${obs.keyboard}\n${obs.describe()}"
+                        val sid = stampScreen(obs)
+                        "[Screen #$sid] App: ${obs.app} (${obs.pkg}), keyboard=${obs.keyboard}\n${obs.describe()}"
                     }
                     "list_apps" -> svc.apps.formatListResponse(args.optString("query"), limit = 25)
                     "device_info" -> LocalTools.deviceSummary(svc, svc.screen.tree().app)
@@ -650,52 +654,103 @@ class OpenAIRealtimeClient(
         }
     }
 
+    private fun stampScreen(obs: Observation): Int {
+        screenSeq++
+        lastObservedTree = obs
+        return screenSeq
+    }
+
+    private fun staleRefReason(cmd: Cmd, live: Observation): String? {
+        val refs = listOfNotNull(cmd.ref, cmd.ref2)
+        if (refs.isEmpty()) return null
+        val prev = lastObservedTree
+            ?: return "no screen element table was read yet (refused #${refs.first()})"
+        if (live.windowSerial == prev.windowSerial && live.fingerprint == prev.fingerprint) return null
+        if (live.pkg == prev.pkg) {
+            val allStillMatch = refs.all { r ->
+                val a = prev.element(r) ?: return@all false
+                val b = live.element(r) ?: return@all false
+                Words.norm(a.label) == Words.norm(b.label) &&
+                    kotlin.math.abs(a.bounds.centerX() - b.bounds.centerX()) <= 45 &&
+                    kotlin.math.abs(a.bounds.centerY() - b.bounds.centerY()) <= 45
+            }
+            if (allStillMatch) return null
+        }
+        return "screen changed since Screen #$screenSeq (${prev.app} -> ${live.app}); element #${refs.first()} is stale"
+    }
+
     private suspend fun runCommands(raw: String): String {
         val t0 = SystemClock.uptimeMillis()
-        val before = svc.screen.tree()
+        val parsed = ArrayList<Cmd>()
         val log = ArrayList<String>()
-        var ranValid = false
         for (line in raw.lines()) {
             val trimmed = line.trim()
             if (trimmed.isEmpty()) continue
             val cmd = Grammar.parse(trimmed)
             if (cmd == null) {
                 log += "$trimmed -> NOT RUN: invalid command syntax. Use valid grammar (e.g. open \"App\", tap #3, type \"text\", key clear, back, home)."
-                continue
+            } else {
+                parsed += cmd
             }
-            ranValid = true
+        }
+        if (parsed.isEmpty()) {
+            return "Nothing ran (invalid command syntax):\n${log.joinToString("\n")}"
+        }
+
+        val initialObs = svc.screen.tree()
+        staleRefReason(parsed.first(), initialObs)?.let { reason ->
+            pushScreenNow(force = true)
+            val sid = stampScreen(initialObs)
+            return "STALE SCREEN: $reason. Nothing ran. Use the fresh [Screen #$sid] table below:\n" +
+                "Current app: ${initialObs.app}\n${initialObs.describe().take(2400)}"
+        }
+
+        var currentObs = initialObs
+        for ((idx, cmd) in parsed.withIndex()) {
+            val stepSerial = currentObs.windowSerial
+            val stepFp = currentObs.fingerprint
+            var stepOk = true
             when (cmd.verb) {
-                "point" -> { svc.executor.target(cmd, before)?.let { (x, y) -> svc.overlay.mark(x, y, cmd.text) }; log += "${cmd.raw} -> shown" }
+                "point" -> { svc.executor.target(cmd, currentObs)?.let { (x, y) -> svc.overlay.mark(x, y, cmd.text) }; log += "${cmd.raw} -> shown" }
                 "arrow" -> {
-                    val a = cmd.ref?.let { before.element(it)?.bounds }
-                    val b = cmd.ref2?.let { before.element(it)?.bounds }
+                    val a = cmd.ref?.let { currentObs.element(it)?.bounds }
+                    val b = cmd.ref2?.let { currentObs.element(it)?.bounds }
                     if (a != null && b != null) svc.overlay.arrow(a.exactCenterX(), a.exactCenterY(), b.exactCenterX(), b.exactCenterY(), cmd.text)
                     log += "${cmd.raw} -> arrow drawn"
                 }
-                "box" -> { cmd.ref?.let { before.element(it)?.bounds }?.let { svc.overlay.box(it, cmd.text) }; log += "${cmd.raw} -> box drawn" }
+                "box" -> { cmd.ref?.let { currentObs.element(it)?.bounds }?.let { svc.overlay.box(it, cmd.text) }; log += "${cmd.raw} -> box drawn" }
                 "clear" -> { svc.overlay.clearMarks(); log += "cleared" }
                 else -> {
-                    val risk = Safety.risk(cmd, before, svc)
+                    val risk = Safety.risk(cmd, currentObs, svc)
                     if (risk != null && !confirmRisk(risk)) {
                         log += "${cmd.raw} -> THE USER DECLINED. Do not try this action again."
                         break
                     }
-                    val out = svc.executor.run(cmd, before)
+                    val out = svc.executor.run(cmd, currentObs)
+                    stepOk = out.ok
                     log += "${cmd.raw} -> ${out.note}"
                 }
             }
-        }
-        if (!ranValid) {
-            return "Nothing ran (invalid command syntax):\n${log.joinToString("\n")}"
+            if (idx + 1 < parsed.size && stepOk && cmd.verb in Cmd.SCREEN_CHANGING) {
+                svc.awaitIdle(quietMs = 180, maxMs = 1000)
+                currentObs = svc.screen.tree()
+                val nextCmd = parsed[idx + 1]
+                val mutated = currentObs.windowSerial != stepSerial || currentObs.fingerprint != stepFp
+                if (mutated && (nextCmd.ref != null || nextCmd.ref2 != null)) {
+                    log += "stopped batch before ${nextCmd.raw}: screen changed after ${cmd.raw}, so old #N IDs are stale"
+                    break
+                }
+            }
         }
         val tAct = SystemClock.uptimeMillis()
         svc.awaitIdle(quietMs = 200, maxMs = 1100)
         val tSettle = SystemClock.uptimeMillis()
         val after = svc.screen.tree()
         val bytes = pushScreenNow(force = true)
+        val sid = stampScreen(after)
         val tEnd = SystemClock.uptimeMillis()
         L.i(TAG, "BENCH[oai-rt]: cmd=\"${raw.replace('\n', ';').take(80)}\" act_ms=${tAct - t0} settle_ms=${tSettle - tAct} frame_ms=${tEnd - tSettle} total_ms=${tEnd - t0} kb=${"%.1f".format(bytes / 1024.0)}")
-        return "Executed:\n${log.joinToString("\n")}\nScreen diff: ${Observation.diff(before, after)}\n" +
+        return "[Screen #$sid] Executed:\n${log.joinToString("\n")}\nScreen diff: ${Observation.diff(initialObs, after)}\n" +
             "Current app: ${after.app}\n${after.describe().take(2400)}"
     }
 

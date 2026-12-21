@@ -56,7 +56,8 @@ final class GeminiLiveClient: LiveSessionClient {
     private var queuedToolCalls: [(tc: [String: Any], sock: Int)] = []
     private var isProcessingToolQueue = false
     private var loopGuard = LoopProgressGuard(maxNoOpRepeats: 2)
-    private var lastSettledObservation: (hash: UInt64, obs: ScreenObservation)?
+    private var screenSeq = 0
+    private var lastSettledObservation: (hash: UInt64, obs: ScreenObservation, screenID: Int)?
 
     private var userTurn = ""
     private var agentTurn = ""
@@ -273,6 +274,7 @@ final class GeminiLiveClient: LiveSessionClient {
         modelBusy = false
         pendingMessages.removeAll()
         queuedToolCalls.removeAll()
+        lastSettledObservation = nil
         cancelledToolCallIDs.removeAll()
         activeToolCallID = nil
         receiveTask?.cancel(); receiveTask = nil
@@ -711,9 +713,10 @@ final class GeminiLiveClient: LiveSessionClient {
                         let ocrMs = Int(round((CFAbsoluteTimeGetCurrent() - tOcr) * 1000.0))
                         let push = await pushScreenNow(cgImage: frame.image, visualHash: hash)
                         if let obs {
-                            if let hash { lastSettledObservation = (hash, obs) }
+                            screenSeq += 1
+                            lastSettledObservation = (hash ?? 0, obs, screenSeq)
                             onLog?("BENCH: cmd=\"read_screen\" hid_ms=0 settle_ms=0 first_delta_ms=- reason=read frames=0 ocr_ms=\(ocrMs) enc_ms=\(push.encodeMs) ws_ms=\(push.wsMs) total_ms=\(ocrMs + push.encodeMs + push.wsMs) kb=\(String(format: "%.1f", Double(push.bytes) / 1024.0)) changed=false guard=allow")
-                            resultText = "Screen \(obs.width)x\(obs.height) (\(obs.appHint))\n\(obs.describe())"
+                            resultText = "[Screen #\(screenSeq)] Screen \(obs.width)x\(obs.height) (\(obs.appHint))\n\(obs.describe())"
                         } else {
                             resultText = "Screen not available (connect Phone Control first)."
                         }
@@ -775,6 +778,24 @@ final class GeminiLiveClient: LiveSessionClient {
         return .typeOrKey
     }
 
+    private func staleRefReason(for cmd: Cmd, liveObs: ScreenObservation?, liveHash: UInt64) -> String? {
+        let refs = [cmd.ref, cmd.ref2].compactMap { $0 }
+        guard !refs.isEmpty else { return nil }
+        guard let cached = lastSettledObservation else {
+            return "no screen element table was read yet (refused #\(refs[0]))"
+        }
+        if liveHash != 0 && cached.hash == liveHash { return nil }
+        if let liveObs {
+            let allStillMatch = refs.allSatisfy { r in
+                guard let a = cached.obs.element(r), let b = liveObs.element(r) else { return false }
+                return Words.norm(a.label) == Words.norm(b.label)
+                    && hypot(Double(a.gridX - b.gridX), Double(a.gridY - b.gridY)) <= 45.0
+            }
+            if allStillMatch { return nil }
+        }
+        return "screen changed since Screen #\(cached.screenID); element #\(refs[0]) is stale"
+    }
+
     private func runLiveCommands(_ raw: String, callID: String = "") async -> String {
         let tTotal0 = CFAbsoluteTimeGetCurrent()
         let lines = raw.split(separator: "\n").map(String.init)
@@ -832,6 +853,18 @@ final class GeminiLiveClient: LiveSessionClient {
             beforeObs = nil
         }
 
+        // Reject stale `#N` actions when the screen changed since the last OCR table sent to the model.
+        if let first = parsedCmds.first, let reason = staleRefReason(for: first, liveObs: beforeObs, liveHash: beforeHash) {
+            if let frame = beforeFrame {
+                _ = await pushScreenNow(cgImage: frame.image, visualHash: beforeHash)
+            }
+            if let beforeObs {
+                screenSeq += 1
+                lastSettledObservation = (beforeHash, beforeObs, screenSeq)
+            }
+            return "STALE SCREEN: \(reason). Nothing ran. Use the fresh [Screen #\(screenSeq)] table below:\n\(beforeObs?.describe().prefix(2200) ?? "")"
+        }
+
         var logs = parseErrors
         var changedScreen = false
         var dominantAction: ScreenSettleTracker.ActionKind = .typeOrKey
@@ -858,14 +891,18 @@ final class GeminiLiveClient: LiveSessionClient {
                 changedScreen = true
                 dominantAction = Self.mergeActionKind(dominantAction, Self.actionKind(for: cmd))
             }
-            // Multi-line batch pacing: if another command follows a screen-changing step (e.g. open -> tap),
-            // wait for visual settle and refresh OCR before running the next line; if two consecutive taps,
-            // leave a minimal 80 ms touch gap so iOS does not coalesce them into a double-tap.
+            // Multi-line batch pacing: after any screen-changing step, wait for visual settle and refresh OCR;
+            // stop the batch immediately if the next command relies on stale `#N` element IDs!
             if idx + 1 < parsedCmds.count && out.ok {
                 let nextCmd = parsedCmds[idx + 1]
-                if Self.actionKind(for: cmd) == .appLaunch {
-                    if let midSettle = await controller.waitUntilSettled(before: stepBeforeSample, action: .appLaunch) {
+                if cmd.screenChanging {
+                    let midSettle = await controller.waitUntilSettled(before: stepBeforeSample, action: Self.actionKind(for: cmd))
+                    if let midSettle {
                         currentObs = await controller.observe(frame: midSettle.frame, includeImage: false, annotateSoM: false)
+                        if midSettle.didChange && (nextCmd.ref != nil || nextCmd.ref2 != nil) {
+                            logs.append("stopped batch before \(nextCmd.raw): screen changed after \(cmd.raw), so old #N IDs are stale")
+                            break
+                        }
                     }
                 } else if cmd.verb == "tap" && nextCmd.verb == "tap" {
                     try? await Task.sleep(for: .milliseconds(80))
@@ -901,8 +938,9 @@ final class GeminiLiveClient: LiveSessionClient {
         if let frame = finalFrame {
             pushStats = await pushScreenNow(cgImage: frame.image, visualHash: afterHash)
         }
-        if let afterObs, afterHash != 0 {
-            lastSettledObservation = (afterHash, afterObs)
+        if let afterObs {
+            screenSeq += 1
+            lastSettledObservation = (afterHash, afterObs, screenSeq)
         }
 
         // Record visual progress & detect stagnation or oscillation.
@@ -940,7 +978,7 @@ final class GeminiLiveClient: LiveSessionClient {
         } else {
             diff = didChange ? "screen updated" : "no visual change"
         }
-        return "Executed:\n\(logs.joined(separator: "\n"))\nVisual: \(didChange ? "changed" : "unchanged") (\(reasonStr), \(settleMs)ms) | Text diff: \(diff)\(guardNote)\n\(afterObs?.describe().prefix(2200) ?? "")"
+        return "[Screen #\(screenSeq)] Executed:\n\(logs.joined(separator: "\n"))\nVisual: \(didChange ? "changed" : "unchanged") (\(reasonStr), \(settleMs)ms) | Text diff: \(diff)\(guardNote)\n\(afterObs?.describe().prefix(2200) ?? "")"
     }
 
     private func requestConfirmation(risk: String) async -> Bool {
