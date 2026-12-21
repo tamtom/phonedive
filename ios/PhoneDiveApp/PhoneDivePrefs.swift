@@ -103,6 +103,30 @@ public enum LanguageMode: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
+public enum ThinkingMode: String, CaseIterable, Identifiable, Sendable {
+    case auto = "auto"
+    case off = "off"
+    case low = "low"
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .auto: return "Adaptive"
+        case .off: return "Off (Fastest)"
+        case .low: return "Always Low"
+        }
+    }
+
+    public var hint: String {
+        switch self {
+        case .auto: return "0-thinking speed on routine taps; auto-enables light reasoning when stuck, sparse, or multi-step."
+        case .off: return "Thinking always disabled for minimum latency on every turn."
+        case .low: return "Light reasoning enabled on every turn (slightly slower, smarter on complex screens)."
+        }
+    }
+}
+
 public enum SttEngine: String, CaseIterable, Identifiable, Sendable {
     case gemini = "gemini"
     case apple = "apple"
@@ -144,6 +168,10 @@ final class PhoneDivePrefs {
     }
     var openaiVoice: String {
         didSet { defaults.set(openaiVoice, forKey: "openai_voice") }
+    }
+    /// Adaptive reasoning mode for turn-based planners (DeepSeek, Gemini Flash, ChatGPT): `.auto`, `.off`, `.low`.
+    var thinkingMode: ThinkingMode {
+        didSet { defaults.set(thinkingMode.rawValue, forKey: "thinking_mode") }
     }
     /// Screenshot mode for turn-based providers: "auto" (OCR-first, image only when sparse/stuck/visual), "always", or "never".
     var screenshotsMode: String {
@@ -307,6 +335,7 @@ final class PhoneDivePrefs {
             self.openaiRealtimeModel = m
         }
         self.openaiVoice = d.string(forKey: "openai_voice") ?? "alloy"
+        self.thinkingMode = ThinkingMode(rawValue: d.string(forKey: "thinking_mode") ?? "auto") ?? .auto
         self.screenshotsMode = d.string(forKey: "screenshots_mode") ?? "auto"
         // "gpt-5.4" was the old default, and it is not in the ChatGPT model list.
         let savedModel = d.string(forKey: "chatgpt_model")

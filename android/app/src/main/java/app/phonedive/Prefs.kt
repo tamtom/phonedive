@@ -71,6 +71,8 @@ class Prefs(context: Context) {
     }
     var chatGptModelsCache: String get() = str("chatgpt_models_cache", ""); set(v) = put("chatgpt_models_cache", v)
     var deepseekModel: String get() = str("deepseek_model", "deepseek-flash"); set(v) = put("deepseek_model", v)
+    /** Adaptive reasoning mode for turn-based planners (DeepSeek, Gemini Flash, ChatGPT): "auto" | "off" | "low". */
+    var thinkingMode: String get() = str("thinking_mode", "auto"); set(v) = put("thinking_mode", v)
     var claudeModel: String get() = str("claude_model", "sonnet"); set(v) = put("claude_model", v)
     var claudeEffort: String get() = str("claude_effort", "low"); set(v) = put("claude_effort", v)
     var bridgeUrl: String get() = str("bridge_url", "http://127.0.0.1:8765"); set(v) = put("bridge_url", v)

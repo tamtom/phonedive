@@ -464,3 +464,46 @@ public enum ModelPrompts {
         }
     }
 }
+
+/// Pure, testable Adaptive Thinking policy for turn-based planners (DeepSeek, Gemini Flash, ChatGPT).
+/// Keeps normal single-step taps at ~250-500ms (0 thinking) and automatically engages light reasoning
+/// when a screen is sparse/icon-only, a previous action failed or made no progress, or a task goes deep.
+public enum AdaptiveThinking {
+    private static let failureHints = [
+        "not found", "failed", "could not", "refused", "skipped", "invalid", "nothing was typed", "no text field"
+    ]
+
+    public static func shouldThink(
+        mode: String,
+        turnNumber: Int,
+        stuckCount: Int,
+        elementCount: Int,
+        lastLog: String?
+    ) -> Bool {
+        switch mode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "off":
+            return false
+        case "low", "on":
+            return true
+        default: // "auto" (Adaptive)
+            if stuckCount > 0 { return true }
+            if turnNumber >= 4 { return true }
+            if elementCount < 6 { return true }
+            if let last = lastLog?.lowercased(), failureHints.contains(where: { last.contains($0) }) {
+                return true
+            }
+            return false
+        }
+    }
+
+    /// Escalates ChatGPT `none`/`minimal` effort to `low` on tricky turns while preserving `low`/`medium`/`high`.
+    public static func effectiveChatGptEffort(baseEffort: String, thinking: Bool) -> String {
+        guard thinking else { return baseEffort }
+        switch baseEffort.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "none", "minimal":
+            return "low"
+        default:
+            return baseEffort
+        }
+    }
+}

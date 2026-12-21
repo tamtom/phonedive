@@ -507,6 +507,7 @@ struct ContentView: View {
                 Text(authStatus).font(.caption2).foregroundStyle(textMuted)
             }
             chatGptPickers
+            thinkingPicker
 
         case .deepseek:
             secureField("DeepSeek API Key", text: $agent.prefs.deepseekKey)
@@ -517,10 +518,12 @@ struct ContentView: View {
                     }
                 }
             }
+            thinkingPicker
 
         case .geminiFlash:
             secureField("Gemini API Key (AI Studio)", text: $agent.prefs.geminiKey)
             plainField("Model", text: $agent.prefs.geminiFlashModel)
+            thinkingPicker
 
         case .claude:
             plainField("Bridge URL (e.g. http://192.168.1.10:8765)", text: $agent.prefs.bridgeUrl)
@@ -531,6 +534,20 @@ struct ContentView: View {
                     }
                 }
             }
+        }
+    }
+
+    private var thinkingPicker: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Thinking").font(.caption.weight(.semibold)).foregroundStyle(textPrimary)
+            HStack(spacing: 8) {
+                ForEach(ThinkingMode.allCases) { mode in
+                    chipButton(mode.title, selected: agent.prefs.thinkingMode == mode) {
+                        agent.prefs.thinkingMode = mode
+                    }
+                }
+            }
+            Text(agent.prefs.thinkingMode.hint).font(.caption2).foregroundStyle(textMuted)
         }
     }
 

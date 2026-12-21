@@ -451,6 +451,7 @@ class MainActivity : Activity() {
                 }
                 providerConfig.addView(btn, lp(bottom = 8))
                 addChatGptModelPickers()
+                addThinkingPicker()
             }
             "gemini_live", "gemini_flash" -> {
                 if (prefs.provider == "gemini_live") {
@@ -478,6 +479,7 @@ class MainActivity : Activity() {
                         Toast.makeText(this, "Gemini key saved", Toast.LENGTH_SHORT).show()
                     }
                 })
+                if (prefs.provider == "gemini_flash") addThinkingPicker()
             }
             "deepseek" -> {
                 val key = cleanInput(if (prefs.deepseekKey != null) "Key saved · paste to update" else "DeepSeek key (sk-…)", "", secret = true)
@@ -487,6 +489,7 @@ class MainActivity : Activity() {
                         Toast.makeText(this, "DeepSeek key saved", Toast.LENGTH_SHORT).show()
                     }
                 })
+                addThinkingPicker()
             }
             "claude" -> {
                 val m = cleanInput("Model (sonnet)", prefs.claudeModel)
@@ -653,6 +656,24 @@ class MainActivity : Activity() {
     }
 
     /** The ChatGPT model and reasoning pickers. The list comes from the signed-in account. */
+    private fun addThinkingPicker() {
+        providerConfig.addView(rowLabel("Thinking"), lp(top = 10, bottom = 6))
+        val bar = segmentedContainer()
+        val options = listOf("auto" to "Adaptive", "off" to "Off", "low" to "Always Low")
+        for ((value, label) in options) {
+            bar.addView(segmentBtn(label, prefs.thinkingMode == value) {
+                prefs.thinkingMode = value
+                renderProviders()
+            })
+        }
+        providerConfig.addView(bar, lp(bottom = 4))
+        providerConfig.addView(mutedText(when (prefs.thinkingMode) {
+            "off" -> "Thinking always disabled for lowest latency on every turn."
+            "low" -> "Light reasoning enabled on every turn (slightly slower, smarter on complex screens)."
+            else -> "0-thinking speed on routine taps; auto-enables light reasoning when stuck, sparse, or multi-step."
+        }), lp(bottom = 6))
+    }
+
     private fun addChatGptModelPickers() {
         val models = prefs.chatGptModels
         val model = prefs.chatGptModel

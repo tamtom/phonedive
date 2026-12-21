@@ -389,8 +389,24 @@ final class PhoneDiveAgent {
             }
 
             let note = memory.noteFor(appName: obs.appHint)
+            let useThinking = AdaptiveThinking.shouldThink(
+                mode: prefs.thinkingMode.rawValue,
+                turnNumber: turnNum,
+                stuckCount: task.stuck,
+                elementCount: obs.elements.count,
+                lastLog: task.log.last
+            )
+            if useThinking {
+                appendLog("turn \(turnNum): adaptive thinking=on (stuck=\(task.stuck), elems=\(obs.elements.count))")
+            }
             let promptText = Prompt.turn(task: task, obs: obs, turnNumber: turnNum, appNote: note)
-            let turn = PlannerTurn(taskID: task.id, system: Prompt.systemPrompt(for: prefs.provider, languageMode: prefs.languageMode), text: promptText, imageBase64: obs.imageBase64)
+            let turn = PlannerTurn(
+                taskID: task.id,
+                system: Prompt.systemPrompt(for: prefs.provider, languageMode: prefs.languageMode),
+                text: promptText,
+                imageBase64: obs.imageBase64,
+                thinking: useThinking
+            )
 
             let splitter = LineSplitter()
             @MainActor final class TurnProgress {

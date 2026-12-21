@@ -457,3 +457,43 @@ object ModelPrompts {
         else -> "- LANGUAGE (NO MIXING): Match the primary language of the user's current request strictly. Arabic requests with English app names stay 100% Arabic; English requests stay 100% English. Never mix languages in one reply."
     }
 }
+
+/**
+ * Pure, testable Adaptive Thinking policy for turn-based planners (DeepSeek, Gemini Flash, ChatGPT).
+ * Keeps routine taps at ~250-500ms (0 thinking) and automatically engages light reasoning
+ * when a screen is sparse/icon-only, a prior action failed or made no progress, or a task goes deep.
+ */
+object AdaptiveThinking {
+    private val failureHints = listOf(
+        "not found", "failed", "could not", "refused", "skipped", "invalid", "nothing was typed", "no text field"
+    )
+
+    fun shouldThink(
+        mode: String,
+        turnNumber: Int,
+        stuckCount: Int,
+        elementCount: Int,
+        lastLog: String?,
+    ): Boolean = when (mode.trim().lowercase()) {
+        "off" -> false
+        "low", "on" -> true
+        else -> { // "auto" (Adaptive)
+            if (stuckCount > 0) true
+            else if (turnNumber >= 4) true
+            else if (elementCount < 6) true
+            else {
+                val last = lastLog?.lowercase().orEmpty()
+                last.isNotEmpty() && failureHints.any { it in last }
+            }
+        }
+    }
+
+    /** Escalates ChatGPT `none`/`minimal` effort to `low` on tricky turns while preserving `low`/`medium`/`high`. */
+    fun effectiveChatGptEffort(baseEffort: String, thinking: Boolean): String {
+        if (!thinking) return baseEffort
+        return when (baseEffort.trim().lowercase()) {
+            "none", "minimal" -> "low"
+            else -> baseEffort
+        }
+    }
+}

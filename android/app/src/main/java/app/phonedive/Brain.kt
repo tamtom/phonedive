@@ -12,7 +12,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import kotlin.coroutines.coroutineContext
 
-class Turn(val task: String, val system: String, val text: String, val image: String?)
+class Turn(val task: String, val system: String, val text: String, val image: String?, val thinking: Boolean = false)
 
 class PlannerError(message: String) : Exception(message)
 
@@ -53,6 +53,13 @@ class ChatGptPlanner(
         turn.image?.let {
             content.put(JSONObject().put("type", "input_image").put("image_url", "data:image/jpeg;base64,$it"))
         }
+        val turnEffort = AdaptiveThinking.effectiveChatGptEffort(effort, turn.thinking)
+        val baseCap = when (turnEffort) {
+            "none", "minimal", "low" -> 2000
+            "medium" -> 6000
+            "high" -> 12000
+            else -> 24000
+        }
         val body = JSONObject()
             .put("model", model)
             .put("store", false)
@@ -60,15 +67,10 @@ class ChatGptPlanner(
             .put("instructions", turn.system)
             .put("input", JSONArray().put(JSONObject().put("role", "user").put("content", content)))
             // Reasoning tokens count against max_output_tokens, so a deeper level needs a larger cap.
-            .put("max_output_tokens", when (effort) {
-                "none", "minimal", "low" -> 2000
-                "medium" -> 6000
-                "high" -> 12000
-                else -> 24000
-            })
+            .put("max_output_tokens", if (turn.thinking) maxOf(baseCap, 2400) else baseCap)
             .apply {
                 if (model.startsWith("gpt-5") || model.startsWith("gpt-6") || model.startsWith("o")) {
-                    put("reasoning", JSONObject().put("effort", effort))
+                    put("reasoning", JSONObject().put("effort", turnEffort))
                 }
             }
             .toString()
@@ -116,12 +118,14 @@ class DeepSeekPlanner(private val key: String, private val model: String) : Plan
     override val name = "deepseek:$model"
 
     override suspend fun stream(turn: Turn, onText: (String) -> Unit) {
+        val wantImage = turn.image != null && model !in textOnlyModels
         try {
-            streamOnce(turn, includeImage = turn.image != null, onText = onText)
+            streamOnce(turn, includeImage = wantImage, onText = onText)
         } catch (e: PlannerError) {
             val msg = e.message.orEmpty().lowercase()
-            if (turn.image != null && (msg.contains("image_url") || msg.contains("unknown variant") || msg.contains("vision") || msg.contains("http 400"))) {
-                // DeepSeek text-only endpoints reject multimodal image_url blocks: transparently fall back to OCR text!
+            if (wantImage && (msg.contains("image_url") || msg.contains("unknown variant") || msg.contains("vision") || msg.contains("http 400"))) {
+                // Remember text-only endpoint so subsequent turns skip the wasted 400 retry.
+                textOnlyModels.add(model)
                 streamOnce(turn, includeImage = false, onText = onText)
             } else throw e
         }
@@ -136,8 +140,11 @@ class DeepSeekPlanner(private val key: String, private val model: String) : Plan
             turn.text
         }
         val body = JSONObject()
-            .put("model", model).put("stream", true).put("max_tokens", 700).put("temperature", 0.15)
-            .put("thinking", JSONObject().put("type", "disabled"))
+            .put("model", model)
+            .put("stream", true)
+            .put("max_tokens", if (turn.thinking) 2200 else 700)
+            .put("thinking", JSONObject().put("type", if (turn.thinking) "enabled" else "disabled"))
+            .apply { if (!turn.thinking) put("temperature", 0.15) }
             .put("messages", JSONArray()
                 .put(JSONObject().put("role", "system").put("content", turn.system))
                 .put(JSONObject().put("role", "user").put("content", userContent)))
@@ -169,6 +176,10 @@ class DeepSeekPlanner(private val key: String, private val model: String) : Plan
             }
         }
     }
+
+    private companion object {
+        val textOnlyModels: MutableSet<String> = java.util.Collections.synchronizedSet(HashSet())
+    }
 }
 
 /**
@@ -182,13 +193,15 @@ class GeminiFlashPlanner(private val key: String, private val model: String) : P
         turn.image?.let {
             parts.put(JSONObject().put("inline_data", JSONObject().put("mime_type", "image/jpeg").put("data", it)))
         }
+        val thinkingCfg = JSONObject().put("thinkingBudget", if (turn.thinking) 512 else 0)
+        if (turn.thinking) thinkingCfg.put("includeThoughts", false)
         val body = JSONObject()
             .put("system_instruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", turn.system))))
             .put("contents", JSONArray().put(JSONObject().put("role", "user").put("parts", parts)))
             .put("generationConfig", JSONObject()
                 .put("temperature", 0.15)
-                .put("maxOutputTokens", 700)
-                .put("thinkingConfig", JSONObject().put("thinkingBudget", 0)))
+                .put("maxOutputTokens", if (turn.thinking) 1600 else 700)
+                .put("thinkingConfig", thinkingCfg))
             .toString()
 
         val url = "https://generativelanguage.googleapis.com/v1beta/models/$model:streamGenerateContent?alt=sse&key=$key"
@@ -214,7 +227,10 @@ class GeminiFlashPlanner(private val key: String, private val model: String) : P
                     val partsArr = JSONObject(data).getJSONArray("candidates").getJSONObject(0)
                         .getJSONObject("content").getJSONArray("parts")
                     buildString {
-                        for (i in 0 until partsArr.length()) append(partsArr.getJSONObject(i).optString("text"))
+                        for (i in 0 until partsArr.length()) {
+                            val p = partsArr.getJSONObject(i)
+                            if (!p.optBoolean("thought", false)) append(p.optString("text"))
+                        }
                     }
                 }.getOrNull()
                 if (!text.isNullOrEmpty()) onText(text)

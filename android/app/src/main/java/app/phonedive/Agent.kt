@@ -639,15 +639,22 @@ class Agent(private val svc: AgentService) {
         if (obs == null) obs = look(task, n)
         task.lookNext = false
         val appNote = svc.memory.noteFor(obs.pkg, obs.app)
+        val useThinking = AdaptiveThinking.shouldThink(
+            mode = prefs.thinkingMode,
+            turnNumber = n,
+            stuckCount = task.stuck,
+            elementCount = obs.labelled,
+            lastLog = task.log.lastOrNull(),
+        )
         val tLook = SystemClock.uptimeMillis()
-        log("turn $n: looked in ${tLook - t0} ms (${obs.elements.size} elems, img=${obs.image != null}, som=${obs.somAnnotated})")
+        log("turn $n: looked in ${tLook - t0} ms (${obs.elements.size} elems, img=${obs.image != null}, som=${obs.somAnnotated}, thinking=$useThinking)")
 
         val lines = Channel<String>(Channel.UNLIMITED)
         var tFirstText = 0L
         val producer = launch(Dispatchers.IO) {
             val splitter = LineSplitter()
             try {
-                p.stream(Turn(task.id, Prompt.systemPrompt(prefs.provider, prefs.languageMode), Prompt.turn(task, obs, n, appNote), obs.image)) { chunk ->
+                p.stream(Turn(task.id, Prompt.systemPrompt(prefs.provider, prefs.languageMode), Prompt.turn(task, obs, n, appNote), obs.image, thinking = useThinking)) { chunk ->
                     if (tFirstText == 0L) tFirstText = SystemClock.uptimeMillis()
                     splitter.feed(chunk).forEach { lines.trySend(it) }
                 }

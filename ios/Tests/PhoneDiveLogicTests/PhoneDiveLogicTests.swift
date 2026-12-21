@@ -184,4 +184,28 @@ struct ModelPromptsTests {
         }
         #expect(checked >= 15)
     }
+
+    @Test("AdaptiveThinking keeps routine turns fast and escalates stuck, sparse, failed, or deep turns")
+    func adaptiveThinkingPolicy() {
+        // Routine turn: off for ~300ms TTFT
+        #expect(!AdaptiveThinking.shouldThink(mode: "auto", turnNumber: 1, stuckCount: 0, elementCount: 14, lastLog: nil))
+        #expect(!AdaptiveThinking.shouldThink(mode: "auto", turnNumber: 3, stuckCount: 0, elementCount: 8, lastLog: "open \"Almosafer\" -> opened"))
+
+        // Escalations in auto mode
+        #expect(AdaptiveThinking.shouldThink(mode: "auto", turnNumber: 2, stuckCount: 1, elementCount: 12, lastLog: nil))
+        #expect(AdaptiveThinking.shouldThink(mode: "auto", turnNumber: 4, stuckCount: 0, elementCount: 12, lastLog: nil))
+        #expect(AdaptiveThinking.shouldThink(mode: "auto", turnNumber: 1, stuckCount: 0, elementCount: 3, lastLog: nil))
+        #expect(AdaptiveThinking.shouldThink(mode: "auto", turnNumber: 2, stuckCount: 0, elementCount: 12, lastLog: "tap #5 -> element #5 not found"))
+
+        // Explicit overrides
+        #expect(!AdaptiveThinking.shouldThink(mode: "off", turnNumber: 10, stuckCount: 3, elementCount: 0, lastLog: "failed"))
+        #expect(AdaptiveThinking.shouldThink(mode: "low", turnNumber: 1, stuckCount: 0, elementCount: 30, lastLog: nil))
+
+        // ChatGPT effort escalation never downgrades higher user choices
+        #expect(AdaptiveThinking.effectiveChatGptEffort(baseEffort: "none", thinking: false) == "none")
+        #expect(AdaptiveThinking.effectiveChatGptEffort(baseEffort: "none", thinking: true) == "low")
+        #expect(AdaptiveThinking.effectiveChatGptEffort(baseEffort: "minimal", thinking: true) == "low")
+        #expect(AdaptiveThinking.effectiveChatGptEffort(baseEffort: "medium", thinking: true) == "medium")
+        #expect(AdaptiveThinking.effectiveChatGptEffort(baseEffort: "high", thinking: true) == "high")
+    }
 }

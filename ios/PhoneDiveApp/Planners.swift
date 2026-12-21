@@ -5,6 +5,15 @@ struct PlannerTurn: Sendable {
     let system: String
     let text: String
     let imageBase64: String?
+    let thinking: Bool
+
+    init(taskID: String, system: String, text: String, imageBase64: String?, thinking: Bool = false) {
+        self.taskID = taskID
+        self.system = system
+        self.text = text
+        self.imageBase64 = imageBase64
+        self.thinking = thinking
+    }
 }
 
 struct PlannerError: LocalizedError, Sendable {
@@ -66,6 +75,8 @@ struct ChatGptPlanner: Planner {
         if let img = turn.imageBase64 {
             content.append(["type": "input_image", "image_url": "data:image/jpeg;base64,\(img)"])
         }
+        let turnEffort = AdaptiveThinking.effectiveChatGptEffort(baseEffort: effort, thinking: turn.thinking)
+        let cap = max(Self.outputCap(turnEffort), turn.thinking ? 2400 : 0)
         var body: [String: Any] = [
             "model": model,
             "store": false,
@@ -73,10 +84,10 @@ struct ChatGptPlanner: Planner {
             "instructions": turn.system,
             "input": [["role": "user", "content": content]],
             // Reasoning tokens count against max_output_tokens, so a deeper level needs a larger cap.
-            "max_output_tokens": Self.outputCap(effort)
+            "max_output_tokens": cap
         ]
         if model.hasPrefix("gpt-5") || model.hasPrefix("gpt-6") || model.hasPrefix("o") {
-            body["reasoning"] = ["effort": effort]
+            body["reasoning"] = ["effort": turnEffort]
         }
 
         var req = URLRequest(url: URL(string: "https://api.openai.com/v1/responses")!)
@@ -112,21 +123,39 @@ struct ChatGptPlanner: Planner {
 
 // MARK: - 2. DeepSeek Planner (`deepseek-flash` / `deepseek-chat`)
 
+private final class DeepSeekVisionCache: @unchecked Sendable {
+    static let shared = DeepSeekVisionCache()
+    private let lock = NSLock()
+    private var textOnlyModels: Set<String> = []
+
+    func isTextOnly(_ model: String) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return textOnlyModels.contains(model)
+    }
+
+    func markTextOnly(_ model: String) {
+        lock.lock(); defer { lock.unlock() }
+        textOnlyModels.insert(model)
+    }
+}
+
 struct DeepSeekPlanner: Planner {
     let apiKey: String
     let model: String
     var name: String { "deepseek:\(model)" }
 
     func stream(turn: PlannerTurn, onText: @escaping @MainActor @Sendable (String) async -> Void) async throws {
+        let wantImage = turn.imageBase64 != nil && !DeepSeekVisionCache.shared.isTextOnly(model)
         do {
-            try await streamOnce(turn: turn, includeImage: turn.imageBase64 != nil, onText: onText)
-        } catch let err as PlannerError where turn.imageBase64 != nil && (
+            try await streamOnce(turn: turn, includeImage: wantImage, onText: onText)
+        } catch let err as PlannerError where wantImage && (
             err.message.lowercased().contains("image_url")
                 || err.message.lowercased().contains("unknown variant")
                 || err.message.lowercased().contains("vision")
                 || err.message.contains("HTTP 400")
         ) {
-            // DeepSeek text-only endpoints reject multimodal image_url blocks: transparently fall back to OCR text!
+            // Remember text-only endpoint so subsequent turns never waste a 400 retry.
+            DeepSeekVisionCache.shared.markTextOnly(model)
             try await streamOnce(turn: turn, includeImage: false, onText: onText)
         }
     }
@@ -145,17 +174,19 @@ struct DeepSeekPlanner: Planner {
         } else {
             userContent = turn.text
         }
-        let body: [String: Any] = [
+        var body: [String: Any] = [
             "model": model,
             "stream": true,
-            "max_tokens": 700,
-            "temperature": 0.15,
-            "thinking": ["type": "disabled"],
+            "max_tokens": turn.thinking ? 2200 : 700,
+            "thinking": ["type": turn.thinking ? "enabled" : "disabled"],
             "messages": [
                 ["role": "system", "content": turn.system],
                 ["role": "user", "content": userContent]
             ]
         ]
+        if !turn.thinking {
+            body["temperature"] = 0.15
+        }
 
         var req = URLRequest(url: URL(string: "https://api.deepseek.com/chat/completions")!)
         req.httpMethod = "POST"
@@ -197,13 +228,16 @@ struct GeminiFlashPlanner: Planner {
         if let img = turn.imageBase64 {
             parts.append(["inline_data": ["mime_type": "image/jpeg", "data": img]])
         }
+        let thinkingConfig: [String: Any] = turn.thinking
+            ? ["thinkingBudget": 512, "includeThoughts": false]
+            : ["thinkingBudget": 0]
         let body: [String: Any] = [
             "system_instruction": ["parts": [["text": turn.system]]],
             "contents": [["role": "user", "parts": parts]],
             "generationConfig": [
                 "temperature": 0.15,
-                "maxOutputTokens": 700,
-                "thinkingConfig": ["thinkingBudget": 0]
+                "maxOutputTokens": turn.thinking ? 1600 : 700,
+                "thinkingConfig": thinkingConfig
             ]
         ]
 
@@ -230,7 +264,10 @@ struct GeminiFlashPlanner: Planner {
                   let candidates = obj["candidates"] as? [[String: Any]],
                   let content = candidates.first?["content"] as? [String: Any],
                   let respParts = content["parts"] as? [[String: Any]] else { continue }
-            let text = respParts.compactMap { $0["text"] as? String }.joined()
+            let text = respParts
+                .filter { ($0["thought"] as? Bool) != true }
+                .compactMap { $0["text"] as? String }
+                .joined()
             if !text.isEmpty { await onText(text) }
         }
     }

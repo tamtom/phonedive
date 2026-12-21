@@ -92,4 +92,28 @@ class ModelPromptsTest {
         }
         assertTrue("Expected at least 15 example command lines, got $checked", checked >= 15)
     }
+
+    @Test
+    fun adaptiveThinkingKeepsRoutineTurnsFastAndEscalatesTrickyTurns() {
+        // Routine turn: off for fast TTFT
+        assertFalse(AdaptiveThinking.shouldThink("auto", turnNumber = 1, stuckCount = 0, elementCount = 14, lastLog = null))
+        assertFalse(AdaptiveThinking.shouldThink("auto", turnNumber = 3, stuckCount = 0, elementCount = 8, lastLog = """open "Almosafer" -> opened"""))
+
+        // Escalations in auto mode
+        assertTrue(AdaptiveThinking.shouldThink("auto", turnNumber = 2, stuckCount = 1, elementCount = 12, lastLog = null))
+        assertTrue(AdaptiveThinking.shouldThink("auto", turnNumber = 4, stuckCount = 0, elementCount = 12, lastLog = null))
+        assertTrue(AdaptiveThinking.shouldThink("auto", turnNumber = 1, stuckCount = 0, elementCount = 3, lastLog = null))
+        assertTrue(AdaptiveThinking.shouldThink("auto", turnNumber = 2, stuckCount = 0, elementCount = 12, lastLog = "tap #5 -> element #5 not found"))
+
+        // Explicit overrides
+        assertFalse(AdaptiveThinking.shouldThink("off", turnNumber = 10, stuckCount = 3, elementCount = 0, lastLog = "failed"))
+        assertTrue(AdaptiveThinking.shouldThink("low", turnNumber = 1, stuckCount = 0, elementCount = 30, lastLog = null))
+
+        // ChatGPT effort escalation never downgrades higher user choices
+        assertEquals("none", AdaptiveThinking.effectiveChatGptEffort("none", thinking = false))
+        assertEquals("low", AdaptiveThinking.effectiveChatGptEffort("none", thinking = true))
+        assertEquals("low", AdaptiveThinking.effectiveChatGptEffort("minimal", thinking = true))
+        assertEquals("medium", AdaptiveThinking.effectiveChatGptEffort("medium", thinking = true))
+        assertEquals("high", AdaptiveThinking.effectiveChatGptEffort("high", thinking = true))
+    }
 }
