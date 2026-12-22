@@ -1,7 +1,6 @@
 <div align="center">
-  <img src="docs/assets/phonedive-icon.png" alt="PhoneDive Icon" width="120" height="120" />
-  <h1>PhoneDive</h1>
-  <p><strong>Free, open-source Skydive alternative for Android &amp; iOS (iPhone) — real-time voice, vision, and on-device AI control with zero provider lock-in.</strong></p>
+  <img src="docs/assets/phonedive-banner.png" alt="PhoneDive — Free Open-Source Skydive for Android & iOS" width="100%" />
+  <br /><br />
   <p>
     <a href="https://github.com/tamtom/phonedive/releases/latest"><img src="https://img.shields.io/badge/Download-Latest%20APK-3DDC84?style=for-the-badge&logo=android&logoColor=white" alt="Download Latest APK" /></a>
     <a href="https://github.com/tamtom/phonedive/actions/workflows/build-apk.yml"><img src="https://img.shields.io/github/actions/workflow/status/tamtom/phonedive/build-apk.yml?branch=main&label=Android%20Build&style=for-the-badge" alt="Android Build Status" /></a>
