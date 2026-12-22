@@ -18,6 +18,7 @@
     <key>CFBundleURLName</key><string>$(PRODUCT_BUNDLE_IDENTIFIER).url</string>
     <key>CFBundleURLSchemes</key><array><string>phonedive</string></array>
   </dict></array>
+  <key>ITSAppUsesNonExemptEncryption</key><false/>
   <key>UIBackgroundModes</key>
   <array>
     <string>audio</string>
@@ -26,6 +27,7 @@
   <key>BGTaskSchedulerPermittedIdentifiers</key>
   <array>
     <string>$(PRODUCT_BUNDLE_IDENTIFIER).session</string>
+    <string>$(PRODUCT_BUNDLE_IDENTIFIER).pair.*</string>
   </array>
   <key>NSMicrophoneUsageDescription</key><string>PhoneDive listens to your voice commands and conversations when you start a session.</string>
   <key>NSSpeechRecognitionUsageDescription</key><string>PhoneDive uses on-device speech recognition as an offline fallback when no Gemini key or network is available.</string>

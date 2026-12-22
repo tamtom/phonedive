@@ -35,7 +35,7 @@ struct Cmd: Equatable, Sendable {
     var screenChanging: Bool { Self.screenChangingVerbs.contains(verb) }
 
     static let mutatingVerbs: Set<String> = [
-        "tap", "long", "double", "drag", "swipe", "scroll", "scroll_until",
+        "tap", "long", "double", "drag", "swipe", "scroll", "scroll_until", "pinch",
         "type", "replace", "type_enter", "search", "appsearch", "key", "enter", "hide_keyboard",
         "back", "home", "recents", "spotlight", "notifications", "quicksettings",
         "open", "settings", "maps", "navigate", "yt", "appstore", "playstore",
@@ -43,7 +43,7 @@ struct Cmd: Equatable, Sendable {
     ]
 
     static let screenChangingVerbs: Set<String> = [
-        "tap", "long", "double", "drag", "scroll_until", "type_enter", "search", "appsearch",
+        "tap", "long", "double", "drag", "pinch", "scroll_until", "type_enter", "search", "appsearch",
         "enter", "hide_keyboard", "back", "home", "recents", "spotlight",
         "notifications", "quicksettings", "open", "settings", "maps", "navigate", "yt",
         "appstore", "playstore", "websearch", "whatsapp", "sms", "mail", "call", "shortcut", "timer", "alarm", "url"
@@ -55,7 +55,7 @@ enum Grammar {
         "click": "tap", "press": "tap", "touch": "tap", "select": "tap",
         "longpress": "long", "long_press": "long", "hold": "long",
         "doubletap": "double", "double_tap": "double",
-        "fling": "swipe", "write": "type", "input": "type",
+        "fling": "swipe", "zoom": "pinch", "write": "type", "input": "type",
         "submit_text": "type_enter", "type_submit": "type_enter",
         "clear_type": "replace", "rewrite": "replace",
         "scrolluntil": "scroll_until", "find": "scroll_until",
@@ -201,6 +201,10 @@ enum Grammar {
             guard quotes.isEmpty && nums.isEmpty && words.count <= 1 else { return nil }
             let dir = words.first?.text.lowercased() ?? "down"
             return ["down", "up", "left", "right"].contains(dir) ? Cmd(verb: verb, ref: ref, word: dir, raw: s) : nil
+        case "pinch":
+            guard quotes.isEmpty && (nums.isEmpty || nums.count == 2) && words.count <= 1 else { return nil }
+            let mode = words.first?.text.lowercased() ?? "out"
+            return ["in", "out"].contains(mode) ? Cmd(verb: verb, nums: nums, word: mode, raw: s) : nil
         case "scroll_until":
             let dirs: Set<String> = ["down", "up", "left", "right"]
             let dirTokens = words.filter { dirs.contains($0.text.lowercased()) }

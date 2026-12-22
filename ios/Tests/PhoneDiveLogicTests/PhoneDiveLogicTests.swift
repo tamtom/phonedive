@@ -36,6 +36,10 @@ struct CommandGrammarTests {
         #expect(Grammar.parse("rewrite \"Fixed\" #3")?.verb == "replace")
         #expect(Grammar.parse("email \"a@b.com\" \"Subj\"")?.verb == "mail")
         #expect(Grammar.parse("back")?.verb == "back")
+        #expect(Grammar.parse("pinch in")?.verb == "pinch")
+        #expect(Grammar.parse("pinch in")?.word == "in")
+        #expect(Grammar.parse("pinch 400 500 out")?.nums == [400, 500])
+        #expect(Grammar.parse("zoom out")?.verb == "pinch")
     }
 
     @Test("Rejects natural-language prose and trailing garbage")
@@ -486,5 +490,69 @@ struct FailoverRunnerTests {
         #expect(FailoverRunner.order(count: 3, start: 1) == [1, 2, 0])
         #expect(FailoverRunner.order(count: 3, start: 9) == [2, 0, 1])
         #expect(FailoverRunner.order(count: 0, start: 0).isEmpty)
+    }
+}
+
+@Suite("PhoneDive Dynamic Port Discovery, VPN Probe & Fault Codes")
+struct LoopbackAndFaultTests {
+    @Test("Orders lo0 ports first, then boot-cached, then 49152, then other hints without duplicates or lockdown")
+    func portOrdering() {
+        #expect(LoopbackPortFinder.valid(49152))
+        #expect(LoopbackPortFinder.valid(58104))
+        #expect(!LoopbackPortFinder.valid(49151))
+        #expect(!LoopbackPortFinder.valid(62078))
+
+        let hints = LoopbackPortFinder.Hints(
+            adverts: [
+                .init(port: 54000, local: false),
+                .init(port: 58104, local: true),
+                .init(port: 62078, local: true),
+                .init(port: 49152, local: false),
+            ],
+            denied: false
+        )
+        let ordered = LoopbackPortFinder.order(hints, remembered: 51234)
+        #expect(ordered == [58104, 51234, 49152, 54000])
+    }
+
+    @Test("Remembered port expires when boot time changes")
+    func rememberedPortRespectsBootTime() {
+        let suiteName = "phonedive.test.\(UUID().uuidString)"
+        let store = UserDefaults(suiteName: suiteName)!
+        defer { store.removePersistentDomain(forName: suiteName) }
+
+        LoopbackPortFinder.remember(58104, store: store, boot: 1_700_000_000)
+        #expect(LoopbackPortFinder.remembered(store: store, boot: 1_700_000_005) == 58104)
+        #expect(LoopbackPortFinder.remembered(store: store, boot: 1_700_005_000) == nil)
+    }
+
+    @Test("VPN loopback filter excludes CLAT 192.0.0.x and PhoneDive's own 10.7.0.2")
+    func otherVPNDetection() {
+        #expect(!UserVPNLoopbackProbe.isOtherVPN([192, 0, 0, 2]))
+        #expect(!UserVPNLoopbackProbe.isOtherVPN([10, 7, 0, 2]))
+        #expect(UserVPNLoopbackProbe.isOtherVPN([198, 18, 0, 1]))
+        #expect(UserVPNLoopbackProbe.isOtherVPN([100, 64, 1, 2]))
+    }
+
+    @Test("Diagnostic faults have unique stable PD codes and clean redacted reports")
+    func faultCodesAndReport() {
+        let all: [DiagnosticFault] = [
+            .localNetwork, .pairWiFi, .pairTimeout, .pairRejected, .vpnStart,
+            .cellularOnly, .controlsNotRunning, .proxyIntercept, .pairingStale,
+            .deviceLocked, .devModeOff, .ddiMissing, .ddiFailed, .busyController
+        ]
+        #expect(Set(all.map(\.code)).count == all.count)
+        let report = DiagnosticsReport.build(
+            fault: .proxyIntercept.traced("49 silent"),
+            routeMode: "PhoneDive Tunnel",
+            network: .wifi,
+            port: 58104,
+            devMode: true,
+            transport: "loopback-sweep:58104",
+            steps: ["0.1s connect-start", "1.2s proxy-intercept"]
+        )
+        #expect(report.contains("PD-32"))
+        #expect(report.contains("58104 (moved)"))
+        #expect(report.contains("Developer Mode: on"))
     }
 }

@@ -266,8 +266,10 @@ final class PhoneDiveAgent {
         lc.onNewUserTurn = { [weak self] in self?.beginIslandTask(userText: nil) }
         lc.onStep = { [weak self] raw in self?.noteStep(raw) }
         lc.onAgentTranscript = { [weak self] t in
-            self?.answerText = t
-            self?.setPhase(.answering, status: self?.loc("status.reply") ?? "", detail: t)
+            guard let self else { return }
+            self.answerText = t
+            ReplyInboxStore.shared.record(text: t, prompt: self.liveTranscript)
+            self.setPhase(.answering, status: self.loc("status.reply"), detail: t)
         }
         lc.onRms = { [weak self] r in self?.micLevel = r }
         lc.onMicSleep = { [weak self] in self?.setPhase(.idle, status: self?.loc("status.sleeping") ?? "") }
@@ -882,6 +884,7 @@ final class PhoneDiveAgent {
 
     func presentAnswer(_ text: String) {
         answerText = text
+        ReplyInboxStore.shared.record(text: text, prompt: liveTranscript.isEmpty ? nil : liveTranscript)
         setPhase(.answering, status: loc("status.answer"), detail: text)
         if prefs.ttsMode != .off {
             transcriber.setPaused(true)

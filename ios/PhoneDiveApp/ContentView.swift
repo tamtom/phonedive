@@ -9,6 +9,7 @@ struct ContentView: View {
     @FocusState private var commandFocused: Bool
     @State private var showPairingSheet = false
     @State private var showSettingsSheet = false
+    @State private var showReplyInbox = false
     @State private var showAdvanced = false
     @State private var showLogs = false
     @State private var authBusy = false
@@ -103,6 +104,9 @@ struct ContentView: View {
         }
         .sheet(isPresented: $showSettingsSheet) {
             settingsSheet
+        }
+        .sheet(isPresented: $showReplyInbox) {
+            ReplyInboxSheet(agent: agent)
         }
     }
 
@@ -568,6 +572,25 @@ struct ContentView: View {
                     .background(bgCard, in: Capsule())
                     .overlay(Capsule().stroke(strokeSubtle, lineWidth: 1))
                 }
+                Button {
+                    showReplyInbox = true
+                } label: {
+                    ZStack(alignment: .topTrailing) {
+                        Image(systemName: "bubble.left.and.bubble.right.fill")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(textPrimary)
+                            .frame(width: 34, height: 34)
+                            .background(bgCard, in: Circle())
+                            .overlay(Circle().stroke(strokeSubtle, lineWidth: 1))
+                        if !ReplyInboxStore.shared.items.isEmpty {
+                            Circle()
+                                .fill(accentCyan)
+                                .frame(width: 8, height: 8)
+                                .offset(x: 1, y: -1)
+                        }
+                    }
+                }
+                .accessibilityLabel(t("inbox.title"))
                 Button {
                     showSettingsSheet = true
                 } label: {

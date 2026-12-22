@@ -7,20 +7,27 @@ import Foundation
 import ImageIO
 import PhoneProbeCore
 
-/// Direct local-loopback connector (`10.7.0.1:49152`) that skips Wi-Fi mDNS / Bonjour
-/// resolution while keeping full cryptographic Pair Verify + TLS-PSK + CoreDevice RSD.
-///
-/// Why this exists:
-/// `DeviceHubClient.live` refuses to connect until Bonjour discovers `_remotepairing._tcp`
-/// on `local.`, even though `RoutedNativeClient` rewrites every TCP packet to `10.7.0.1:49152`
-/// through our embedded `NEPacketTunnelProvider` loopback `utun`. By constructing the
-/// `NativeRemoteSessionRequest` directly from the saved Keychain `TargetPairingRecord` and
-/// `LoopbackAuthTag`, PhoneDive connects in ~0.5–1.5s without waiting 25s for Bonjour — and
-/// works whenever iOS `remoted` answers on the loopback tunnel.
+enum LoopbackDiscoveryError: Error, Equatable, Sendable {
+    case proxyIntercept
+    case localNetworkDenied
+    case cellularOnly
+    case noServiceFound(triedPorts: Int)
+}
+
+/// Direct local-loopback connector (`10.7.0.1:<discovered-port>`) that resolves this phone's
+/// `_remotepairing._tcp` port dynamically (Bonjour `lo0` -> boot-cached port -> 49152 -> bounded
+/// high-port TCP sweep) while keeping full cryptographic Pair Verify + TLS-PSK + CoreDevice RSD.
 enum DirectLoopbackConnector {
+    struct ConnectOutcome: Sendable {
+        let session: DeviceSession
+        let port: UInt16
+        let swept: Bool
+    }
+
     struct ProbeReport: Sendable {
         let interfacesSummary: String
         let routeStatus: String
+        let discoveredPort: UInt16
         let tcpReachable: Bool
         let tcpErrno: Int32
         let tcpMs: Int
@@ -29,7 +36,7 @@ enum DirectLoopbackConnector {
         let pairVerifyMs: Int
 
         var summaryLine: String {
-            "ifaces=[\(interfacesSummary)] route=\(routeStatus) " +
+            "port=\(discoveredPort) ifaces=[\(interfacesSummary)] route=\(routeStatus) " +
             "tcp=\(tcpReachable ? "ok" : "err(\(tcpErrno):\(String(cString: strerror(tcpErrno))))")(\(tcpMs)ms) " +
             "pairVerify=\(pairVerifyOK ? "ok" : pairVerifyDetail)(\(pairVerifyMs)ms)"
         }
@@ -38,7 +45,8 @@ enum DirectLoopbackConnector {
     static func buildRequest(
         persistence: PairingPersistenceClient,
         route: ConnectionRoute,
-        deviceID: DeviceID? = nil
+        deviceID: DeviceID? = nil,
+        port: UInt16 = LoopbackPortFinder.usual
     ) async throws -> (request: NativeRemoteSessionRequest, record: TargetPairingRecord) {
         let records = try await persistence.pairingRecords()
         let record: TargetPairingRecord?
@@ -78,7 +86,7 @@ enum DirectLoopbackConnector {
             family: .ipv4,
             address: Data(route.peerBytes),
             scopeID: 0,
-            port: route.port(advertised: 49152)
+            port: route.port(advertised: port)
         )
         let service = try NativeRemoteService(
             endpoint: endpoint,
@@ -94,12 +102,13 @@ enum DirectLoopbackConnector {
         return (request, target)
     }
 
-    /// Connects directly to `route.peerHost:49152` via `NativeSessionClient` without Bonjour.
+    /// Connects directly to `route.peerHost:<port>` via `NativeSessionClient`.
     static func connect(
         nativeSessions: NativeSessionClient,
         persistence: PairingPersistenceClient,
         route: ConnectionRoute,
-        deviceID: DeviceID? = nil
+        deviceID: DeviceID? = nil,
+        port: UInt16 = LoopbackPortFinder.usual
     ) async throws -> DeviceSession {
         guard nativeSessions.capabilities.contains(.requiredLiveControl) else {
             throw DeviceHubError.unsupportedProtocolVersion
@@ -107,7 +116,8 @@ enum DirectLoopbackConnector {
         let (request, record) = try await buildRequest(
             persistence: persistence,
             route: route,
-            deviceID: deviceID
+            deviceID: deviceID,
+            port: port
         )
         let nativeSession: NativeSession
         do {
@@ -138,8 +148,105 @@ enum DirectLoopbackConnector {
         return op.deviceSession
     }
 
+    /// Finds the active `_remotepairing._tcp` port on this iPhone (Bonjour `lo0` -> cached boot port ->
+    /// 49152 -> fast high-port TCP sweep) and opens a verified loopback session.
+    static func connectDiscoveringPort(
+        nativeSessions: NativeSessionClient,
+        persistence: PairingPersistenceClient,
+        route: ConnectionRoute,
+        deviceID: DeviceID? = nil,
+        hints: LoopbackPortFinder.Hints? = nil,
+        allowSweep: Bool = true,
+        onStatus: (@Sendable (String) -> Void)? = nil
+    ) async throws -> ConnectOutcome {
+        let resolvedHints: LoopbackPortFinder.Hints
+        if let hints {
+            resolvedHints = hints
+        } else {
+            resolvedHints = await LoopbackPortFinder.look(timeout: 1.2)
+        }
+        let candidates = LoopbackPortFinder.order(resolvedHints, remembered: LoopbackPortFinder.remembered())
+        var tried = Set<UInt16>()
+        var terminalError: Error?
+
+        for port in candidates {
+            tried.insert(port)
+            let tcp = await Task.detached(priority: .userInitiated) {
+                Self.probeTCP(host: route.peerHost, port: route.port(advertised: port), timeoutMs: 900)
+            }.value
+            guard tcp.ok else { continue }
+            do {
+                let session = try await connect(
+                    nativeSessions: nativeSessions,
+                    persistence: persistence,
+                    route: route,
+                    deviceID: deviceID,
+                    port: port
+                )
+                LoopbackPortFinder.remember(port)
+                return ConnectOutcome(session: session, port: port, swept: false)
+            } catch let e as DeviceHubError where isDefinitiveDeviceError(e) {
+                // We reached the real iOS pairing service on this port — don't sweep other ports!
+                LoopbackPortFinder.remember(port)
+                throw e
+            } catch {
+                terminalError = error
+            }
+        }
+
+        if allowSweep {
+            onStatus?(L10n.t("ctrl.sweeping_ports"))
+            let sweep = await LoopbackPortFinder.sweepTCP(
+                host: route.peerHost,
+                skipping: tried,
+                maxSeconds: 5.0
+            )
+            if sweep.proxyIntercept {
+                throw LoopbackDiscoveryError.proxyIntercept
+            }
+            for port in sweep.openPorts {
+                tried.insert(port)
+                do {
+                    let session = try await connect(
+                        nativeSessions: nativeSessions,
+                        persistence: persistence,
+                        route: route,
+                        deviceID: deviceID,
+                        port: port
+                    )
+                    LoopbackPortFinder.remember(port)
+                    return ConnectOutcome(session: session, port: port, swept: true)
+                } catch let e as DeviceHubError where isDefinitiveDeviceError(e) {
+                    LoopbackPortFinder.remember(port)
+                    throw e
+                } catch {
+                    terminalError = error
+                }
+            }
+        }
+
+        if let terminalError { throw terminalError }
+        if resolvedHints.denied { throw LoopbackDiscoveryError.localNetworkDenied }
+        let net = await NetworkKind.current()
+        if net == .cellular { throw LoopbackDiscoveryError.cellularOnly }
+        throw LoopbackDiscoveryError.noServiceFound(triedPorts: tried.count)
+    }
+
+    private static func isDefinitiveDeviceError(_ error: DeviceHubError) -> Bool {
+        switch error {
+        case .developerModeDisabled,
+             .developerImageUnavailable,
+             .developerImageIncompatible,
+             .peerAuthenticationFailed,
+             .needsPairing:
+            return true
+        default:
+            return false
+        }
+    }
+
     /// Runs an empirical diagnostic probe of active network interfaces, loopback route,
-    /// raw TCP `10.7.0.1:49152`, and cryptographic Pair Verify.
+    /// dynamic port discovery, raw TCP, and cryptographic Pair Verify.
     static func probe(
         nativeSessions: NativeSessionClient,
         persistence: PairingPersistenceClient,
@@ -148,11 +255,30 @@ enum DirectLoopbackConnector {
     ) async -> ProbeReport {
         let ifaces = activeIPv4InterfacesSummary()
         let routeStatus = VPNRouteCheck.status(for: route).rawValue
+        let hints = await LoopbackPortFinder.look(timeout: 1.2)
+        let candidates = LoopbackPortFinder.order(hints, remembered: LoopbackPortFinder.remembered())
+        var chosenPort = candidates.first ?? LoopbackPortFinder.usual
 
         let tcpStart = ContinuousClock.now
-        let tcpResult = await Task.detached(priority: .userInitiated) {
-            Self.probeTCP(host: route.peerHost, port: route.port(advertised: 49152), timeoutMs: 2500)
-        }.value
+        var tcpResult: (ok: Bool, err: Int32) = (false, ECONNREFUSED)
+        for p in candidates {
+            let res = await Task.detached(priority: .userInitiated) {
+                Self.probeTCP(host: route.peerHost, port: route.port(advertised: p), timeoutMs: 1200)
+            }.value
+            if res.ok {
+                chosenPort = p
+                tcpResult = res
+                break
+            }
+            tcpResult = res
+        }
+        if !tcpResult.ok {
+            let sweep = await LoopbackPortFinder.sweepTCP(host: route.peerHost, skipping: Set(candidates), maxSeconds: 4.0)
+            if let open = sweep.openPorts.first {
+                chosenPort = open
+                tcpResult = (true, 0)
+            }
+        }
         let tcpMs = Int(tcpStart.duration(to: .now).components.seconds * 1000) +
             Int(tcpStart.duration(to: .now).components.attoseconds / 1_000_000_000_000_000)
 
@@ -163,10 +289,12 @@ enum DirectLoopbackConnector {
             let (request, _) = try await buildRequest(
                 persistence: persistence,
                 route: route,
-                deviceID: deviceID
+                deviceID: deviceID,
+                port: chosenPort
             )
             try await nativeSessions.verifyRemotePairing(request)
             pvOK = true
+            LoopbackPortFinder.remember(chosenPort)
         } catch let failure as NativeSessionFailure {
             pvDetail = "\(failure.code)@\(failure.stage)"
         } catch {
@@ -178,6 +306,7 @@ enum DirectLoopbackConnector {
         return ProbeReport(
             interfacesSummary: ifaces,
             routeStatus: routeStatus,
+            discoveredPort: chosenPort,
             tcpReachable: tcpResult.ok,
             tcpErrno: tcpResult.err,
             tcpMs: tcpMs,

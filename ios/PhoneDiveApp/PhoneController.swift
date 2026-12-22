@@ -29,6 +29,91 @@ struct SettleResult: Sendable {
     let didChange: Bool
 }
 
+enum DDIPreparationStage: UInt8, Equatable, Sendable {
+    case connecting = 0, checking, download, verify, identifiers, signing, transfer, confirm, controls
+
+    var localizationKey: String {
+        switch self {
+        case .connecting: "ddi.stage.connecting"
+        case .checking: "ddi.stage.checking"
+        case .download: "ddi.stage.download"
+        case .verify: "ddi.stage.verify"
+        case .identifiers: "ddi.stage.identifiers"
+        case .signing: "ddi.stage.signing"
+        case .transfer: "ddi.stage.transfer"
+        case .confirm: "ddi.stage.confirm"
+        case .controls: "ddi.stage.controls"
+        }
+    }
+}
+
+/// Pure scroll-trajectory generator with zero-overshoot vertical deceleration braking.
+enum ScrollTrajectory {
+    struct Waypoint: Equatable, Sendable {
+        let x: Double
+        let y: Double
+        let delayMs: Int
+    }
+
+    static func build(
+        fromX: Double,
+        fromY: Double,
+        toX: Double,
+        toY: Double,
+        durationMs: Int,
+        holdEndMs: Int = 0
+    ) -> [Waypoint] {
+        let isVertical = abs(toY - fromY) > abs(toX - fromX)
+        let steps = max(6, min(18, durationMs / 24))
+        let stepDelay = max(12, durationMs / steps)
+        var out: [Waypoint] = []
+
+        if isVertical {
+            // Mirror Mobile Dive's empirically verified WebKit zero-overshoot profile:
+            // cubic deceleration to ~0.75% before target, 6 micro-steps @ 32ms, then 50ms rest before lift.
+            let deltaY = toY - fromY
+            let tailMagnitude = min(max(abs(deltaY) * 0.015, 6.0), 22.0)
+            let tail = deltaY >= 0 ? tailMagnitude : -tailMagnitude
+            let slowY = abs(deltaY) > tailMagnitude * 2 ? (toY - tail) : toY
+
+            for i in 1...steps {
+                let t = Double(i) / Double(steps)
+                let f = t + t * t - t * t * t
+                out.append(Waypoint(
+                    x: fromX + (toX - fromX) * f,
+                    y: fromY + (slowY - fromY) * f,
+                    delayMs: stepDelay
+                ))
+            }
+            if slowY != toY {
+                for j in 1...6 {
+                    let frac = Double(j) / 6.0
+                    out.append(Waypoint(
+                        x: toX,
+                        y: slowY + (toY - slowY) * frac,
+                        delayMs: 32
+                    ))
+                }
+            }
+            out.append(Waypoint(x: toX, y: toY, delayMs: max(50, holdEndMs)))
+        } else {
+            for i in 1...steps {
+                let t = Double(i) / Double(steps)
+                let f = t * (2.0 - t)
+                out.append(Waypoint(
+                    x: fromX + (toX - fromX) * f,
+                    y: fromY + (toY - fromY) * f,
+                    delayMs: stepDelay
+                ))
+            }
+            if holdEndMs > 0 {
+                out.append(Waypoint(x: toX, y: toY, delayMs: holdEndMs))
+            }
+        }
+        return out
+    }
+}
+
 /// Owns the embedded loopback VPN tunnel (`CellUseTunnel`), one-time Developer Mode pairing,
 /// `DeviceHubClient` session, live `RemoteDisplayFrame` stream, and HID + AppService execution.
 @MainActor
@@ -51,8 +136,13 @@ final class PhoneController {
     private(set) var receivedFrames = 0
     private(set) var activeAppHint = "iPhone"
     private(set) var lastError: String?
+    /// Structured diagnostic fault for actionable UI codes (`PD-10`...`PD-50`) and support reports.
+    private(set) var lastFault: DiagnosticFault?
     /// Stored copy of the tunnel status, so SwiftUI updates when it changes.
     private(set) var tunnelStatus: NEVPNStatus = .invalid
+    /// True when PhoneDive detected and reused the user's own VPN (e.g. Clash/sing-box/Surge/Shadowrocket)
+    /// that already reflects `10.7.0.1` to this iPhone.
+    private(set) var usingSharedVPN = false
     /// True when iOS has no VPN profile for PhoneDive. The next tunnel start then shows the system question.
     private(set) var tunnelProfileMissing = false
     private(set) var tunnelBusy = false
@@ -60,6 +150,13 @@ final class PhoneController {
     private(set) var pairingError: String?
     private(set) var justPaired: DeviceSummary?
     private(set) var lastTransportMode: String = ""
+    /// Last verified `_remotepairing._tcp` port used over loopback.
+    private(set) var discoveredPort: UInt16?
+    /// True when iOS reported a missing/unmounted Developer Disk Image so the UI offers 1-tap on-device preparation.
+    private(set) var needsDDIPreparation = false
+    private(set) var preparingDDI = false
+    private(set) var ddiStage: DDIPreparationStage = .connecting
+    private(set) var lastNetworkKind: NetworkKind = .unknown
 
     @ObservationIgnored var onNewFrame: ((RemoteDisplayFrame) -> Void)?
     @ObservationIgnored private var frameWaiters: [UUID: (RemoteDisplayFrame) -> Void] = [:]
@@ -71,24 +168,54 @@ final class PhoneController {
     @ObservationIgnored private var activeRoute: ConnectionRoute?
     @ObservationIgnored private var session: DeviceSession?
     @ObservationIgnored private let availability = AvailabilityObserver<[DeviceSummary]>()
+    @ObservationIgnored private let pairingBackground = PairingBackgroundTask()
     @ObservationIgnored private var pairingTask: Task<Void, Never>?
+    @ObservationIgnored private var ddiTask: Task<Void, Never>?
     @ObservationIgnored private var eventsTask: Task<Void, Never>?
     @ObservationIgnored private var framesTask: Task<Void, Never>?
     @ObservationIgnored private var routeDiagnostics: RouteDiagnostics?
     @ObservationIgnored private var bgTaskID: UIBackgroundTaskIdentifier = .invalid
     @ObservationIgnored private var lastDeviceIDKey = "phonedive.lastDeviceID"
     @ObservationIgnored private var vpnObserver: NSObjectProtocol?
+    @ObservationIgnored private var timelineEvents: [String] = []
 
-    var tunnelConnected: Bool { tunnelStatus == .connected }
+    var tunnelConnected: Bool { usingSharedVPN || tunnelStatus == .connected }
     var tunnelText: String {
+        if usingSharedVPN { return L10n.t("tunnel.shared_vpn") }
         switch tunnelStatus {
-        case .connected: L10n.t("tunnel.connected")
-        case .connecting, .reasserting: L10n.t("tunnel.connecting")
-        case .disconnecting: L10n.t("tunnel.stopping")
-        case .disconnected: L10n.t("tunnel.off")
-        case .invalid: L10n.t("tunnel.not_set_up")
-        @unknown default: L10n.t("tunnel.unknown")
+        case .connected: return L10n.t("tunnel.connected")
+        case .connecting, .reasserting: return L10n.t("tunnel.connecting")
+        case .disconnecting: return L10n.t("tunnel.stopping")
+        case .disconnected: return L10n.t("tunnel.off")
+        case .invalid: return L10n.t("tunnel.not_set_up")
+        @unknown default: return L10n.t("tunnel.unknown")
         }
+    }
+
+    private func recordTimeline(_ event: String) {
+        let sec = String(format: "%.1fs", ProcessInfo.processInfo.systemUptime.truncatingRemainder(dividingBy: 10_000))
+        timelineEvents.append("\(sec) \(event)")
+        if timelineEvents.count > 40 {
+            timelineEvents.removeFirst(timelineEvents.count - 40)
+        }
+    }
+
+    /// Generates a privacy-safe diagnostic report (fixed words + device model + iOS version + timing).
+    func buildDiagnosticReport() -> String {
+        DiagnosticsReport.build(
+            fault: lastFault,
+            routeMode: usingSharedVPN ? "your VPN (shared 10.7.0.1)" : "PhoneDive Tunnel (\(tunnelText))",
+            network: lastNetworkKind,
+            port: discoveredPort,
+            devMode: DeveloperModeProbe.enabled(),
+            transport: lastTransportMode,
+            steps: timelineEvents
+        )
+    }
+
+    /// Signals `BGContinuedProcessingTask` right before switching out to iOS Settings during pairing.
+    func preparePairingForSettings() {
+        pairingBackground.prepareForSettings()
     }
 
     /// Finds the iOS prompt "PhoneDive wants to open …" and taps its "Open" button.
@@ -195,10 +322,26 @@ final class PhoneController {
 
     func ensureTunnelUp() async {
         refreshTunnelStatus()
-        guard tunnel.status != .connected else { return }
+        if tunnel.status == .connected {
+            usingSharedVPN = false
+            return
+        }
         tunnelBusy = true
         defer { tunnelBusy = false; refreshTunnelStatus() }
+
+        // If the user already runs a VPN that reflects 10.7.0.1 back to this iPhone
+        // (Clash Mi/mihomo, sing-box, Surge, Shadowrocket), share it instead of replacing it!
+        if UserVPNLoopbackProbe.hasOtherVPN(), await UserVPNLoopbackProbe.returns() {
+            usingSharedVPN = true
+            tunnelProfileMissing = false
+            statusMessage = L10n.t("tunnel.shared_vpn")
+            recordTimeline("route=shared-vpn")
+            return
+        }
+        usingSharedVPN = false
+
         statusMessage = L10n.t("ctrl.tunnel_starting")
+        recordTimeline("tunnel-start")
         do {
             if tunnel.status != .connecting {
                 try await tunnel.connect(displayName: "PhoneDive Tunnel")
@@ -211,10 +354,13 @@ final class PhoneController {
             if tunnel.status == .connected {
                 statusMessage = L10n.t("ctrl.tunnel_connected")
                 tunnelProfileMissing = false
+                recordTimeline("tunnel-up")
             }
         } catch {
             lastError = error.localizedDescription
+            lastFault = DiagnosticFault.vpnStart.traced(error.localizedDescription)
             statusMessage = L10n.f("ctrl.tunnel_error", error.localizedDescription)
+            recordTimeline("tunnel-err")
         }
     }
 
@@ -267,20 +413,26 @@ final class PhoneController {
         advertising = false
         pairingCode = nil
         pairingError = nil
+        lastFault = nil
         justPaired = nil
         lastError = nil
         statusMessage = L10n.t("ctrl.preparing_code")
-        beginBackgroundLease()
-        // iOS suspends a background app after about 30 s. The user needs more time in Settings.
-        BackgroundKeepAlive.shared.acquire("pairing")
+        recordTimeline("pair-start")
+        // Official iOS 26/27 BGContinuedProcessingTask (with UIBackgroundTask fallback) keeps pairing alive in Settings.
+        pairingBackground.begin { [weak self] in
+            guard let self, self.pairing else { return }
+            self.pairingError = L10n.t("pair.err_timeout")
+            self.lastFault = .pairTimeout
+            self.cancelPairing()
+        }
 
         pairingTask = Task { [weak self] in
             guard let self else { return }
+            var pairedOK = false
             defer {
                 self.pairing = false
                 self.pairingCode = nil
-                self.endBackgroundLease()
-                BackgroundKeepAlive.shared.release("pairing")
+                self.pairingBackground.finish(success: pairedOK)
             }
             await self.prepare()
             self.startDiscovery()
@@ -300,6 +452,7 @@ final class PhoneController {
                     case .waitingForCodeEntry(let code):
                         let repeated = self.pairingCode == code.displayValue
                         self.pairingCode = code.displayValue
+                        self.pairingBackground.update(.codeShown)
                         self.statusMessage = L10n.f("pair.enter_code", code.displayValue)
                         if repeated {
                             let content = UNMutableNotificationContent()
@@ -310,14 +463,18 @@ final class PhoneController {
                         }
                     case .saving:
                         self.pairingCode = nil
+                        self.pairingBackground.update(.saving)
                         self.statusMessage = L10n.t("pair.saving")
                         authCenter.removeDeliveredNotifications(withIdentifiers: ["phonedive.pair"])
                     case .paired(let device):
+                        pairedOK = true
+                        self.pairingBackground.update(.done)
                         if !self.devices.contains(where: { $0.id == device.id }) {
                             self.devices.append(device)
                         }
                         UserDefaults.standard.set(device.id.rawValue, forKey: self.lastDeviceIDKey)
                         self.justPaired = device
+                        self.recordTimeline("pair-saved")
                         self.statusMessage = L10n.t("pair.paired_connecting")
                     }
                 }
@@ -330,13 +487,23 @@ final class PhoneController {
                 if !Task.isCancelled {
                     self.lastError = error.localizedDescription
                     self.pairingError = Self.friendlyPairingError(error)
+                    self.lastFault = Self.mapPairingFault(error)
                     self.statusMessage = self.pairingError ?? L10n.t("pair.failed")
+                    self.recordTimeline("pair-err")
                 }
             }
         }
     }
 
     static func friendlyConnectError(_ error: Error) -> String {
+        if let disc = error as? LoopbackDiscoveryError {
+            switch disc {
+            case .proxyIntercept: return L10n.t("fault.pd32.msg")
+            case .localNetworkDenied: return L10n.t("connect.local_network")
+            case .cellularOnly: return L10n.t("fault.pd30.msg")
+            case .noServiceFound: return L10n.t("fault.pd31.msg")
+            }
+        }
         guard let e = error as? DeviceHubError else { return L10n.f("connect.failed", error.localizedDescription) }
         switch e {
         case .deviceOffline, .connectionLost: return L10n.t("connect.lost")
@@ -348,6 +515,36 @@ final class PhoneController {
         case .developerImageUnavailable, .developerImageIncompatible: return L10n.t("connect.dev_image")
         default: return L10n.f("connect.failed_detail", "\(e)")
         }
+    }
+
+    static func mapConnectFault(_ error: Error) -> DiagnosticFault {
+        if let disc = error as? LoopbackDiscoveryError {
+            switch disc {
+            case .proxyIntercept: return .proxyIntercept
+            case .localNetworkDenied: return .localNetwork
+            case .cellularOnly: return .cellularOnly
+            case .noServiceFound(let n): return DiagnosticFault.controlsNotRunning.traced("tried \(n) ports")
+            }
+        }
+        if let e = error as? DeviceHubError {
+            switch e {
+            case .developerModeDisabled: return .devModeOff
+            case .developerImageUnavailable, .developerImageIncompatible: return .ddiMissing
+            case .peerAuthenticationFailed, .needsPairing, .corruptPairingRecord: return .pairingStale
+            case .localNetworkDenied: return .localNetwork
+            case .deviceLocked: return .deviceLocked
+            case .deviceBusy: return .busyController
+            default: return DiagnosticFault.controlsNotRunning.traced("\(e)")
+            }
+        }
+        return DiagnosticFault.controlsNotRunning.traced(error.localizedDescription)
+    }
+
+    private static func mapPairingFault(_ error: Error) -> DiagnosticFault {
+        let text = "\(error) \(error.localizedDescription)".lowercased()
+        if text.contains("timedout") || text.contains("timed out") { return .pairTimeout }
+        if text.contains("local") && text.contains("network") { return .localNetwork }
+        return DiagnosticFault.pairRejected.traced(error.localizedDescription)
     }
 
     private static func friendlyPairingError(_ error: Error) -> String {
@@ -363,7 +560,65 @@ final class PhoneController {
         pairingTask = nil
         pairing = false
         pairingCode = nil
-        BackgroundKeepAlive.shared.release("pairing")
+        pairingBackground.finish(success: false)
+    }
+
+    /// Downloads the pinned Xcode 27.3 Cryptex1 Developer Disk Image (~20.5 MB), personalizes it
+    /// with Apple's TSS server, installs it over the paired loopback connection, and connects.
+    func prepareDeveloperImage() async -> Bool {
+        guard !preparingDDI, let target = reachableDevice ?? devices.first else { return false }
+        preparingDDI = true
+        ddiStage = .connecting
+        lastError = nil
+        lastFault = nil
+        statusMessage = L10n.t(DDIPreparationStage.connecting.localizationKey)
+        recordTimeline("ddi-prepare-start")
+
+        let token = target.id.rawValue.withCString { skyphone_prepare_ddi($0) }
+        guard token != 0 else {
+            preparingDDI = false
+            lastFault = .ddiFailed
+            lastError = L10n.t("fault.pd42.msg")
+            return false
+        }
+        defer {
+            skyphone_finish_ddi(token)
+            preparingDDI = false
+        }
+
+        let armed = skyphone_arm_ddi(token)
+        guard armed else {
+            lastFault = .ddiFailed
+            lastError = L10n.t("fault.pd42.msg")
+            return false
+        }
+
+        let pollTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                let raw = skyphone_ddi_stage(token)
+                if let stage = DDIPreparationStage(rawValue: raw), let self, self.ddiStage != stage {
+                    self.ddiStage = stage
+                    self.statusMessage = L10n.t(stage.localizationKey)
+                    self.recordTimeline("ddi-\(stage)")
+                }
+                try? await Task.sleep(for: .milliseconds(250))
+            }
+        }
+        defer { pollTask.cancel() }
+
+        let ok = await connect(to: target)
+        if ok {
+            needsDDIPreparation = false
+            lastFault = nil
+            recordTimeline("ddi-ready")
+        } else {
+            var buf = [UInt8](repeating: 0, count: 512)
+            let n = skyphone_ddi_failure(token, &buf, buf.count)
+            let detail = n > 0 ? (String(bytes: buf.prefix(n), encoding: .utf8) ?? "") : ""
+            lastFault = DiagnosticFault.ddiFailed.traced(detail)
+            recordTimeline("ddi-failed")
+        }
+        return ok
     }
 
     func forgetAllPairings() async {
@@ -386,11 +641,30 @@ final class PhoneController {
         guard !connecting else { return false }
         connecting = true
         lastError = nil
+        lastFault = nil
+        needsDDIPreparation = false
+        recordTimeline("connect-start")
         BackgroundKeepAlive.shared.acquire("connect")
         defer { BackgroundKeepAlive.shared.release("connect") }
+
+        // Check Developer Mode early before burning time on sockets.
+        if DeveloperModeProbe.enabled() == false {
+            connecting = false
+            lastFault = .devModeOff
+            lastError = L10n.t("connect.dev_mode_off")
+            statusMessage = lastError!
+            recordTimeline("devmode-off")
+            return false
+        }
+
+        // Kick off lo0 Bonjour port lookup and network check concurrently with tunnel startup.
+        async let portHintsTask = LoopbackPortFinder.look(timeout: 1.2)
+        async let netKindTask = NetworkKind.current()
         await ensureTunnelUp()
         // Discovery ends when the tunnel or the network changes. Start it again if it stopped.
         startDiscovery()
+        let portHints = await portHintsTask
+        lastNetworkKind = await netKindTask
 
         guard !devices.isEmpty else {
             connecting = false
@@ -405,28 +679,52 @@ final class PhoneController {
                 ?? devices.first { $0.reachability == .reachable }
         }
 
-        // Fast Path 1: Direct local loopback (`10.7.0.1:49152`) without waiting 25s for Wi-Fi mDNS / Bonjour.
-        // Uses the exact same cryptographic Pair Verify + TLS-PSK + CoreDevice RSD stack.
+        // Fast Path 1: Dynamic loopback (`10.7.0.1:<discovered-port>`) via lo0 Bonjour -> cached -> 49152 -> sweep.
         if let nativeSessions, let pairingPersistence, let activeRoute, tunnelConnected, reachable() == nil {
             statusMessage = L10n.t("ctrl.connecting_direct")
             beginBackgroundLease()
             do {
-                let directSession = try await DirectLoopbackConnector.connect(
+                let outcome = try await DirectLoopbackConnector.connectDiscoveringPort(
                     nativeSessions: nativeSessions,
                     persistence: pairingPersistence,
                     route: activeRoute,
-                    deviceID: wanted
+                    deviceID: wanted,
+                    hints: portHints,
+                    allowSweep: true,
+                    onStatus: { [weak self] msg in
+                        Task { @MainActor in self?.statusMessage = msg }
+                    }
                 )
-                lastTransportMode = "loopback"
-                return await attachSession(directSession, name: directSession.device.name)
+                discoveredPort = outcome.port
+                lastTransportMode = outcome.swept ? "loopback-sweep:\(outcome.port)" : "loopback:\(outcome.port)"
+                recordTimeline("connected-\(lastTransportMode)")
+                return await attachSession(outcome.session, name: outcome.session.device.name)
+            } catch let e as DeviceHubError where e == .developerImageUnavailable || e == .developerImageIncompatible {
+                connecting = false
+                needsDDIPreparation = true
+                lastFault = .ddiMissing
+                lastError = Self.friendlyConnectError(e)
+                statusMessage = lastError!
+                recordTimeline("ddi-missing")
+                endBackgroundLease()
+                return false
+            } catch let e as LoopbackDiscoveryError where e == .proxyIntercept {
+                connecting = false
+                lastFault = .proxyIntercept
+                lastError = Self.friendlyConnectError(e)
+                statusMessage = lastError!
+                recordTimeline("proxy-intercept")
+                endBackgroundLease()
+                return false
             } catch {
-                NSLog("PhoneDive: direct loopback connect failed (\(error)), falling back to Bonjour")
+                NSLog("PhoneDive: dynamic loopback connect failed (\(error)), falling back to Bonjour")
+                recordTimeline("loopback-fallback")
             }
         }
 
-        // Fast Path 2 / Fallback: Bonjour discovery (bounded to 6s instead of 25s).
+        // Fast Path 2 / Fallback: Bonjour discovery (bounded to 5s).
         statusMessage = L10n.t("ctrl.looking")
-        let findDeadline = ContinuousClock.now.advanced(by: .seconds(6))
+        let findDeadline = ContinuousClock.now.advanced(by: .seconds(5))
         while reachable() == nil {
             if ContinuousClock.now > findDeadline { break }
             try? await Task.sleep(for: .milliseconds(200))
@@ -438,39 +736,57 @@ final class PhoneController {
             do {
                 let newSession = try await client.connect(target.id)
                 lastTransportMode = "bonjour"
+                recordTimeline("connected-bonjour")
                 return await attachSession(newSession, name: target.name)
             } catch {
                 connecting = false
+                if let e = error as? DeviceHubError,
+                   e == .developerImageUnavailable || e == .developerImageIncompatible {
+                    needsDDIPreparation = true
+                }
+                lastFault = Self.mapConnectFault(error)
                 lastError = Self.friendlyConnectError(error)
                 statusMessage = lastError!
+                recordTimeline("bonjour-err")
                 endBackgroundLease()
                 return false
             }
         }
 
-        // Final direct loopback retry once tunnel routes settle.
+        // Final dynamic loopback retry once tunnel routes settle.
         if let nativeSessions, let pairingPersistence, let activeRoute, tunnelConnected {
             beginBackgroundLease()
             do {
-                let directSession = try await DirectLoopbackConnector.connect(
+                let outcome = try await DirectLoopbackConnector.connectDiscoveringPort(
                     nativeSessions: nativeSessions,
                     persistence: pairingPersistence,
                     route: activeRoute,
-                    deviceID: wanted
+                    deviceID: wanted,
+                    hints: nil,
+                    allowSweep: true
                 )
-                lastTransportMode = "loopback"
-                return await attachSession(directSession, name: directSession.device.name)
+                discoveredPort = outcome.port
+                lastTransportMode = outcome.swept ? "loopback-sweep:\(outcome.port)" : "loopback:\(outcome.port)"
+                recordTimeline("connected-retry-\(outcome.port)")
+                return await attachSession(outcome.session, name: outcome.session.device.name)
             } catch {
                 connecting = false
+                if let e = error as? DeviceHubError,
+                   e == .developerImageUnavailable || e == .developerImageIncompatible {
+                    needsDDIPreparation = true
+                }
+                lastFault = Self.mapConnectFault(error)
                 lastError = Self.friendlyConnectError(error)
                 statusMessage = lastError!
+                recordTimeline("retry-err")
                 endBackgroundLease()
                 return false
             }
         }
 
         connecting = false
-        lastError = L10n.t("ctrl.unreachable")
+        lastFault = lastNetworkKind == .cellular ? .cellularOnly : .controlsNotRunning
+        lastError = lastNetworkKind == .cellular ? L10n.t("fault.pd30.msg") : L10n.t("ctrl.unreachable")
         statusMessage = lastError!
         return false
     }
@@ -826,8 +1142,8 @@ final class PhoneController {
         let h = Double(frame.image.height)
         func pt(_ gx: Int, _ gy: Int) -> TargetPixelPoint {
             let nx = Double(gx.clamped(to: 5...995)) / 1000.0
-            let ny = Double(gy.clamped(to: 45...975)) / 1000.0
-            return TargetPixelPoint(x: nx * w, y: ny * h)
+            let ny = Double(gy.clamped(to: 20...980)) / 1000.0
+            return mapNormalizedPoint(nx: nx, ny: ny, frame: frame)
         }
         func resolveCoords(label: String? = cmd.text, obs: ScreenObservation?) -> (Int, Int)? {
             if let ref = cmd.ref, let el = obs?.element(ref) { return (el.gridX, el.gridY) }
@@ -886,9 +1202,14 @@ final class PhoneController {
                     return ActionOutcome(ok: false, note: missingTargetNote(verb: "long", obs: longObs))
                 }
                 let p = pt(gx, gy)
-                try await session.command(.touch(TouchCommand(contactID: 0, point: p, phase: .began)))
-                try? await Task.sleep(for: .milliseconds(650))
-                try await session.command(.touch(TouchCommand(contactID: 0, point: p, phase: .ended)))
+                do {
+                    try await session.command(.touch(TouchCommand(contactID: 0, point: p, phase: .began)))
+                    try await Task.sleep(for: .milliseconds(650))
+                    try await session.command(.touch(TouchCommand(contactID: 0, point: p, phase: .ended)))
+                } catch {
+                    try? await session.command(.releaseAllInput)
+                    throw error
+                }
                 return ActionOutcome(ok: true, note: "long-pressed (\(gx),\(gy))")
 
             case "drag":
@@ -927,6 +1248,13 @@ final class PhoneController {
                 }
                 try await performSwipe(session: session, from: pt(x1, y1), to: pt(x2, y2), durationMs: 320)
                 return ActionOutcome(ok: true, note: "scrolled \(dir)")
+
+            case "pinch":
+                let cx = cmd.nums.count >= 2 ? cmd.nums[0] : 500
+                let cy = cmd.nums.count >= 2 ? cmd.nums[1] : 500
+                let zoomOut = (cmd.word ?? "out") == "in"
+                try await performPinch(session: session, frame: frame, centerX: cx, centerY: cy, pinchIn: zoomOut)
+                return ActionOutcome(ok: true, note: zoomOut ? "pinched in (zoomed out)" : "pinched out (zoomed in)")
 
             case "type", "replace", "type_enter":
                 guard let txt = cmd.text else { return ActionOutcome(ok: false, note: "nothing to type") }
@@ -1394,6 +1722,77 @@ final class PhoneController {
         }
     }
 
+    /// Maps normalized display coordinates `(0...1, 0...1)` to native digitizer pixels,
+    /// handling both portrait and landscape orientations via `RemoteCoordinateMapper`.
+    private func mapNormalizedPoint(nx: Double, ny: Double, frame: RemoteDisplayFrame) -> TargetPixelPoint {
+        let native = frame.metadata.pixelSize
+        let orientation = frame.metadata.orientation
+        let displayed = orientation.orientedSize(for: native)
+        if displayed.width > 0 && displayed.height > 0 && native.width > 0 && native.height > 0 {
+            let dw = Double(displayed.width)
+            let dh = Double(displayed.height)
+            let viewport = Viewport(origin: Point2D(x: 0, y: 0), size: Size2D(width: dw, height: dh))
+            if let mapped = RemoteCoordinateMapper.mapInitialTouch(
+                Point2D(x: nx * dw, y: ny * dh),
+                in: viewport,
+                targetPixels: native,
+                orientation: orientation
+            ) {
+                return mapped
+            }
+        }
+        return TargetPixelPoint(x: nx * Double(frame.image.width), y: ny * Double(frame.image.height))
+    }
+
+    /// Sends a verified single tap at a normalized screen coordinate `(0...1, 0...1)` for self-testing.
+    func performSelfTestTap(normalizedX: Double, normalizedY: Double) async -> Bool {
+        await withHIDLock {
+            guard let session = self.session, let frame = self.latestFrame else { return false }
+            let target = self.mapNormalizedPoint(
+                nx: max(0.05, min(0.95, normalizedX)),
+                ny: max(0.08, min(0.92, normalizedY)),
+                frame: frame
+            )
+            do {
+                try await session.command(.tap(target))
+                return true
+            } catch {
+                return false
+            }
+        }
+    }
+
+    private func performPinch(
+        session: DeviceSession,
+        frame: RemoteDisplayFrame,
+        centerX: Int,
+        centerY: Int,
+        pinchIn: Bool
+    ) async throws {
+        let cx = Double(centerX.clamped(to: 200...800)) / 1000.0
+        let cy = Double(centerY.clamped(to: 220...780)) / 1000.0
+        let startSpread = pinchIn ? 0.20 : 0.05
+        let endSpread = pinchIn ? 0.05 : 0.20
+        let steps = 12
+        do {
+            for i in 0...steps {
+                let t = Double(i) / Double(steps)
+                let spread = startSpread + (endSpread - startSpread) * t
+                let p1 = mapNormalizedPoint(nx: max(0.05, cx - spread), ny: cy, frame: frame)
+                let p2 = mapNormalizedPoint(nx: min(0.95, cx + spread), ny: cy, frame: frame)
+                let phase: TouchPhase = i == 0 ? .began : (i == steps ? .ended : .moved)
+                try await session.command(.touch(TouchCommand(contactID: 0, point: p1, phase: phase)))
+                try await session.command(.touch(TouchCommand(contactID: 1, point: p2, phase: phase)))
+                if i < steps {
+                    try await Task.sleep(for: .milliseconds(18))
+                }
+            }
+        } catch {
+            try? await session.command(.releaseAllInput)
+            throw error
+        }
+    }
+
     private func performSwipe(
         session: DeviceSession,
         from: TargetPixelPoint,
@@ -1402,22 +1801,33 @@ final class PhoneController {
         holdStartMs: Int = 0,
         holdEndMs: Int = 0
     ) async throws {
-        let steps = max(6, min(20, durationMs / 24))
-        let stepDelay = max(12, durationMs / steps)
-        try await session.command(.touch(TouchCommand(contactID: 0, point: from, phase: .began)))
-        if holdStartMs > 0 { try? await Task.sleep(for: .milliseconds(holdStartMs)) }
-        for i in 1...steps {
-            let t = Double(i) / Double(steps)
-            let eased = t * (2.0 - t)
-            let p = TargetPixelPoint(
-                x: from.x + (to.x - from.x) * eased,
-                y: from.y + (to.y - from.y) * eased
-            )
-            try await session.command(.touch(TouchCommand(contactID: 0, point: p, phase: .moved)))
-            try? await Task.sleep(for: .milliseconds(stepDelay))
+        let waypoints = ScrollTrajectory.build(
+            fromX: from.x,
+            fromY: from.y,
+            toX: to.x,
+            toY: to.y,
+            durationMs: durationMs,
+            holdEndMs: holdEndMs
+        )
+        do {
+            try await session.command(.touch(TouchCommand(contactID: 0, point: from, phase: .began)))
+            if holdStartMs > 0 { try await Task.sleep(for: .milliseconds(holdStartMs)) }
+            for wp in waypoints {
+                try await session.command(.touch(TouchCommand(
+                    contactID: 0,
+                    point: TargetPixelPoint(x: wp.x, y: wp.y),
+                    phase: .moved
+                )))
+                if wp.delayMs > 0 {
+                    try await Task.sleep(for: .milliseconds(wp.delayMs))
+                }
+            }
+            try await session.command(.touch(TouchCommand(contactID: 0, point: to, phase: .ended)))
+        } catch {
+            // Never leave a finger stuck down if the gesture fails or is cancelled mid-flight.
+            try? await session.command(.releaseAllInput)
+            throw error
         }
-        if holdEndMs > 0 { try? await Task.sleep(for: .milliseconds(holdEndMs)) }
-        try await session.command(.touch(TouchCommand(contactID: 0, point: to, phase: .ended)))
     }
 
     private func beginBackgroundLease() {

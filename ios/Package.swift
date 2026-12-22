@@ -16,16 +16,21 @@ let package = Package(
             path: "PhoneDiveApp",
             exclude: [
                 "Assets.xcassets",
+                "PrivacyInfo.xcprivacy",
                 "Resources",
                 "AppIntents.swift", "BackgroundKeepAlive.swift", "ChatGptAuth.swift",
                 "ContentView.swift", "DebugBridge.swift", "DiagnosticsLog.swift",
                 "DirectLoopbackSession.swift", "GeminiLiveClient.swift", "LocalTools.swift",
-                "MemoryStore.swift", "OpenAIRealtimeClient.swift", "PairingSheet.swift",
-                "PhoneController.swift", "PhoneDiveAgent.swift", "PhoneDiveApp.swift",
-                "PhoneDiveBridge.h", "PhoneDivePrefs.swift", "Planners.swift", "Prompt.swift",
+                "MemoryStore.swift", "OpenAIRealtimeClient.swift", "PairingBackgroundTask.swift",
+                "PairingSheet.swift", "PhoneController.swift", "PhoneDiveAgent.swift",
+                "PhoneDiveApp.swift", "PhoneDiveBridge.h", "PhoneDivePrefs.swift",
+                "Planners.swift", "Prompt.swift", "ReplyInbox.swift",
                 "VisionEngine.swift", "VoiceIO.swift"
             ],
-            sources: ["Commands.swift", "Words.swift", "AppCatalog.swift", "ModelPrompts.swift", "OpenRouter.swift", "Failover.swift"]
+            sources: [
+                "Commands.swift", "Words.swift", "AppCatalog.swift", "ModelPrompts.swift",
+                "OpenRouter.swift", "Failover.swift", "LoopbackDiscovery.swift", "DiagnosticsReport.swift"
+            ]
         ),
         .testTarget(name: "CellUseTests", dependencies: ["CellUse"]),
         .testTarget(name: "CellUseTunnelTests", dependencies: ["CellUseTunnel"]),

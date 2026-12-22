@@ -44,8 +44,9 @@ public enum VPNRouteCheck {
             let ip = UnsafeRawPointer(address).assumingMemoryBound(to: sockaddr_in.self).pointee.sin_addr.s_addr
             // Catch accidentally pasting the VPN's Tunnel IP instead of Device IP.
             if ip == destination.sin_addr.s_addr { return .localAddress }
+            let ifName = String(cString: item.pointee.ifa_name)
             if ip == source.sin_addr.s_addr,
-               String(cString: item.pointee.ifa_name).hasPrefix("utun") {
+               ifName.hasPrefix("utun") || ifName.hasPrefix("ipsec") || ifName.hasPrefix("ppp") {
                 sourceOnTunnel = true
             }
         }

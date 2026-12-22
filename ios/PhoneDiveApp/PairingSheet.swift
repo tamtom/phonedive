@@ -9,7 +9,12 @@ struct PairingSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
     @State private var copied = false
+    @State private var copiedReport = false
     @State private var showDevModeHelp = false
+    @State private var tapTestRunning = false
+    @State private var tapTestHit = false
+    @State private var tapTestFailed = false
+    @State private var tapTargetNormalized = CGPoint(x: 0.5, y: 0.5)
 
     private var c: PhoneController { agent.controller }
 
@@ -54,7 +59,10 @@ struct PairingSheet: View {
                         stepCard(1, t("pair.step1"), tunnelSubtitle, tunnelState) { tunnelBody }
                         stepCard(2, t("pair.step2"), pairSubtitle, pairState) { pairBody }
                         stepCard(3, t("pair.step3"), connectSubtitle, connectState) { connectBody }
+                        if let fault = c.lastFault, !c.isReady { faultCard(fault) }
+                        if c.preparingDDI { ddiProgressCard }
                         if connectState == .done { doneBanner }
+                        if c.isReady { tapTestCard }
                         if !paired { devModeHelpTip }
                     }
                     .padding(18)
@@ -84,10 +92,6 @@ struct PairingSheet: View {
         .onChange(of: c.isReady) { _, ready in
             if ready {
                 UINotificationFeedbackGenerator().notificationOccurred(.success)
-                Task {
-                    try? await Task.sleep(for: .seconds(1.2))
-                    dismiss()
-                }
             }
         }
     }
@@ -128,7 +132,7 @@ struct PairingSheet: View {
 
     private var tunnelSubtitle: String {
         switch tunnelState {
-        case .done: t("tunnel.connected")
+        case .done: c.usingSharedVPN ? t("tunnel.shared_vpn") : t("tunnel.connected")
         case .working: t("status.starting")
         default: t("pair.needed_once")
         }
@@ -175,7 +179,10 @@ struct PairingSheet: View {
                     secondaryButton(copied ? t("pair.copied_auto") : t("pair.copy_code"), systemImage: copied ? "checkmark" : "doc.on.doc") {
                         copy(code)
                     }
-                    primaryButton(t("setup.open_settings"), systemImage: "gearshape.fill") { openDeveloperMode() }
+                    primaryButton(t("setup.open_settings"), systemImage: "gearshape.fill") {
+                        c.preparePairingForSettings()
+                        openDeveloperMode()
+                    }
                 }
 
                 VStack(alignment: .leading, spacing: 8) {
@@ -232,12 +239,169 @@ struct PairingSheet: View {
     }
 
     @ViewBuilder private var connectBody: some View {
-        if paired && !c.pairing && (connectState == .waiting || connectState == .failed) {
+        if c.needsDDIPreparation && !c.preparingDDI {
+            Text(t("ddi.offer_body"))
+                .font(.caption)
+                .foregroundStyle(muted)
+                .fixedSize(horizontal: false, vertical: true)
+            primaryButton(t("ddi.prepare_btn"), systemImage: "arrow.down.circle.fill") {
+                Task { _ = await c.prepareDeveloperImage() }
+            }
+        } else if paired && !c.pairing && !c.preparingDDI && (connectState == .waiting || connectState == .failed) {
             primaryButton(connectState == .failed ? t("pair.try_again") : t("pair.connect"), systemImage: "bolt.fill") {
                 Task { _ = await c.connect() }
             }
             .disabled(!c.tunnelConnected)
             .opacity(c.tunnelConnected ? 1 : 0.5)
+        }
+    }
+
+    private var ddiProgressCard: some View {
+        HStack(spacing: 12) {
+            ProgressView().tint(.cyan)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(t("ddi.preparing_title"))
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.white)
+                Text(t(c.ddiStage.localizationKey))
+                    .font(.caption)
+                    .foregroundStyle(.cyan)
+            }
+            Spacer()
+        }
+        .padding(14)
+        .background(bgCard, in: RoundedRectangle(cornerRadius: 16))
+        .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color.cyan.opacity(0.45), lineWidth: 1))
+    }
+
+    private func faultCard(_ fault: DiagnosticFault) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text(fault.label)
+                    .font(.caption.weight(.bold).monospaced())
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(red.opacity(0.18), in: Capsule())
+                    .foregroundStyle(red)
+                Text(t(fault.titleKey))
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.white)
+                Spacer()
+            }
+            Text(t(fault.messageKey))
+                .font(.caption)
+                .foregroundStyle(.white.opacity(0.85))
+                .fixedSize(horizontal: false, vertical: true)
+            Text(t(fault.stepsKey))
+                .font(.caption)
+                .foregroundStyle(muted)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 10) {
+                if fault.fix == .openSettings {
+                    primaryButton(t("setup.open_settings"), systemImage: "gearshape.fill") { openDeveloperMode() }
+                } else if fault.fix == .prepareDDI && !c.preparingDDI {
+                    primaryButton(t("ddi.prepare_btn"), systemImage: "arrow.down.circle.fill") {
+                        Task { _ = await c.prepareDeveloperImage() }
+                    }
+                }
+                secondaryButton(copiedReport ? t("fault.report_copied") : t("fault.copy_report"),
+                                systemImage: copiedReport ? "checkmark" : "doc.on.doc") {
+                    UIPasteboard.general.setItems(
+                        [["public.utf8-plain-text": c.buildDiagnosticReport()]],
+                        options: [.localOnly: true]
+                    )
+                    copiedReport = true
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                }
+            }
+        }
+        .padding(14)
+        .background(bgCard, in: RoundedRectangle(cornerRadius: 16))
+        .overlay(RoundedRectangle(cornerRadius: 16).stroke(red.opacity(0.45), lineWidth: 1))
+    }
+
+    /// Interactive local touch verification: sends a real HID tap to our own button
+    /// and confirms BOTH transport acceptance and an actual SwiftUI touch event.
+    private var tapTestCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label(t("taptest.title"), systemImage: tapTestHit ? "checkmark.circle.fill" : "hand.tap.fill")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(tapTestHit ? green : .white)
+                Spacer()
+                if let port = c.discoveredPort {
+                    Text(":\(port)")
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(muted)
+                }
+            }
+            Text(tapTestHit ? t("taptest.passed") : (tapTestFailed ? t("taptest.failed") : t("taptest.desc")))
+                .font(.caption)
+                .foregroundStyle(tapTestHit ? green : (tapTestFailed ? red : muted))
+                .fixedSize(horizontal: false, vertical: true)
+
+            Button {
+                if tapTestRunning {
+                    tapTestHit = true
+                    tapTestRunning = false
+                    UINotificationFeedbackGenerator().notificationOccurred(.success)
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    if tapTestRunning { ProgressView().tint(.white).controlSize(.small) }
+                    Text(tapTestHit ? t("taptest.target_hit") : t("taptest.target_label"))
+                        .font(.caption.weight(.bold))
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 12)
+                .background(tapTestHit ? green.opacity(0.25) : blue.opacity(0.25), in: RoundedRectangle(cornerRadius: 12))
+                .overlay(RoundedRectangle(cornerRadius: 12).stroke(tapTestHit ? green : blue, lineWidth: 1.5))
+                .foregroundStyle(.white)
+            }
+            .buttonStyle(.plain)
+            .background(GeometryReader { geo in
+                Color.clear
+                    .onAppear { updateTapTarget(geo.frame(in: .global)) }
+                    .onChange(of: geo.frame(in: .global)) { _, frame in updateTapTarget(frame) }
+            })
+
+            primaryButton(t("taptest.run_btn"), systemImage: "hand.tap") {
+                runSelfTestTap()
+            }
+            .disabled(tapTestRunning)
+            .opacity(tapTestRunning ? 0.6 : 1)
+        }
+        .padding(14)
+        .background(bgCard, in: RoundedRectangle(cornerRadius: 16))
+        .overlay(RoundedRectangle(cornerRadius: 16).stroke(tapTestHit ? green.opacity(0.5) : stroke, lineWidth: 1))
+    }
+
+    private func updateTapTarget(_ frame: CGRect) {
+        let bounds = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .first?.screen.bounds ?? CGRect(x: 0, y: 0, width: 393, height: 852)
+        guard bounds.width > 0, bounds.height > 0 else { return }
+        tapTargetNormalized = CGPoint(
+            x: max(0.08, min(0.92, frame.midX / bounds.width)),
+            y: max(0.10, min(0.90, frame.midY / bounds.height))
+        )
+    }
+
+    private func runSelfTestTap() {
+        tapTestHit = false
+        tapTestFailed = false
+        tapTestRunning = true
+        let pt = tapTargetNormalized
+        Task {
+            let sent = await c.performSelfTestTap(normalizedX: pt.x, normalizedY: pt.y)
+            try? await Task.sleep(for: .milliseconds(900))
+            if tapTestRunning {
+                tapTestRunning = false
+                if !tapTestHit {
+                    tapTestFailed = true
+                    _ = sent
+                }
+            }
         }
     }
 

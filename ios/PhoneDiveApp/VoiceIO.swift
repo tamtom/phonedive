@@ -141,6 +141,10 @@ final class SpeechTranscriber {
     private var recordedPCM = Data()
     private var finalized = false
     private var reconnectFailures = 0
+    // Audio health watchdog: detects iOS digital-silence route glitches and restarts once.
+    private var audioFramesSeen = 0
+    private var audioSignalSeen = false
+    private var audioRecovered = false
 
     init(prefs: PhoneDivePrefs) {
         self.prefs = prefs
@@ -241,6 +245,9 @@ final class SpeechTranscriber {
         listening = true
         noiseFloor = 0.006
         reconnectFailures = 0
+        audioFramesSeen = 0
+        audioSignalSeen = false
+        audioRecovered = false
         resetUtteranceState()
         preRoll.removeAll(keepingCapacity: true)
         armIdleSleepTimerIfNeeded()
@@ -249,6 +256,15 @@ final class SpeechTranscriber {
         startMicEngine { [weak self] pcmData, rms in
             guard let self, self.listening else { return }
             self.onRms?(rms)
+            self.audioFramesSeen += 1
+            if rms > 0.0001 { self.audioSignalSeen = true }
+            if !self.paused && !self.audioSignalSeen && !self.audioRecovered && self.audioFramesSeen >= 20 {
+                self.audioRecovered = true
+                self.audioFramesSeen = 0
+                DiagnosticsLog.shared.write("voice: digital silence detected after 20 frames — restarting audio engine once")
+                self.restartMicEngineForGemini()
+                return
+            }
             if self.paused || self.finalized { return }
 
             let now = Date()
@@ -537,7 +553,21 @@ final class SpeechTranscriber {
         }
     }
 
+    private var geminiChunkHandler: (@MainActor (Data, Float) -> Void)?
+
+    private func restartMicEngineForGemini() {
+        if let eng = audioEngine {
+            eng.inputNode.removeTap(onBus: 0)
+            eng.stop()
+        }
+        audioEngine = nil
+        if let handler = geminiChunkHandler {
+            startMicEngine(onChunk: handler)
+        }
+    }
+
     private func startMicEngine(onChunk: @escaping @MainActor (Data, Float) -> Void) {
+        geminiChunkHandler = onChunk
         let engine = AVAudioEngine()
         audioEngine = engine
         do {
