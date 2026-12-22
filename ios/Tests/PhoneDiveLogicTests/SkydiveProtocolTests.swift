@@ -97,4 +97,28 @@ final class SkydiveProtocolTests: XCTestCase {
         XCTAssertTrue(prompt.text.contains("Arabic"))
         XCTAssertTrue(prompt.text.contains("Done"))
     }
+
+    func testControlRecoveryStateMachineAndFocusGrace() {
+        var recovery = SkydiveControlRecovery()
+        XCTAssertFalse(recovery.paused)
+        // Before 2.4s expiry, only poll.
+        XCTAssertEqual(recovery.step(at: 2.0, lastValid: 0.0), .poll)
+        // Attempt 1 & 2 reopen AX without pausing input.
+        XCTAssertEqual(recovery.step(at: 2.5, lastValid: 0.0), .reopenContext)
+        XCTAssertFalse(recovery.paused)
+        XCTAssertEqual(recovery.step(at: 3.0, lastValid: 0.0), .poll) // backoff active
+        XCTAssertEqual(recovery.step(at: 4.6, lastValid: 0.0), .reopenContext)
+        XCTAssertFalse(recovery.paused)
+        // Attempt 3 pauses input and replaces driver.
+        XCTAssertEqual(recovery.step(at: 8.7, lastValid: 0.0), .replaceDriver)
+        XCTAssertTrue(recovery.paused)
+        recovery.restored()
+        XCTAssertFalse(recovery.paused)
+        XCTAssertEqual(recovery.attempt, 0)
+
+        // 200ms focus grace only applies to text immediately following a tap.
+        XCTAssertEqual(SkydiveFocusGrace.delay(lastTapAt: 10.0, now: 10.05, isTextInput: true), 0.15, accuracy: 0.001)
+        XCTAssertEqual(SkydiveFocusGrace.delay(lastTapAt: 10.0, now: 10.25, isTextInput: true), 0.0, accuracy: 0.001)
+        XCTAssertEqual(SkydiveFocusGrace.delay(lastTapAt: 10.0, now: 10.05, isTextInput: false), 0.0, accuracy: 0.001)
+    }
 }

@@ -187,7 +187,13 @@ class Voice(private val context: Context, private val prefs: Prefs, private val 
 
     /** Plays a short offline confirmation cue without closing Live's active microphone. */
     fun sayCue(text: String) {
-        onMain { tts.speakCue(text) }
+        onMain {
+            lastSpokenText = text
+            lastSpokenEndedAt = SystemClock.uptimeMillis()
+            tts.speakCue(text) {
+                lastSpokenEndedAt = SystemClock.uptimeMillis()
+            }
+        }
     }
 
     fun quiet() { onMain { tts.stop() } }
@@ -349,7 +355,7 @@ class Voice(private val context: Context, private val prefs: Prefs, private val 
         if (lastSpokenText.isBlank()) return false
         val sinceEnd = SystemClock.uptimeMillis() - lastSpokenEndedAt
         if (tts.speaking) return EchoFilter.isEcho(heard, lastSpokenText)
-        if (sinceEnd in 0..1400L) return EchoFilter.isDelayedEcho(heard, lastSpokenText)
+        if (sinceEnd in 0..2500L) return EchoFilter.isDelayedEcho(heard, lastSpokenText)
         return false
     }
 

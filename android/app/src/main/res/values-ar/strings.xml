@@ -213,6 +213,9 @@
     <string name="cap_som">رؤية 960px + ترقيم العناصر</string>
     <string name="cap_macro">إعادة تشغيل الروتينات</string>
     <string name="cap_brain">الإشعارات والحافظة</string>
+    <string name="cap_fast_capture">التقاط شاشة سريع 30 إطار/ث (MediaProjection)</string>
+    <string name="hint_fast_capture">مشاركة شاشة اختيارية عبر المعالج الرسومي لكل المزوّدين (~5 مللي ثانية بدون وميض). يستخدمها Skydive تلقائياً.</string>
+    <string name="setup_access_desc_samsung">على أجهزة سامسونج Galaxy: افتح التطبيقات المثبّتة ← PhoneDive ← فعّل المفتاح العلوي. إذا كان غير مفعّل اضغط بالأسفل للسماح بالإعدادات المقيّدة.</string>
     <string name="hint_speech_languages">لغات النطق (en-US,ar-JO)</string>
     <string name="label_routines">الروتينات</string>
     <string name="hint_name">الاسم</string>

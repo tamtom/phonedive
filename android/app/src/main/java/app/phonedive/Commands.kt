@@ -192,7 +192,7 @@ object Grammar {
             }
             "stroke" -> {
                 val coords = parseCoordNums(rest)
-                if (coords != null && coords.size in 4..64 && coords.size % 2 == 0) {
+                if (coords != null && coords.size in 4..256 && coords.size % 2 == 0) {
                     Cmd("stroke", nums = coords, raw = s)
                 } else null
             }
@@ -208,7 +208,7 @@ object Grammar {
                 // Pure numeric `draw x1 y1 x2 y2 ...` executes as a real finger canvas stroke;
                 // `draw color width x1 y1 x2 y2 ...` preserves the HUD annotation overlay.
                 val pureCoords = if (words.isEmpty() && quotes.isEmpty()) parseCoordNums(rest) else null
-                if (pureCoords != null && pureCoords.size in 4..64 && pureCoords.size % 2 == 0) {
+                if (pureCoords != null && pureCoords.size in 4..256 && pureCoords.size % 2 == 0) {
                     Cmd("stroke", nums = pureCoords, raw = s)
                 } else {
                     val color = words.firstOrNull()?.text ?: "blue"
@@ -405,7 +405,7 @@ object StrokeGeometry {
     private const val MAX_X_FRAC = 0.985f
     private const val MIN_Y_FRAC = 0.04f
     private const val MAX_Y_FRAC = 0.97f
-    private const val MAX_POINTS = 56
+    private const val MAX_POINTS = 96
 
     private fun clampPt(x: Float, y: Float, w: Float, h: Float): Pt = Pt(
         x.coerceIn((w * MIN_X_FRAC).coerceAtLeast(1f), (w * MAX_X_FRAC).coerceAtMost(w - 2f)),
@@ -484,12 +484,12 @@ object StrokeGeometry {
         return out
     }
 
-    /** Length-scaled stroke duration in milliseconds (110ms..600ms) for crisp, fluid live drawing. */
+    /** Length-scaled stroke duration in milliseconds (110ms..900ms) for crisp, fluid live drawing. */
     fun durationMs(points: List<Pt>): Long {
         if (points.size < 2) return 110L
         var len = 0f
         for (i in 1 until points.size) len += dist(points[i - 1], points[i])
-        return (len * 0.40f).toLong().coerceIn(110L, 600L)
+        return (len * 0.40f).toLong().coerceIn(110L, 900L)
     }
 
     private fun dist(a: Pt, b: Pt): Float = kotlin.math.hypot(b.x - a.x, b.y - a.y)

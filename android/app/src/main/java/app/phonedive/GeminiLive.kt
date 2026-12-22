@@ -776,7 +776,7 @@ class GeminiLiveClient(
                         break
                     }
                     if (interrupted()) break
-                    val out = svc.executor.run(cmd, currentObs)
+                    val out = svc.executor.run(cmd, currentObs, allowSensitive = risk != null)
                     if (out.ok && !interrupted()) recorder.did(cmd.raw)
                     log += "${cmd.raw} -> ${out.note}"
                     if (!out.ok || interrupted()) break

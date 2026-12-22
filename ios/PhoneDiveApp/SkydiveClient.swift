@@ -101,6 +101,7 @@ final class SkydiveClient: LiveSessionClient {
     private var events: SkydiveDataChannelReader?
     private var pumpTask: Task<Void, Never>?
     private var pulseTask: Task<Void, Never>?
+    private var monitorTask: Task<Void, Never>?
     private var beat: AsyncStream<Void>.Continuation?
     private var flushTask: Task<Void, Never>?
 
@@ -113,6 +114,14 @@ final class SkydiveClient: LiveSessionClient {
     private var fenceAt = 0.0
     private var switchedAt = 0.0
     private var movedAt = 0.0
+    private var lastTapAt = 0.0
+    private var arrivingUntil = 0.0
+    private var currentFrontPID: Int32 = 0
+    private var lastContextAt = 0.0
+    private var hadAXConnection = false
+    private var lastAxReopenAt = 0.0
+    private var recovery = SkydiveControlRecovery()
+    private var micMutedForSpeech = false
     private var wanted = false
     private var sent = [(captured: Double, at: Double)]()
     private var scrolling = false
@@ -137,7 +146,7 @@ final class SkydiveClient: LiveSessionClient {
     }
 
     private var alive: Bool {
-        active && channel?.readyState == .open && mediaAlive && controller.isReady
+        active && channel?.readyState == .open && mediaAlive && controller.isReady && !recovery.paused
     }
 
     init(prefs: PhoneDivePrefs, auth: SkydiveAuth, controller: PhoneController) {
@@ -156,8 +165,12 @@ final class SkydiveClient: LiveSessionClient {
         }
         guard capture == nil else { return }
 
-        // Pause redundant native PNG polling while ScreenCaptureKit supplies the display frames.
+        // Pause redundant native PNG polling while ScreenCaptureKit supplies the display frames,
+        // and pre-warm installed app names + HID concurrently while the user picks what to share.
         controller.setNativePNGPaused(true)
+        Task { @MainActor [weak self] in
+            self?.controller.warmForSkydive()
+        }
         onPhase?(.thinking, L10n.t("skydive.status.share"))
         onLog?("skydive: presenting ScreenCaptureKit picker")
 
@@ -195,11 +208,21 @@ final class SkydiveClient: LiveSessionClient {
 
     func setMicActive(_ active: Bool) {
         micStreaming = active
-        micTrack?.isEnabled = active && self.active
-        audioInput?.enabled = active && self.active
+        let unmuted = active && self.active && !micMutedForSpeech
+        micTrack?.isEnabled = unmuted
+        audioInput?.enabled = unmuted
         if self.active {
             onPhase?(active ? .listening : .idle, active ? L10n.t("status.listening") : L10n.t("status.ready"))
         }
+    }
+
+    /// Temporarily mutes only the outgoing WebRTC mic audio while local TTS speaks on speaker,
+    /// without altering the user's mic-streaming state or Live Activity phase.
+    func setMicMutedForSpeech(_ muted: Bool) {
+        micMutedForSpeech = muted
+        let unmuted = micStreaming && active && !muted
+        micTrack?.isEnabled = unmuted
+        audioInput?.enabled = unmuted
     }
 
     func sendText(_ text: String) {
@@ -260,6 +283,7 @@ final class SkydiveClient: LiveSessionClient {
         audioInput = nil
         pumpTask?.cancel(); pumpTask = nil
         pulseTask?.cancel(); pulseTask = nil
+        monitorTask?.cancel(); monitorTask = nil
         beat?.finish(); beat = nil
         micTrack?.isEnabled = false
         videoTrack?.isEnabled = false
@@ -441,20 +465,27 @@ final class SkydiveClient: LiveSessionClient {
         origin = now
         active = true
 
-        // Navigate to Home Screen on initial connect if PhoneDive is currently in front (same as mobile-dive).
+        // Navigate safely to the Home Screen on initial connect and verify PhoneDive actually left
+        // foreground with a post-Home frame before arming input/mic (matching Mobile Dive `home()`).
         let departed = now
-        if earlier == nil, UIApplication.shared.applicationState == .active {
-            _ = await controller.performSkydiveGesture(.home)
-            try? await Task.sleep(for: .milliseconds(350))
+        if earlier == nil {
+            await navigateHomeSafely(capture: capture, departed: departed)
         }
         viewRevision &+= 1
         changeView(viewRevision, after: earlier == nil ? departed : now - 0.001)
+        recovery.restored()
+        lastContextAt = now
+        hadAXConnection = controller.uiTree.isConnected
+        lastAxReopenAt = 0
+        currentFrontPID = controller.uiTree.frontPID
+        startForegroundMonitor()
 
         // Arm microphone if not Type Only.
         if prefs.micMode != .type {
             micStreaming = true
-            micTrack?.isEnabled = true
-            audioInput?.enabled = true
+            let unmuted = !micMutedForSpeech
+            micTrack?.isEnabled = unmuted
+            audioInput?.enabled = unmuted
             onPhase?(.listening, L10n.t("status.listening"))
         } else {
             micStreaming = false
@@ -524,6 +555,106 @@ final class SkydiveClient: LiveSessionClient {
         }
         if active {
             throw partingError() ?? SkydiveAuthError("Skydive disconnected. Start a new session.")
+        }
+    }
+
+    // MARK: - Safe Home Landing & Independent 250 ms Foreground Monitor
+
+    /// Presses Home and verifies PhoneDive actually transitioned to background with a fresh post-Home
+    /// frame (and non-PhoneDive foreground PID when AX is connected) before arming the Skydive session.
+    private func navigateHomeSafely(capture: SkydiveCapture, departed: Double) async {
+        guard UIApplication.shared.applicationState == .active else { return }
+        _ = await controller.performSkydiveGesture(.home)
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+        let deadline = now + 4.0
+        while now < deadline, !Task.isCancelled, active {
+            try? await Task.sleep(for: .milliseconds(40))
+            let leftForeground = UIApplication.shared.applicationState == .background
+            let freshFrame = capture.lastFrameAt > departed && capture.latestFrame != nil
+            let pid = controller.uiTree.frontPID
+            let pidConfirmed = (pid == 0) || (pid != ownPID)
+            if leftForeground && (now - departed) >= 0.45 && freshFrame && pidConfirmed {
+                onLog?("skydive: Home verified in \(Int((now - departed) * 1000))ms (pid=\(pid))")
+                return
+            }
+        }
+    }
+
+    /// Runs beside inputs every 250 ms (never blocking taps):
+    /// - Detects unexpected foreground app switches via `remoteAXService` PID and immediately fences stale batches.
+    /// - Silently recovers stalled AX / paired control connections without dropping ScreenCaptureKit or WebRTC.
+    private func startForegroundMonitor() {
+        monitorTask?.cancel()
+        monitorTask = Task { @MainActor [weak self] in
+            let ownPID = ProcessInfo.processInfo.processIdentifier
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+                guard let self, self.active, !self.closed else { return }
+                let t = self.now
+                let axConnected = self.controller.uiTree.isConnected
+                if axConnected { self.hadAXConnection = true }
+                let pid = self.controller.uiTree.frontPID
+
+                if self.controller.isReady {
+                    let wasPaused = self.recovery.paused
+                    self.recovery.restored()
+                    self.lastContextAt = t
+                    // If the optional AX channel dropped after previously working, silently reopen it
+                    // without ever pausing Skydive inputs or tearing down the working HID connection.
+                    if self.hadAXConnection && self.controller.uiTree.isAvailable && !axConnected
+                        && (t - self.lastAxReopenAt >= 3.0) {
+                        self.lastAxReopenAt = t
+                        self.onLog?("skydive: reopening AX channel")
+                        self.controller.uiTree.reopen()
+                    }
+                    if pid > 0 {
+                        let prev = self.currentFrontPID
+                        if prev != 0 && pid != prev {
+                            self.currentFrontPID = pid
+                            if pid != ownPID && prev != ownPID && t >= self.arrivingUntil {
+                                self.controller.clearLastTargetBundleIfSwitched()
+                            }
+                            if wasPaused || t >= self.arrivingUntil {
+                                self.viewRevision &+= 1
+                                self.changeView(self.viewRevision, after: t - 0.25)
+                                self.onLog?("skydive: foreground switched \(prev) -> \(pid), fenced view #\(self.viewRevision)")
+                            }
+                        } else if prev == 0 {
+                            self.currentFrontPID = pid
+                        }
+                    } else if wasPaused {
+                        self.viewRevision &+= 1
+                        self.changeView(self.viewRevision, after: t - 0.001)
+                        self.onLog?("skydive: controls restored silently")
+                    }
+                    continue
+                }
+
+                // Paired HID control session stalled — run staged silent recovery without killing ScreenCaptureKit/WebRTC.
+                let wasPaused = self.recovery.paused
+                let action = self.recovery.step(at: t, lastValid: self.lastContextAt)
+                if !wasPaused && self.recovery.paused {
+                    self.fence()
+                    self.onLog?("skydive: pausing input during silent control recovery")
+                }
+                switch action {
+                case .poll:
+                    break
+                case .reopenContext:
+                    self.onLog?("skydive: reopening AX channel")
+                    self.controller.uiTree.reopen()
+                case .replaceDriver:
+                    self.onLog?("skydive: silently replacing paired control session (keeping screen/voice live)")
+                    let ok = await self.controller.reconnectControlKeepingCapture(keepPNGPaused: true)
+                    if ok {
+                        self.recovery.restored()
+                        self.lastContextAt = self.now
+                        self.viewRevision &+= 1
+                        self.changeView(self.viewRevision, after: self.now - 0.001)
+                        self.onLog?("skydive: paired control replaced cleanly")
+                    }
+                }
+            }
         }
     }
 
@@ -740,7 +871,23 @@ final class SkydiveClient: LiveSessionClient {
                             ok = true
                         case .action(let action):
                             if let gesture = action.phoneGesture, gesture.valid {
+                                // 200 ms tap->type focus grace so web inputs don't drop the first character.
+                                let isTextInput: Bool = {
+                                    if case .text = gesture { return true }
+                                    return false
+                                }()
+                                let focusWait = SkydiveFocusGrace.delay(lastTapAt: lastTapAt, now: now, isTextInput: isTextInput)
+                                if focusWait > 0 {
+                                    try await Task.sleep(for: .seconds(focusWait))
+                                }
                                 let isDrag = gesture.isDrag
+                                let isNav: Bool = {
+                                    switch gesture {
+                                    case .open, .home, .spotlight, .switcher: return true
+                                    default: return false
+                                    }
+                                }()
+                                if isNav { arrivingUntil = now + 2.0 }
                                 scrolling = isDrag
                                 defer { scrolling = false }
                                 onPhase?(.acting, gesture.summary)
@@ -749,6 +896,7 @@ final class SkydiveClient: LiveSessionClient {
                                 scrolling = false
                                 if isDrag { movedAt = now }
                                 if ok {
+                                    if case .tap = gesture { lastTapAt = now }
                                     strikes = 0
                                     line.moved()
                                     if isDrag {
@@ -756,10 +904,13 @@ final class SkydiveClient: LiveSessionClient {
                                     } else {
                                         confirmFrame()
                                     }
-                                    if case .open = gesture {
+                                    if isNav {
+                                        arrivingUntil = now + 1.8
                                         viewRevision &+= 1
                                         changeView(viewRevision, after: now)
                                     }
+                                } else if isNav {
+                                    arrivingUntil = 0
                                 }
                             }
                         }

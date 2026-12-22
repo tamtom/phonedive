@@ -140,6 +140,7 @@ class Prefs(context: Context) {
     var phoneBrainEnabled: Boolean get() = bool("phone_brain", true); set(v) = put("phone_brain", v)
     var teleportEnabled: Boolean get() = bool("teleport", true); set(v) = put("teleport", v)
     var macroReplayEnabled: Boolean get() = bool("macro_replay", true); set(v) = put("macro_replay", v)
+    var fastScreenCapture: Boolean get() = bool("fast_screen_capture", false); set(v) = put("fast_screen_capture", v)
 
     /** Wall-clock time until which a session auto-resumes after vivo pauses Accessibility in Settings. */
     var resumeUntil: Long get() = long("resume_until", 0L); set(v) = put("resume_until", v)

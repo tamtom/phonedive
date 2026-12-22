@@ -158,9 +158,20 @@ final class PhoneController {
     /// Last verified `_remotepairing._tcp` port used over loopback.
     private(set) var discoveredPort: UInt16?
     /// True when iOS reported a missing/unmounted Developer Disk Image so the UI offers 1-tap on-device preparation.
+    /// Live guided-cellular startup step (matching Mobile Dive's Airplane Mode toggle workaround for 5G).
+    enum CellularStep: Equatable {
+        case none
+        case turnOnAirplane
+        case connectingOffline
+        case turnOffAirplane
+        case verifying
+    }
+
     private(set) var needsDDIPreparation = false
     private(set) var preparingDDI = false
     private(set) var ddiStage: DDIPreparationStage = .connecting
+    private(set) var ddiDownloadPercent: Int = 0
+    private(set) var cellularStep: CellularStep = .none
     private(set) var lastNetworkKind: NetworkKind = .unknown
 
     @ObservationIgnored var onNewFrame: ((RemoteDisplayFrame) -> Void)?
@@ -176,6 +187,7 @@ final class PhoneController {
     @ObservationIgnored private let pairingBackground = PairingBackgroundTask()
     @ObservationIgnored private var pairingTask: Task<Void, Never>?
     @ObservationIgnored private var ddiTask: Task<Void, Never>?
+    @ObservationIgnored private var cellularTask: Task<Bool, Never>?
     @ObservationIgnored private var eventsTask: Task<Void, Never>?
     @ObservationIgnored private var framesTask: Task<Void, Never>?
     @ObservationIgnored private var routeDiagnostics: RouteDiagnostics?
@@ -267,9 +279,13 @@ final class PhoneController {
 
     var hasSession: Bool { session != nil }
     var isReady: Bool {
-        guard hasSession, inputReady, let frame = latestFrame else { return false }
-        // An idle shared display or externally paused PNG loop (e.g. ScreenCaptureKit) delivers no PNG frames.
-        return sharingDisplay || nativePNGPaused || Date().timeIntervalSince(frame.metadata.receivedAt) < 3
+        ControlReadiness.isReady(
+            hasSession: hasSession,
+            inputReady: inputReady,
+            sharingDisplay: sharingDisplay,
+            nativePNGPaused: nativePNGPaused,
+            frameAgeSeconds: latestFrame.map { Date().timeIntervalSince($0.metadata.receivedAt) }
+        )
     }
 
     private(set) var sharingDisplay = false
@@ -649,28 +665,64 @@ final class PhoneController {
         pairingBackground.finish(success: false)
     }
 
-    /// Downloads the pinned Xcode 27.3 Cryptex1 Developer Disk Image (~20.5 MB), personalizes it
-    /// with Apple's TSS server, installs it over the paired loopback connection, and connects.
+    /// Downloads the pinned Xcode 27.3 Cryptex1 Developer Disk Image (~20.5 MB) **before** starting
+    /// the local loopback VPN (with HTTP Range resume across 3 mirrors so the user's own VPN stays up),
+    /// personalizes it with Apple's TSS server, installs it over the paired loopback connection, and connects.
     func prepareDeveloperImage() async -> Bool {
         guard !preparingDDI, let target = reachableDevice ?? devices.first else { return false }
         preparingDDI = true
-        ddiStage = .connecting
+        ddiStage = .download
+        ddiDownloadPercent = 0
         lastError = nil
         lastFault = nil
-        statusMessage = L10n.t(DDIPreparationStage.connecting.localizationKey)
+        statusMessage = L10n.t(DDIPreparationStage.download.localizationKey)
         recordTimeline("ddi-prepare-start")
+        UIApplication.shared.isIdleTimerDisabled = true
 
+        defer {
+            UIApplication.shared.isIdleTimerDisabled = false
+            skyphone_set_ddi_dir(nil)
+            preparingDDI = false
+        }
+
+        // Step 1: Pre-VPN resumable download across 3 mirrors (preserves the user's own VPN if needed).
+        // If PhoneDive's own loopback tunnel is already active (e.g. after PairingSheet Step 1), stop it
+        // first so the user's normal internet or own VPN handles the download; connect(to:) brings it back up.
+        if !usingSharedVPN && (tunnelStatus == .connected || tunnelStatus == .connecting || tunnelStatus == .reasserting) {
+            await stopTunnel()
+            let stopDeadline = ContinuousClock.now.advanced(by: .milliseconds(1500))
+            while tunnel.status != .disconnected && tunnel.status != .invalid && ContinuousClock.now < stopDeadline {
+                refreshTunnelStatus()
+                try? await Task.sleep(for: .milliseconds(100))
+            }
+            refreshTunnelStatus()
+        }
+        do {
+            let stagedDir = try await DDIStaging.stage { [weak self] pct in
+                Task { @MainActor [weak self] in
+                    guard let self, self.preparingDDI else { return }
+                    self.ddiDownloadPercent = pct
+                    self.statusMessage = L10n.f("ddi.downloading_pct", pct)
+                }
+            }
+            stagedDir.path.withCString { skyphone_set_ddi_dir($0) }
+            recordTimeline("ddi-staged-pre-vpn")
+        } catch is CancellationError {
+            return false
+        } catch {
+            // Fall back cleanly to Rust's built-in 3-mirror downloader inside the tunnel.
+            recordTimeline("ddi-pre-vpn-fallback")
+        }
+
+        ddiStage = .connecting
+        statusMessage = L10n.t(DDIPreparationStage.connecting.localizationKey)
         let token = target.id.rawValue.withCString { skyphone_prepare_ddi($0) }
         guard token != 0 else {
-            preparingDDI = false
             lastFault = .ddiFailed
             lastError = L10n.t("fault.pd42.msg")
             return false
         }
-        defer {
-            skyphone_finish_ddi(token)
-            preparingDDI = false
-        }
+        defer { skyphone_finish_ddi(token) }
 
         let armed = skyphone_arm_ddi(token)
         guard armed else {
@@ -694,6 +746,7 @@ final class PhoneController {
 
         let ok = await connect(to: target)
         if ok {
+            DDIStaging.discard()
             needsDDIPreparation = false
             lastFault = nil
             recordTimeline("ddi-ready")
@@ -707,7 +760,114 @@ final class PhoneController {
         return ok
     }
 
+    /// Starts the guided cellular startup flow inside a tracked task so `cancelGuidedCellular()`
+    /// immediately aborts polling and never overwrites status after dismissal.
+    func startGuidedCellular() {
+        guard !connecting, cellularStep == .none, !devices.isEmpty else { return }
+        cellularTask?.cancel()
+        cellularTask = Task { @MainActor [weak self] in
+            guard let self else { return false }
+            defer { self.cellularTask = nil }
+            return await self.connectGuidedCellular()
+        }
+    }
+
+    /// Guided cellular startup: iOS refuses new loopback developer connections on cellular alone,
+    /// but keeps an already-opened loopback session alive after 5G/LTE returns.
+    /// Guides the owner through toggling Airplane Mode on for a moment, connects offline, then waits for 5G to return.
+    func connectGuidedCellular() async -> Bool {
+        guard !connecting, cellularStep == .none, !devices.isEmpty else { return false }
+        lastError = nil
+        lastFault = nil
+        cellularStep = .turnOnAirplane
+        statusMessage = L10n.t("cellular.step.turn_on")
+        recordTimeline("cellular-guide-start")
+
+        // 1. Wait up to 35s for user to turn on Airplane Mode (or join Wi-Fi) and return to PhoneDive.
+        let offDeadline = ContinuousClock.now.advanced(by: .seconds(35))
+        var leftCellular = false
+        while !Task.isCancelled && cellularStep != .none && ContinuousClock.now < offDeadline {
+            let kind = await NetworkKind.current(timeoutMs: 250)
+            lastNetworkKind = kind
+            if kind != .cellular && kind != .unknown && UIApplication.shared.applicationState == .active {
+                leftCellular = true
+                break
+            }
+            try? await Task.sleep(for: .milliseconds(150))
+        }
+        guard !Task.isCancelled && cellularStep != .none else {
+            cellularStep = .none
+            return false
+        }
+        guard leftCellular else {
+            cellularStep = .none
+            lastFault = .cellularOnly
+            lastError = L10n.t("cellular.timeout")
+            statusMessage = lastError!
+            return false
+        }
+
+        // 2. Open the paired loopback link while offline / on Wi-Fi.
+        let cameFromWiFi = (lastNetworkKind == .wifi)
+        cellularStep = .connectingOffline
+        statusMessage = L10n.t("cellular.step.connecting")
+        try? await Task.sleep(for: .milliseconds(550))
+        guard !Task.isCancelled && cellularStep != .none else {
+            cellularStep = .none
+            return false
+        }
+        let connected = await connect()
+        guard connected, !Task.isCancelled, cellularStep != .none else {
+            cellularStep = .none
+            return false
+        }
+        if cameFromWiFi {
+            cellularStep = .none
+            recordTimeline("cellular-joined-wifi")
+            return true
+        }
+
+        // 3. Prompt user to turn Airplane Mode off so 5G/LTE returns while the paired link stays alive.
+        cellularStep = .turnOffAirplane
+        statusMessage = L10n.t("cellular.step.turn_off")
+        let onDeadline = ContinuousClock.now.advanced(by: .seconds(35))
+        var backOnline = false
+        while !Task.isCancelled && cellularStep != .none && ContinuousClock.now < onDeadline {
+            let kind = await NetworkKind.current(timeoutMs: 250)
+            lastNetworkKind = kind
+            if (kind == .cellular || kind == .wifi) && UIApplication.shared.applicationState == .active {
+                backOnline = true
+                break
+            }
+            try? await Task.sleep(for: .milliseconds(150))
+        }
+        guard !Task.isCancelled && cellularStep != .none else {
+            cellularStep = .none
+            return isReady
+        }
+        guard backOnline else {
+            cellularStep = .none
+            lastError = L10n.t("cellular.restore_hint")
+            statusMessage = lastError!
+            return isReady
+        }
+
+        cellularStep = .verifying
+        statusMessage = L10n.t("cellular.step.verifying")
+        try? await Task.sleep(for: .milliseconds(350))
+        cellularStep = .none
+        recordTimeline("cellular-live-ok")
+        return isReady
+    }
+
+    func cancelGuidedCellular() {
+        cellularTask?.cancel()
+        cellularTask = nil
+        cellularStep = .none
+    }
+
     func forgetAllPairings() async {
+        cancelGuidedCellular()
         await disconnect()
         guard let client else { return }
         for d in devices {
@@ -886,11 +1046,13 @@ final class PhoneController {
         return false
     }
 
-    private func attachSession(_ newSession: DeviceSession, name: String) async -> Bool {
+    private func attachSession(_ newSession: DeviceSession, name: String, keepCaptureOnFailure: Bool = false) async -> Bool {
         session = newSession
         UserDefaults.standard.set(newSession.device.id.rawValue, forKey: lastDeviceIDKey)
         inputReady = false
-        latestFrame = nil
+        if !keepCaptureOnFailure {
+            latestFrame = nil
+        }
         statusMessage = L10n.f("ctrl.connected_to", name)
 
         framesTask = Task { [weak self] in
@@ -905,17 +1067,28 @@ final class PhoneController {
                 for try await update in newSession.events {
                     guard let self, !Task.isCancelled else { break }
                     self.handleSessionUpdate(update)
-                    if case .ended = update.event { await self.disconnect(); return }
+                    if case .ended = update.event {
+                        if self.nativePNGPaused && !self.sharingDisplay {
+                            await self.detachControlSessionOnly()
+                        } else {
+                            await self.disconnect()
+                        }
+                        return
+                    }
                 }
             } catch {
                 guard let self, !Task.isCancelled else { return }
                 self.lastError = error.localizedDescription
                 self.statusMessage = L10n.f("ctrl.session_ended", error.localizedDescription)
-                await self.disconnect()
+                if self.nativePNGPaused && !self.sharingDisplay {
+                    await self.detachControlSessionOnly()
+                } else {
+                    await self.disconnect()
+                }
             }
         }
 
-        // Wait up to 4 seconds for first frame + inputReady
+        // Wait up to 4 seconds for inputReady (and first frame unless external capture paused native PNGs).
         let deadline = ContinuousClock.now.advanced(by: .seconds(4))
         while !Task.isCancelled && hasSession && ContinuousClock.now < deadline && !isReady {
             try? await Task.sleep(for: .milliseconds(100))
@@ -924,7 +1097,11 @@ final class PhoneController {
         guard isReady, !Task.isCancelled else {
             lastError = lastError ?? L10n.t("ctrl.disconnected")
             statusMessage = lastError!
-            await disconnect()
+            if keepCaptureOnFailure {
+                await detachControlSessionOnly()
+            } else {
+                await disconnect()
+            }
             return false
         }
         return true
@@ -965,6 +1142,25 @@ final class PhoneController {
         default:
             break
         }
+    }
+
+    /// Drops only the paired HID/RSD session while preserving external capture (`nativePNGPaused` /
+    /// ScreenCaptureKit / WebRTC) so silent control recovery can replace it without tearing down the call.
+    private func detachControlSessionOnly() async {
+        launcher.cancel()
+        eventsTask?.cancel(); eventsTask = nil
+        framesTask?.cancel(); framesTask = nil
+        let previous = session
+        session = nil
+        inputReady = false
+        lastMutationAxMs = 0
+        lastAxVisualHash = 0
+        lastAxSnapshot = nil
+        lastAxSeqSeen = 0
+        cachedObservation = nil
+        lastLoggedAxMode = ""
+        phonedive_cancel_fast_op(0)
+        await previous?.disconnect()
     }
 
     func disconnect() async {
@@ -1013,8 +1209,7 @@ final class PhoneController {
         }
 
         // If the native AX worker is not connected yet or caller asked for non-blocking capture, never stall (Action #22).
-        let status = uiTree.statusSummary.lowercased()
-        let workerHealthy = status.contains("ready") || status.contains("connected") || status.contains("ok") || uiTree.latestArrivedMs > 0
+        let workerHealthy = uiTree.isConnected || uiTree.latestArrivedMs > 0
         let effectiveWait = workerHealthy ? max(0, maxWaitMs) : 0
 
         // Visual frame changed (e.g. manual user tap/scroll) or post-mutation: require a newer dump.
@@ -1788,17 +1983,73 @@ final class PhoneController {
         return ActionOutcome(ok: false, note: "timed out waiting \(timeoutMs)ms for \"\(target)\"")
     }
 
-    /// If the user tapped the Live Activity and brought PhoneDive to the foreground mid-task,
-    /// cleanly return to the target app before capturing the next screenshot or executing taps.
-    func returnToLastTargetAppIfForeground() async {
-        guard UIApplication.shared.applicationState == .active,
-              let bundle = lastTargetBundleID,
-              bundle != Bundle.main.bundleIdentifier,
+    /// Pre-warms installed app catalog while the ScreenCaptureKit picker is open so the first launch has 0 lookup latency.
+    func warmForSkydive() {
+        _ = phonedive_refresh_apps()
+    }
+
+    /// Clears `lastTargetBundleID` when the foreground app switches unexpectedly outside a PhoneDive launch.
+    func clearLastTargetBundleIfSwitched() {
+        lastTargetBundleID = nil
+    }
+
+    /// Brings PhoneDive to the foreground when notifications are off and the owner needs to see a question/approval.
+    func bringPhoneDiveToFront() async {
+        guard UIApplication.shared.applicationState != .active,
+              let own = Bundle.main.bundleIdentifier,
               launcher.isAvailable else { return }
-        let before = currentViewportSample()
-        let res = await launcher.launch(bundleID: bundle)
-        if res.ok {
-            _ = await waitUntilSettled(before: before, action: .appLaunch)
+        _ = await launcher.launch(bundleID: own)
+    }
+
+    /// Silently replaces the paired HID/RSD session on the existing approved tunnel without tearing down
+    /// ScreenCaptureKit display sharing or the active WebRTC call.
+    func reconnectControlKeepingCapture(keepPNGPaused: Bool = true) async -> Bool {
+        guard !connecting, tunnelConnected,
+              let nativeSessions, let pairingPersistence, let activeRoute else { return false }
+        let shouldPausePNG = keepPNGPaused || nativePNGPaused
+        connecting = true
+        defer {
+            connecting = false
+            if shouldPausePNG { setNativePNGPaused(true) }
+        }
+        let wanted = reachableDevice?.id ?? devices.first?.id
+        await detachControlSessionOnly()
+
+        do {
+            let outcome = try await DirectLoopbackConnector.connectDiscoveringPort(
+                nativeSessions: nativeSessions,
+                persistence: pairingPersistence,
+                route: activeRoute,
+                deviceID: wanted,
+                hints: nil,
+                allowSweep: true
+            )
+            discoveredPort = outcome.port
+            if shouldPausePNG { setNativePNGPaused(true) }
+            let ok = await attachSession(outcome.session, name: outcome.session.device.name, keepCaptureOnFailure: true)
+            if ok && shouldPausePNG { setNativePNGPaused(true) }
+            return ok
+        } catch {
+            return false
+        }
+    }
+
+    /// If the user tapped the Live Activity or switched to PhoneDive to reply/confirm mid-task,
+    /// cleanly return to the target app (or Home if none) before continuing.
+    func returnToLastTargetAppIfForeground() async {
+        guard UIApplication.shared.applicationState == .active else { return }
+        if let bundle = lastTargetBundleID,
+           bundle != Bundle.main.bundleIdentifier,
+           launcher.isAvailable {
+            let before = nativePNGPaused ? nil : currentViewportSample()
+            let res = await launcher.launch(bundleID: bundle)
+            if res.ok && !nativePNGPaused {
+                _ = await waitUntilSettled(before: before, action: .appLaunch)
+            }
+            return
+        }
+        if nativePNGPaused {
+            _ = await performSkydiveGesture(.home)
         }
     }
 
@@ -2137,6 +2388,10 @@ final class PhoneController {
                     self.markScreenMutated()
                     return true
                 case .spotlight:
+                    if phonedive_fast_input_available(), await NativeFastInput.performShortcut(1) {
+                        self.markScreenMutated()
+                        return true
+                    }
                     try await self.performSwipe(
                         session: session,
                         from: mapped(0.5, 0.35),
@@ -2146,6 +2401,10 @@ final class PhoneController {
                     self.markScreenMutated()
                     return true
                 case .switcher:
+                    if phonedive_fast_input_available(), await NativeFastInput.performShortcut(2) {
+                        self.markScreenMutated()
+                        return true
+                    }
                     try await self.performSwipe(
                         session: session,
                         from: mapped(0.5, 0.98),
@@ -2326,6 +2585,12 @@ private enum NativeFastInput {
             text.withCString { ptr in
                 phonedive_type_ascii(ptr, interKeyMs, cCallback)
             }
+        }
+    }
+
+    static func performShortcut(_ kind: UInt8) async -> Bool {
+        await runCancellable {
+            phonedive_perform_shortcut(kind, cCallback)
         }
     }
 

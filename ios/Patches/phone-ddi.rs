@@ -17,6 +17,40 @@ mod phone_ddi {
     }
 
     static REQUEST: Mutex<Option<Request>> = Mutex::new(None);
+    static STAGED_DIR: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
+
+    /// Registers a pre-downloaded local directory containing verified Cryptex1 DDI files
+    /// (fetched before starting the local loopback VPN, with HTTP Range resume).
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn skyphone_set_ddi_dir(path: *const std::ffi::c_char) {
+        let next = if path.is_null() {
+            None
+        } else {
+            unsafe { std::ffi::CStr::from_ptr(path) }
+                .to_str()
+                .ok()
+                .filter(|s| !s.is_empty())
+                .map(std::path::PathBuf::from)
+        };
+        if let Ok(mut slot) = STAGED_DIR.lock() {
+            *slot = next;
+        }
+    }
+
+    fn load_staged_assets(dir: &std::path::Path) -> Option<Cryptex1Assets> {
+        let mut parts = Vec::with_capacity(FILES.len());
+        for file in FILES {
+            let bytes = std::fs::read(dir.join(file.0)).ok()?;
+            if !valid(&bytes, file) {
+                return None;
+            }
+            parts.push(bytes);
+        }
+        let [manifest, trust, info, hash, image]: [Vec<u8>; 5] = parts.try_into().ok()?;
+        let manifest: plist::Dictionary = plist::from_bytes(&manifest).ok()?;
+        let identity = idevice::tss::select_cryptex_build_identity(&manifest).ok()?;
+        Some(Cryptex1Assets::from_parts(image, trust, info, hash, identity.clone()))
+    }
 
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn skyphone_prepare_ddi(device: *const std::ffi::c_char) -> u64 {
@@ -92,9 +126,15 @@ mod phone_ddi {
         Some(request.token)
     }
 
-    const ROOTS: [&str; 2] = [
+    const ROOTS: [&str; 3] = [
         "https://raw.githubusercontent.com/doronz88/DeveloperDiskImage/69c05aa371c3b85178bd293eea030a4bfb40b847/PersonalizedImages/Xcode_iOS_DDI_Cryptex",
         "https://cdn.jsdelivr.net/gh/doronz88/DeveloperDiskImage@69c05aa371c3b85178bd293eea030a4bfb40b847/PersonalizedImages/Xcode_iOS_DDI_Cryptex",
+        "https://fastly.jsdelivr.net/gh/doronz88/DeveloperDiskImage@69c05aa371c3b85178bd293eea030a4bfb40b847/PersonalizedImages/Xcode_iOS_DDI_Cryptex",
+    ];
+    const MIRROR_HOSTS: [&str; 3] = [
+        "raw.githubusercontent.com",
+        "cdn.jsdelivr.net",
+        "fastly.jsdelivr.net",
     ];
     // Xcode 27C47. Never use an unpinned branch, executable mirror response
     // or server-provided path. No phone identifiers go to the mirror.
@@ -199,9 +239,9 @@ mod phone_ddi {
         Ok(response.body)
     }
 
-    // Two mirrors can take up to 186s combined. Reserve another 54s for
+    // Three mirrors can take up to 279s combined. Reserve another 61s for
     // device checks, personalization, transfer and confirmation.
-    pub(super) const PREPARATION_TIMEOUT: Duration = Duration::from_secs(240);
+    pub(super) const PREPARATION_TIMEOUT: Duration = Duration::from_secs(340);
 
     fn download_timeout(file: &str) -> Duration {
         Duration::from_secs(match file {
@@ -211,8 +251,15 @@ mod phone_ddi {
         })
     }
 
-    async fn assets(token: u64, roots: [&str; 2]) -> Result<Cryptex1Assets, PublicFailure> {
-        let mut preferred = 0;
+    async fn assets(token: u64, roots: [&str; 3]) -> Result<Cryptex1Assets, PublicFailure> {
+        // Prefer pre-VPN staged local files if Swift already downloaded & verified them.
+        if let Some(dir) = STAGED_DIR.lock().ok().and_then(|s| s.clone()) {
+            report(token, Stage::Verify);
+            if let Some(bundle) = load_staged_assets(&dir) {
+                return Ok(bundle);
+            }
+        }
+        let mut preferred = 0usize;
         let mut parts = Vec::new();
         for index in 0..FILES.len() {
             report(token, Stage::Download);
@@ -220,7 +267,7 @@ mod phone_ddi {
             let timeout = download_timeout(FILES[index].0);
             let mut failure = Stage::Download;
             let mut part = None;
-            for attempt in 1..=2 {
+            for attempt in 1..=(roots.len() as u8) {
                 let started = std::time::Instant::now();
                 let (stage, error, http_status) = match tokio::time::timeout(timeout, download(roots[preferred], index)).await {
                     Ok(Ok(bytes)) => { part = Some(bytes); break; }
@@ -230,10 +277,10 @@ mod phone_ddi {
                 if matches!(stage, Stage::Verify) { failure = Stage::Verify; }
                 record_failure(token, DownloadFailure {
                     file: FILES[index].0,
-                    mirror: if preferred == 0 { "raw.githubusercontent.com" } else { "cdn.jsdelivr.net" },
+                    mirror: MIRROR_HOSTS[preferred % MIRROR_HOSTS.len()],
                     attempt, duration_ms: started.elapsed().as_millis() as u64, error, http_status,
                 });
-                preferred ^= 1;
+                preferred = (preferred + 1) % roots.len();
             }
             parts.push(part.ok_or_else(|| {
                 report(token, failure);
@@ -521,7 +568,7 @@ mod phone_ddi {
             let mut buf = [0; 512];
             let mut pop = || unsafe { skyphone_ddi_failure(token, buf.as_mut_ptr(), buf.len()) };
             assert_eq!(pop(), 0, "primary mirror needed fallback");
-            let alternate = rt.block_on(assets(token, ["https://127.0.0.1:1", ROOTS[1]])).unwrap();
+            let alternate = rt.block_on(assets(token, ["https://127.0.0.1:1", ROOTS[1], ROOTS[2]])).unwrap();
             let len = pop();
             assert_eq!(pop(), 0);
             skyphone_finish_ddi(token);

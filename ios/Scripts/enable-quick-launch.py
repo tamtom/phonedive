@@ -31,7 +31,7 @@ text = (
     .replace(capture_anchor, capture_insert)
     .replace(select, select + """
                 op = fast_input::next_op() => {
-                    if let Err(failure) = fast_input::execute(op, &mut universal_hid, keyboard_service_id, &mut cleanup).await {
+                    if let Err(failure) = fast_input::execute(op, &mut universal_hid, keyboard_service_id, &mut indigo_hid, &mut cleanup).await {
                         break 'probe Err(failure);
                     }
                 }

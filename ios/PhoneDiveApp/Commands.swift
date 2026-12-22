@@ -222,7 +222,7 @@ enum Grammar {
             guard words.isEmpty && quotes.isEmpty && (nums.count == 4 || nums.count == 5) else { return nil }
             return Cmd(verb: verb, nums: Array(nums.prefix(5)), raw: s)
         case "stroke":
-            guard let coords = parseCoordNums(rest), coords.count >= 4, coords.count <= 64, coords.count % 2 == 0 else {
+            guard let coords = parseCoordNums(rest), coords.count >= 4, coords.count <= 256, coords.count % 2 == 0 else {
                 return nil
             }
             return Cmd(verb: "stroke", nums: coords, raw: s)

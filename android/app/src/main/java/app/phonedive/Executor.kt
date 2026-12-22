@@ -37,12 +37,10 @@ class Outcome(val ok: Boolean, val note: String)
 class Executor(private val svc: AgentService) {
     private var lastGestureEnd = 0L
 
-    fun isPasswordInput(type: Int): Boolean = when (type and (InputType.TYPE_MASK_CLASS or InputType.TYPE_MASK_VARIATION)) {
-        0x81, 0x91, 0xe1, 0x12 -> true // textPassword, visiblePassword, webPassword, numberPassword
-        else -> false
-    }
+    fun isPasswordInput(type: Int, vararg fieldCues: CharSequence?): Boolean =
+        EditorSecurity.isSensitiveInputType(type, *fieldCues)
 
-    suspend fun run(cmd: Cmd, obs: Observation): Outcome = when (cmd.verb) {
+    suspend fun run(cmd: Cmd, obs: Observation, allowSensitive: Boolean = false): Outcome = when (cmd.verb) {
         "tap", "long", "double" -> pointer(cmd, obs)
         "drag" -> drag(cmd, obs)
         "swipe" -> {
@@ -55,7 +53,7 @@ class Executor(private val svc: AgentService) {
         "scroll" -> scroll(cmd, obs)
         "scroll_until" -> scrollUntil(cmd.text ?: "", cmd.word ?: "down", obs)
         "wait_for" -> waitFor(cmd.text ?: "", (cmd.nums.firstOrNull() ?: 6000).toLong().coerceIn(500, 10_000))
-        "type", "replace", "type_enter" -> type(cmd, obs)
+        "type", "replace", "type_enter" -> type(cmd, obs, allowSensitive = allowSensitive)
         "search" -> inAppSearch(cmd.text ?: "", obs)
         "appsearch" -> appSearch(cmd.text ?: "", cmd.word ?: "")
         "key" -> sendKey(cmd.text ?: cmd.word ?: "")
@@ -124,19 +122,31 @@ class Executor(private val svc: AgentService) {
 
     private suspend fun pointer(cmd: Cmd, obs: Observation): Outcome {
         if (obs.sensitiveSystemDialog) return Outcome(false, "blocked over system permission/install dialog")
+        if (!svc.isDeviceInteractiveAndUnlocked()) return Outcome(false, "screen is locked or off")
         val (x, y) = refreshPoint(cmd, obs) ?: return Outcome(false, "target missing, ambiguous, disabled or changed. Inspect the latest screen.")
+        // Zero-delay tap dispatch (Joyride pattern): cursor animates in parallel instead of stalling 60ms before every tap.
         svc.overlay.cursorTo(x, y, press = true)
         val gap = MIN_TAP_GAP_MS - (SystemClock.uptimeMillis() - lastGestureEnd)
-        delay(maxOf(60L, gap))
-        if (refreshPoint(cmd, obs) != (x to y)) return Outcome(false, "target changed before gesture")
+        if (gap > 0) {
+            delay(gap)
+            if (refreshPoint(cmd, obs) != (x to y)) return Outcome(false, "target changed before gesture")
+        }
         val ok = when (cmd.verb) {
-            "long" -> stroke(x, y, x, y, 620)
+            "long" -> stroke(x, y, x, y, 600)
             "double" -> doubleTap(x, y)
-            else -> stroke(x, y, x, y, 42)
+            else -> stroke(x, y, x, y, 45)
         }
         if (ok) svc.overlay.ripple(x, y)
         return Outcome(ok, if (ok) "${cmd.verb} done" else "${cmd.verb} failed")
     }
+
+    /** Opens the default launcher's App Drawer directly via `Intent.ACTION_ALL_APPS` (Joyride spotlight pattern). */
+    fun openAppDrawer(): Boolean = runCatching {
+        val home = svc.packageManager.resolveActivity(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME), 0)
+        val pkg = home?.activityInfo?.packageName ?: return false
+        svc.startActivity(Intent(Intent.ACTION_ALL_APPS).setPackage(pkg).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        true
+    }.getOrDefault(false)
 
     private suspend fun drag(cmd: Cmd, obs: Observation): Outcome {
         val (x1, y1, x2, y2) = if (cmd.ref != null && cmd.ref2 != null) {
@@ -206,7 +216,7 @@ class Executor(private val svc: AgentService) {
      * 2. Uses Android 13+ AccessibilityInputConnection.commitText when available (works in WebViews/Flutter/Compose!).
      * 3. Falls back to ACTION_SET_TEXT + caret placement.
      */
-    private suspend fun type(cmd: Cmd, obs: Observation): Outcome {
+    private suspend fun type(cmd: Cmd, obs: Observation, allowSensitive: Boolean = false): Outcome {
         val text = cmd.text ?: return Outcome(false, "nothing to type")
         val targetEl: Element? = when {
             cmd.ref != null -> obs.element(cmd.ref)
@@ -228,14 +238,44 @@ class Executor(private val svc: AgentService) {
         }
         val shouldReplace = cmd.verb == "replace"
         val shouldSubmit = cmd.verb == "type_enter"
-        // Check Android 13+ IME InputConnection (handles custom editors/WebViews even without a focusable AccessibilityNode!).
+        // Check Android 13+ IME InputConnection (handles custom/tree-less editors & WebViews across all providers!).
         if (Build.VERSION.SDK_INT >= 33) {
             val ime = svc.inputMethod
             val info = ime?.currentInputEditorInfo
             val conn = if (ime != null && ime.currentInputStarted) ime.currentInputConnection else null
-            if (conn != null && info != null && !isPasswordInput(info.inputType)) {
+            val activeWinId = svc.screen.activeWindowId()
+            val imeCues = info?.let {
+                listOfNotNull(it.hintText, it.label, it.fieldName)
+                    .map { s -> s.toString().trim() }
+                    .filter { s -> s.isNotEmpty() }
+                    .joinToString(" ")
+            }.orEmpty()
+            val nodeSensitive = node != null && (
+                node.isPassword || EditorSecurity.isSensitiveInputType(
+                    node.inputType,
+                    node.hintText,
+                    node.contentDescription,
+                    node.viewIdResourceName,
+                    runCatching { node.labeledBy?.text }.getOrNull(),
+                    imeCues,
+                )
+            )
+            val imeSensitive = info != null && EditorSecurity.isSensitiveInputType(
+                info.inputType,
+                info.hintText,
+                info.label,
+                info.fieldName,
+                node?.hintText,
+                node?.contentDescription,
+                node?.viewIdResourceName,
+            )
+            val treeLessAllowed = node == null && info != null &&
+                (allowSensitive || svc.editorBinding?.matches(activeWinId, info.packageName, info.inputType, imeCues) == true)
+            val nodeAllowed = node != null && (allowSensitive || !nodeSensitive)
+            val imeAllowed = info != null && (allowSensitive || !imeSensitive)
+            if (conn != null && imeAllowed && (nodeAllowed || treeLessAllowed)) {
                 val existing = node?.let { if (it.isShowingHintText) "" else it.text?.toString().orEmpty() } ?: ""
-                if (shouldReplace || existing.isNotEmpty()) {
+                if (shouldReplace && existing.isNotEmpty()) {
                     conn.performContextMenuAction(android.R.id.selectAll)
                 }
                 conn.commitText(text, 1, null)
@@ -252,12 +292,29 @@ class Executor(private val svc: AgentService) {
             }
         }
         node ?: return Outcome(false, "no text field is focused; tap a field first")
-        val args = Bundle().apply { putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text) }
+        val fallbackSensitive = node.isPassword || EditorSecurity.isSensitiveInputType(
+            node.inputType,
+            node.hintText,
+            node.contentDescription,
+            node.viewIdResourceName,
+            runCatching { node.labeledBy?.text }.getOrNull(),
+        )
+        if (!allowSensitive && fallbackSensitive) {
+            return Outcome(false, "refused to type into password field without explicit approval")
+        }
+        val existingText = if (node.isShowingHintText) "" else node.text?.toString().orEmpty()
+        val (finalText, caretPos) = if (!shouldReplace && existingText.isNotEmpty()) {
+            EditorSecurity.spliceText(existingText, node.textSelectionStart, node.textSelectionEnd, text)
+                ?: ((existingText + text) to (existingText.length + text.length))
+        } else {
+            text to text.length
+        }
+        val args = Bundle().apply { putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, finalText) }
         val ok = node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
         if (ok) {
             val end = Bundle().apply {
-                putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, text.length)
-                putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, text.length)
+                putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, caretPos)
+                putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, caretPos)
             }
             node.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, end)
             val r = Rect().also(node::getBoundsInScreen)
@@ -293,9 +350,9 @@ class Executor(private val svc: AgentService) {
                     "cut", "ctrl+x" -> { conn.performContextMenuAction(android.R.id.cut); return Outcome(true, "cut") }
                     "undo", "ctrl+z" -> { conn.performContextMenuAction(android.R.id.undo); return Outcome(true, "undid") }
                     "tab" -> {
-                        val action = info?.imeOptions?.and(EditorInfo.IME_MASK_ACTION) ?: 0
-                        if (action == EditorInfo.IME_ACTION_NEXT) {
-                            conn.performEditorAction(EditorInfo.IME_ACTION_NEXT); return Outcome(true, "next field")
+                        val nav = info?.let { EditorSecurity.safeNavigationAction("tab", it.imeOptions) }
+                        if (nav != null) {
+                            conn.performEditorAction(nav); return Outcome(true, "next field")
                         }
                     }
                     "search" -> { conn.performEditorAction(EditorInfo.IME_ACTION_SEARCH); return Outcome(true, "submitted search") }
@@ -680,13 +737,14 @@ class Executor(private val svc: AgentService) {
 
     /** Executes a normalized gesture translated from OpenAI Skydive's desktop command stream. */
     suspend fun executeSkydiveGesture(gesture: SkydiveGesture): Boolean {
+        if (!svc.isDeviceInteractiveAndUnlocked()) return false
         val (w, h) = svc.screen.size()
         return when (gesture) {
             is SkydiveGesture.Tap -> {
                 val x = (gesture.x.toFloat() * (w - 1)).coerceIn(1f, w - 2f)
                 val y = (gesture.y.toFloat() * (h - 1)).coerceIn(1f, h - 2f)
                 svc.overlay.cursorTo(x, y, press = true)
-                val ok = stroke(x, y, x, y, 42)
+                val ok = stroke(x, y, x, y, 45)
                 if (ok) svc.overlay.ripple(x, y)
                 ok
             }
@@ -705,7 +763,7 @@ class Executor(private val svc: AgentService) {
             SkydiveGesture.Enter -> enter().ok
             SkydiveGesture.Erase -> sendKey("backspace").ok
             SkydiveGesture.Home -> svc.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME)
-            SkydiveGesture.Spotlight -> svc.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME)
+            SkydiveGesture.Spotlight -> openAppDrawer() || svc.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME)
             SkydiveGesture.Switcher -> svc.performGlobalAction(AccessibilityService.GLOBAL_ACTION_RECENTS)
             is SkydiveGesture.Open -> open(gesture.appName, null).ok
         }
@@ -772,7 +830,7 @@ class Executor(private val svc: AgentService) {
     }
 
     private companion object {
-        const val MIN_TAP_GAP_MS = 160L
-        const val MIN_DRAW_GAP_MS = 45L
+        const val MIN_TAP_GAP_MS = 45L
+        const val MIN_DRAW_GAP_MS = 35L
     }
 }

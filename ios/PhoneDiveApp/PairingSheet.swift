@@ -60,6 +60,7 @@ struct PairingSheet: View {
                         stepCard(2, t("pair.step2"), pairSubtitle, pairState) { pairBody }
                         stepCard(3, t("pair.step3"), connectSubtitle, connectState) { connectBody }
                         if let fault = c.lastFault, !c.isReady { faultCard(fault) }
+                        if c.cellularStep != .none { cellularGuideCard }
                         if c.preparingDDI { ddiProgressCard }
                         if connectState == .done { doneBanner }
                         if c.isReady { tapTestCard }
@@ -256,18 +257,49 @@ struct PairingSheet: View {
         }
     }
 
-    private var ddiProgressCard: some View {
-        HStack(spacing: 12) {
-            ProgressView().tint(.cyan)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(t("ddi.preparing_title"))
+    private var cellularGuideCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 10) {
+                ProgressView().tint(.cyan)
+                Text(t("cellular.guide_title"))
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(.white)
-                Text(t(c.ddiStage.localizationKey))
-                    .font(.caption)
-                    .foregroundStyle(.cyan)
+                Spacer()
+                Button(t("common.cancel"), role: .destructive) {
+                    c.cancelGuidedCellular()
+                }
+                .font(.caption.weight(.semibold))
             }
-            Spacer()
+            Text(c.statusMessage)
+                .font(.caption)
+                .foregroundStyle(.cyan)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(14)
+        .background(bgCard, in: RoundedRectangle(cornerRadius: 16))
+        .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color.cyan.opacity(0.5), lineWidth: 1))
+    }
+
+    private var ddiProgressCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 12) {
+                ProgressView().tint(.cyan)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(t("ddi.preparing_title"))
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.white)
+                    Text(c.ddiStage == .download && c.ddiDownloadPercent > 0
+                         ? String(format: t("ddi.downloading_pct"), c.ddiDownloadPercent)
+                         : t(c.ddiStage.localizationKey))
+                        .font(.caption)
+                        .foregroundStyle(.cyan)
+                }
+                Spacer()
+            }
+            if c.ddiStage == .download && c.ddiDownloadPercent > 0 {
+                ProgressView(value: Double(c.ddiDownloadPercent), total: 100)
+                    .tint(.cyan)
+            }
         }
         .padding(14)
         .background(bgCard, in: RoundedRectangle(cornerRadius: 16))
@@ -302,6 +334,10 @@ struct PairingSheet: View {
                 } else if fault.fix == .prepareDDI && !c.preparingDDI {
                     primaryButton(t("ddi.prepare_btn"), systemImage: "arrow.down.circle.fill") {
                         Task { _ = await c.prepareDeveloperImage() }
+                    }
+                } else if fault == .cellularOnly && c.cellularStep == .none {
+                    primaryButton(t("cellular.start_btn"), systemImage: "airplane") {
+                        c.startGuidedCellular()
                     }
                 }
                 secondaryButton(copiedReport ? t("fault.report_copied") : t("fault.copy_report"),

@@ -774,6 +774,17 @@ public enum ExecutionHealthGate {
 final class NativeUITreeClient {
     var isAvailable: Bool { phonedive_ax_tree_available() }
 
+    /// True only when the DTX accessibility connection is actively subscribed (false while reconnecting).
+    var isConnected: Bool { phonedive_ax_connected() }
+
+    /// Latest foreground app PID reported by `remoteAXService` (`0` when unavailable/disconnected).
+    var frontPID: Int32 { phonedive_ax_front_pid() }
+
+    /// Reopens the `remoteAXService` DTX stream without disturbing the paired HID/VPN tunnel.
+    func reopen() {
+        phonedive_ax_reopen()
+    }
+
     func nowMs() -> UInt64 {
         phonedive_ax_tree_now_ms()
     }

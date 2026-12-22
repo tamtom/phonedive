@@ -50,6 +50,7 @@ public enum MicMode: String, CaseIterable, Identifiable, Sendable {
 
 public enum TtsMode: String, CaseIterable, Identifiable, Sendable {
     case off = "off"
+    case neural = "neural"
     case gemini = "gemini_tts"
     case system = "system"
 
@@ -230,6 +231,11 @@ final class PhoneDivePrefs {
     }
     var ttsMode: TtsMode {
         didSet { defaults.set(ttsMode.rawValue, forKey: "tts_mode") }
+    }
+    /// True (default): keep the Skydive microphone open while speaking replies so you can interrupt.
+    /// False: pause the Skydive microphone during speaker playback + 250 ms echo tail.
+    var listenWhileSpeaking: Bool {
+        didSet { defaults.set(listenWhileSpeaking, forKey: "listen_while_speaking") }
     }
     /// Idle disconnect seconds for Gemini Live (45s default, or 600s = 10 min with silence keep-alive).
     /// Gemini Live: true = no speech after a phone action (speak only for a question).
@@ -413,6 +419,7 @@ final class PhoneDivePrefs {
         self.sttModel = d.string(forKey: "stt_model") ?? "gemini-transcribe-live-1"
         self.pauseMs = d.object(forKey: "pause_ms") as? Int ?? 800
         self.ttsMode = TtsMode(rawValue: d.string(forKey: "tts_mode") ?? "off") ?? .off
+        self.listenWhileSpeaking = d.object(forKey: "listen_while_speaking") as? Bool ?? true
         self.liveIdleDisconnectSeconds = d.object(forKey: "live_idle_sec") as? Int ?? 600
         self.quietAfterActions = d.object(forKey: "quiet_after_actions") as? Bool ?? true
 

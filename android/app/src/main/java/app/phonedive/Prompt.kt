@@ -96,6 +96,8 @@ object Prompt {
 
     private val visual = Regex("(?i)\\b(see|look|image|photo|picture|color|colour|icon|screen|video|draw|sketch|doodle|paint|canvas|illustrate)\\b|صوره|صورة|شوف|شكل|لون|الشاشه|الشاشة|فيديو|ارسم|رسم|تلوين|خربش")
     private val drawingRx = Regex("(?i)\\b(draw|sketch|doodle|paint|canvas|illustrate)\\b|ارسم|رسم|تلوين|خربش")
+    private val visualAppRx = Regex("(?i)draw|sketch|paint|canvas|ibis|procreate|infinitepainter|krita|artflow|mediabang|concepts|whiteboard")
     fun visual(text: String) = visual.containsMatchIn(text)
     fun drawing(text: String) = drawingRx.containsMatchIn(text)
+    fun isVisualApp(pkg: String, app: String) = visualAppRx.containsMatchIn(pkg) || visualAppRx.containsMatchIn(app)
 }

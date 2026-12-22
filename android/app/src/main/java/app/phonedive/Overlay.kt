@@ -81,14 +81,19 @@ class Overlay(private val svc: AgentService) {
     private var confirmTick: Runnable? = null
     private var answerCard: View? = null
     private var commandBar: View? = null
+    private var endPill: View? = null
 
     fun show() {
         if (shown) return
         shown = true
+        dismissEndPill()
+        canvasView.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+        pill.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
         val full = WindowManager.LayoutParams(
             WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON or
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
             PixelFormat.TRANSLUCENT,
         ).apply {
@@ -125,6 +130,49 @@ class Overlay(private val svc: AgentService) {
         canvasView.reset()
     }
 
+    /** Non-interactive 5-second session-end pill that outlives VoiceService (Joyride pattern). */
+    fun showEndPill(message: String, durationMs: Long = 5_000L) = main.post {
+        hide()
+        dismissEndPill()
+        if (!svc.isDeviceInteractiveAndUnlocked()) return@post
+        val notice = TextView(svc).apply {
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+            background = GradientDrawable().apply {
+                setColor(0xF0101014.toInt())
+                cornerRadius = dp(24f)
+                setStroke(maxOf(1, dp(1f).toInt()), 0x55FFFFFF)
+            }
+            text = message
+            textSize = 13.5f
+            setTextColor(Color.WHITE)
+            setPadding(dp(16f).toInt(), dp(8f).toInt(), dp(16f).toInt(), dp(8f).toInt())
+            gravity = Gravity.CENTER
+        }
+        val lp = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT,
+        ).apply {
+            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            y = dp(42f).toInt()
+            layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+            title = "PhoneDive session end"
+        }
+        runCatching {
+            wm.addView(notice, lp)
+            endPill = notice
+            notice.postDelayed({ if (endPill === notice) dismissEndPill() }, durationMs)
+        }
+    }
+
+    private fun dismissEndPill() {
+        val view = endPill ?: return
+        endPill = null
+        runCatching { if (view.parent != null) wm.removeViewImmediate(view) }
+    }
+
     // ---- Smart Anchored Movable Answer Card (ported from Freedive AnswerPlacement + AnswerOverlay) ----
 
     @SuppressLint("ClickableViewAccessibility")
@@ -135,6 +183,7 @@ class Overlay(private val svc: AgentService) {
         val textRtl = Words.hasArabic(text)
         val (sw, sh) = svc.screen.size()
         val box = LinearLayout(svc).apply {
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
             orientation = LinearLayout.VERTICAL
             val pad = dp(14f).toInt()
             setPadding(pad, dp(10f).toInt(), pad, pad)
@@ -282,6 +331,7 @@ class Overlay(private val svc: AgentService) {
         val uiRtl = Strings.isRtl(svc.prefs.appLanguage)
         val (sw, _) = svc.screen.size()
         val box = LinearLayout(svc).apply {
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
             orientation = LinearLayout.VERTICAL
             val pad = dp(14f).toInt()
             setPadding(pad, dp(12f).toInt(), pad, pad)
@@ -385,6 +435,7 @@ class Overlay(private val svc: AgentService) {
         val rtl = Words.hasArabic(question) || Strings.isRtl(svc.prefs.appLanguage)
         val isAuto = autoProceedSec > 0
         val box = LinearLayout(svc).apply {
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
             orientation = LinearLayout.VERTICAL
             val pad = dp(16f).toInt(); setPadding(pad, pad, pad, dp(12f).toInt())
             background = GradientDrawable().apply {

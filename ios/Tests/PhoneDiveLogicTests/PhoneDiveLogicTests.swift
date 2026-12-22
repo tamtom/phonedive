@@ -850,4 +850,43 @@ struct CanvasDrawingTests {
         let tailPlan = StrokeTrajectory.buildPolyline(gridNums: [640, 660, 740, 640, 800, 580, 820, 500], width: w, height: h)!
         #expect(tailPlan.points.count >= 10 && tailPlan.points.count <= 48)
     }
+
+    @Test("ControlReadiness stays ready during Skydive silent recovery without native PNG frames")
+    func controlReadinessSkydiveVsNativePNG() {
+        // Skydive mode (nativePNGPaused = true, sharingDisplay = false): ready as soon as HID session is ready even with nil frame.
+        #expect(ControlReadiness.isReady(
+            hasSession: true, inputReady: true, sharingDisplay: false, nativePNGPaused: true, frameAgeSeconds: nil
+        ) == true)
+        #expect(ControlReadiness.isReady(
+            hasSession: true, inputReady: false, sharingDisplay: false, nativePNGPaused: true, frameAgeSeconds: nil
+        ) == false)
+
+        // Display sharing mode (non-Skydive) still requires at least one delivered frame, regardless of age.
+        #expect(ControlReadiness.isReady(
+            hasSession: true, inputReady: true, sharingDisplay: true, nativePNGPaused: true, frameAgeSeconds: nil
+        ) == false)
+        #expect(ControlReadiness.isReady(
+            hasSession: true, inputReady: true, sharingDisplay: true, nativePNGPaused: true, frameAgeSeconds: 15.0
+        ) == true)
+
+        // Normal native PNG mode requires a fresh (< 3s) frame.
+        #expect(ControlReadiness.isReady(
+            hasSession: true, inputReady: true, sharingDisplay: false, nativePNGPaused: false, frameAgeSeconds: 0.4
+        ) == true)
+        #expect(ControlReadiness.isReady(
+            hasSession: true, inputReady: true, sharingDisplay: false, nativePNGPaused: false, frameAgeSeconds: 4.0
+        ) == false)
+    }
+
+    @Test("PCMFormatConverter encodes clamped little-endian Int16 samples safely")
+    func pcmFormatConverterClampsAndEncodes() {
+        let pcm = PCMFormatConverter.float32ToInt16LE([0.0, 1.0, -1.0, 2.5, -2.5, .nan, .infinity])
+        #expect(pcm.count == 14)
+        let decoded: [Int16] = stride(from: 0, to: pcm.count, by: 2).map { idx in
+            let lo = UInt16(pcm[idx])
+            let hi = UInt16(pcm[idx + 1]) << 8
+            return Int16(bitPattern: lo | hi)
+        }
+        #expect(decoded == [0, 32767, -32767, 32767, -32767, 0, 0])
+    }
 }

@@ -15,6 +15,8 @@ packages:
     path: Runtime
   DeviceHubKit:
     path: .build/devicehub/Packages/DeviceHubKit
+  DiveVoice:
+    path: Voice
 targets:
   DeviceHubLive:
     type: library.static
@@ -137,6 +139,11 @@ targets:
         product: DeviceHubPersistence
       - package: DeviceHubKit
         product: DeviceHubTransport
+      - package: DiveVoice
+    postBuildScripts:
+      - name: Strip unused FluidAudio LuxTtsG2p word list
+        basedOnDependencyAnalysis: false
+        script: rm -rf "$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/FluidAudio_LuxTtsG2pResources.bundle"
     settings:
       base:
         CODE_SIGN_ENTITLEMENTS: Templates/EmbeddedTunnel/Host.entitlements
@@ -148,6 +155,7 @@ targets:
         TARGETED_DEVICE_FAMILY: "1"
         SUPPORTS_MACCATALYST: NO
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ENABLE_USER_SCRIPT_SANDBOXING: NO
 schemes:
   PhoneDive:
     build:

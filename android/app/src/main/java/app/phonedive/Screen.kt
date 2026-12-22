@@ -248,7 +248,7 @@ class Screen(private val svc: AgentService) {
             val root = win.root ?: continue
             val rPkg = root.packageName?.toString().orEmpty()
             if (rPkg == svc.packageName) continue
-            if (rPkg in sensitivePackages) sensitive = true
+            if (SystemUiPolicy.isSensitiveSystemWindow(win.type, rPkg, root)) sensitive = true
             if (win.type == AccessibilityWindowInfo.TYPE_APPLICATION && activePkg != null && rPkg != activePkg && rPkg !in splitPkgs) continue
             if (pkg.isEmpty() && win.type == AccessibilityWindowInfo.TYPE_APPLICATION) {
                 pkg = rPkg
@@ -272,7 +272,15 @@ class Screen(private val svc: AgentService) {
         fun add(node: AccessibilityNodeInfo, r: Rect, role: String, label: String, value: String, flags: List<String>) {
             if (label.isNotEmpty() && !seen.add(label + "@" + r.centerX() / 12 + "," + r.centerY() / 12)) return
             val vid = node.viewIdResourceName.orEmpty()
-            out += Element(out.size + 1, node, r, role, label, value, vid, node.isEditable, node.isScrollable, node.isPassword, flags)
+            val isPass = node.isPassword || EditorSecurity.isSensitiveInputType(
+                node.inputType,
+                label,
+                node.hintText,
+                node.contentDescription,
+                vid,
+                runCatching { node.labeledBy?.text }.getOrNull(),
+            )
+            out += Element(out.size + 1, node, r, role, label, value, vid, node.isEditable, node.isScrollable, isPass, flags)
         }
 
         fun walk(node: AccessibilityNodeInfo, insideAction: Boolean, depth: Int) {
@@ -325,6 +333,10 @@ class Screen(private val svc: AgentService) {
     }
 
     private suspend fun captureRawBitmap(allowSplit: Boolean, timeoutMs: Long, retryOnNull: Boolean): Bitmap? {
+        // 30 FPS zero-blink fast path when MediaProjection is active (works for ALL providers!).
+        if (svc.projectionStream.isActive) {
+            svc.projectionStream.latestBitmap()?.let { return it }
+        }
         var bmp: Bitmap? = null
         if (Build.VERSION.SDK_INT >= 34 && !allowSplit) {
             val win = runCatching { svc.windows }.getOrDefault(emptyList())

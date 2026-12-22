@@ -175,6 +175,10 @@ class Agent(private val svc: AgentService) {
         liveClient?.pushScreenIfChanged(force = false)
     }
 
+    fun onWindowChanged() {
+        liveClient?.pushScreenIfChanged(force = true)
+    }
+
     // ---- Voice, PTT, Touch & Pill Input ----
 
     fun onSpeechStart() {
@@ -895,6 +899,7 @@ class Agent(private val svc: AgentService) {
             "always" -> true
             "never" -> false
             else -> task == null || task.lookNext || task.stuck > 0 || obs.labelled < 6 ||
+                Prompt.isVisualApp(obs.pkg, obs.app) ||
                 Prompt.drawing(task.text) || (n == 1 && Prompt.visual(task.text))
         }
         if (wantImage) {
@@ -914,6 +919,7 @@ class Agent(private val svc: AgentService) {
         var obs = ready?.let { runCatching { it.await() }.getOrNull() }
         if (obs != null && (obs.windowSerial != svc.windowSerial || t0 - obs.takenAt > 4500)) obs = null
         if (obs != null && obs.image != null && prefs.screenshots == "auto" && obs.labelled >= 6 &&
+            !Prompt.isVisualApp(obs.pkg, obs.app) &&
             !Prompt.drawing(task.text) && !Prompt.visual(task.text)) { obs.image = null; obs.somAnnotated = false }
         if (obs == null) obs = look(task, n)
         task.lookNext = false
@@ -1146,12 +1152,16 @@ class Agent(private val svc: AgentService) {
         }
 
         // Device action: run safety check first.
+        var allowSensitive = false
         Safety.risk(cmd, obs, svc)?.let { label ->
             if (!task.approved) {
                 val q = if (label.startsWith("!")) Prompt.confirmQuestion(svc, arabic, label.drop(1)) else Prompt.riskyTap(svc, arabic, label)
                 val autoProceed = !Safety.requiresManualApproval(label)
                 when (val outcome = confirmWithUser(q, autoProceed = autoProceed)) {
-                    is ConfirmOutcome.APPROVED -> task.log += "safety check for ${Observation.quote(label)} -> approved"
+                    is ConfirmOutcome.APPROVED -> {
+                        task.log += "safety check for ${Observation.quote(label)} -> approved"
+                        allowSensitive = true
+                    }
                     is ConfirmOutcome.STEERED -> {
                         task.log += "safety check for ${Observation.quote(label)} -> user replied: ${outcome.text}"
                         task.added += outcome.text
@@ -1163,13 +1173,15 @@ class Agent(private val svc: AgentService) {
                         return End.STOPPED
                     }
                 }
+            } else {
+                allowSensitive = true
             }
             task.approved = false
         }
         svc.overlay.state(AgentState.ACTING)
         svc.overlay.detail(step(cmd, obs))
         if (cmd.verb == "scroll") lastScroll = cmd.raw
-        val out = svc.executor.run(cmd, obs)
+        val out = svc.executor.run(cmd, obs, allowSensitive = allowSensitive)
         task.log += "${cmd.raw} -> ${out.note}"
         lastTaskSummary = "${cmd.raw} -> ${out.note}"
         if (out.ok) {
@@ -1348,7 +1360,22 @@ object Safety {
                 val field = cmd.ref?.let { obs.element(it) }
                     ?: cmd.word?.takeIf { it.isNotBlank() }?.let { obs.findByLabel(it) }
                     ?: obs.elements.firstOrNull { it.editable && "focused" in it.flags }
-                if (field?.password == true) return "!" + res.getString(R.string.risk_enter_password)
+                val imeInfo = svc.inputMethod?.currentInputEditorInfo
+                val binding = svc.editorBinding
+                val imeSensitive = (imeInfo != null && EditorSecurity.isSensitiveInputType(
+                    imeInfo.inputType,
+                    imeInfo.hintText,
+                    imeInfo.label,
+                    imeInfo.fieldName,
+                    field?.label,
+                    field?.viewId,
+                )) || (binding != null && EditorSecurity.isSensitiveInputType(
+                    binding.inputType,
+                    binding.fieldCues,
+                    field?.label,
+                    field?.viewId,
+                ))
+                if (field?.password == true || imeSensitive) return "!" + res.getString(R.string.risk_enter_password)
                 if (cmd.verb == "type_enter" && obs.pkg in messaging) return "!" + res.getString(R.string.risk_send_message)
             }
             "enter" -> if (obs.pkg in messaging) return "!" + res.getString(R.string.risk_send_message)

@@ -19,14 +19,14 @@ let package = Package(
                 "PrivacyInfo.xcprivacy",
                 "Resources",
                 "AppIntents.swift", "BackgroundKeepAlive.swift", "ChatGptAuth.swift",
-                "ContentView.swift", "DebugBridge.swift", "DiagnosticsLog.swift",
+                "ContentView.swift", "DDIStaging.swift", "DebugBridge.swift", "DiagnosticsLog.swift",
                 "DirectLoopbackSession.swift", "GeminiLiveClient.swift", "LocalTools.swift",
                 "MemoryStore.swift", "OpenAIRealtimeClient.swift", "PairingBackgroundTask.swift",
                 "PairingSheet.swift", "PhoneController.swift", "PhoneDiveAgent.swift",
                 "PhoneDiveApp.swift", "PhoneDiveBridge.h", "PhoneDivePrefs.swift",
                 "Planners.swift", "Prompt.swift", "ReplyInbox.swift",
                 "SharedDisplay.swift", "SkydiveAuth.swift", "SkydiveCapture.swift", "SkydiveClient.swift",
-                "SkydiveSoloAudio.h", "SkydiveSoloAudio.m",
+                "SkydiveSoloAudio.h", "SkydiveSoloAudio.m", "SkydiveSpokenReply.swift",
                 "VisionEngine.swift", "VoiceIO.swift"
             ],
             sources: [

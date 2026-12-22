@@ -213,6 +213,9 @@
     <string name="cap_som">960px Vision + Set-of-Marks</string>
     <string name="cap_macro">Routine Replay</string>
     <string name="cap_brain">Notifications &amp; Clipboard</string>
+    <string name="cap_fast_capture">30 FPS Fast Screen Capture (MediaProjection)</string>
+    <string name="hint_fast_capture">Optional GPU screen sharing for Gemini Live, Realtime, and turn-based models (~5 ms capture, zero overlay blink). Skydive uses it automatically.</string>
+    <string name="setup_access_desc_samsung">On Samsung Galaxy: open Installed apps → PhoneDive → turn on the top switch. If it is greyed out, tap below for Allow restricted settings.</string>
     <string name="hint_speech_languages">Speech languages (en-US,ar-JO)</string>
     <string name="label_routines">Routines</string>
     <string name="hint_name">Name</string>

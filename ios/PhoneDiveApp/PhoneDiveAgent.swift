@@ -54,7 +54,13 @@ final class PhoneDiveAgent {
     @ObservationIgnored private var conversation = ConversationMemory()
     @ObservationIgnored private let liveActivityBox = LiveActivityBox()
     @ObservationIgnored private let noticeDesk = NoticeDesk()
-    @ObservationIgnored private lazy var sessionNotices = SessionNotices.local(noticeDesk)
+    @ObservationIgnored private lazy var skydiveSpeaker = SkydiveSpokenReply(prefs: prefs) { [weak self] muted in
+        (self?.liveClient as? SkydiveClient)?.setMicMutedForSpeech(muted)
+    }
+    @ObservationIgnored private lazy var sessionNotices = SessionNotices.local(noticeDesk) { [weak self] words in
+        guard let self, self.sessionActive, self.prefs.provider == .skydive else { return }
+        self.skydiveSpeaker.say(words)
+    }
     @ObservationIgnored private var activeConfirmNoticeID: UUID?
     @ObservationIgnored private var earlyOpenedBundle: String?
     @ObservationIgnored private var followUpTask: Task<Void, Never>?
@@ -101,7 +107,14 @@ final class PhoneDiveAgent {
             self.handle(text)
         }
         noticeDesk.onUnseenQuestion = { [weak self] in
-            self?.appendLog("notice: question sent while notification banners are off")
+            guard let self else { return }
+            self.appendLog("notice: question sent while notification banners are off -> bringing PhoneDive forward")
+            if self.sessionActive {
+                Task { await self.controller.bringPhoneDiveToFront() }
+            }
+        }
+        skydiveSpeaker.onLog = { [weak self] msg in
+            self?.appendLog(msg)
         }
         PhoneDiveActivityActions.handler = { [weak self] action in
             self?.appendLog("island: \(action)")
@@ -218,6 +231,10 @@ final class PhoneDiveAgent {
         startLiveActivity()
 
         if prefs.provider.isLive {
+            if prefs.provider == .skydive {
+                // Pre-warm audio output engine while PhoneDive is still in the foreground (iOS 27 ScreenCaptureKit fix).
+                skydiveSpeaker.prepare()
+            }
             setupLiveClient()
             liveClient?.start()
             if listenNow && prefs.micMode != .type {
@@ -244,6 +261,7 @@ final class PhoneDiveAgent {
         followUpTask?.cancel(); followUpTask = nil
         transcriber.stop()
         speaker.stop()
+        skydiveSpeaker.finish()
         liveClient?.close(); liveClient = nil
         resolveConfirm(false)
         resolveAsk(nil)
@@ -265,8 +283,10 @@ final class PhoneDiveAgent {
         followUpTask?.cancel(); followUpTask = nil
         transcriber.stop()
         speaker.stop()
+        skydiveSpeaker.finish()
         liveClient?.close(); liveClient = nil
         if prefs.provider.isLive {
+            if prefs.provider == .skydive { skydiveSpeaker.prepare() }
             setupLiveClient()
             liveClient?.start()
             if prefs.micMode == .live {
@@ -318,6 +338,9 @@ final class PhoneDiveAgent {
     }
 
     func resumePhoneControl() async {
+        if sessionActive && prefs.provider == .skydive {
+            skydiveSpeaker.prepare()
+        }
         guard sessionActive, !starting, !controller.connecting, !controller.isReady,
               !prefs.shareDisplay, !controller.nativePNGPaused else { return }
         let connected = await controller.connect()
@@ -362,9 +385,6 @@ final class PhoneDiveAgent {
             ReplyInboxStore.shared.record(text: t, prompt: self.liveTranscript)
             self.setPhase(.answering, status: self.loc("status.reply"), detail: t)
             self.sessionNotices.answer(t)
-            if self.prefs.provider == .skydive && self.prefs.ttsMode != .off {
-                self.speaker.speak(t)
-            }
         }
         lc.onRms = { [weak self] r in self?.micLevel = r }
         lc.onMicSleep = { [weak self] in self?.setPhase(.idle, status: self?.loc("status.sleeping") ?? "") }
@@ -472,13 +492,17 @@ final class PhoneDiveAgent {
             return
         }
 
-        // 2. Live voice+screen session (Gemini Live / OpenAI Realtime) -> route directly into live session
+        // 2. Live voice+screen session (Skydive / Gemini Live / OpenAI Realtime) -> route directly into live session
         if prefs.provider.isLive {
             Task {
                 if !sessionActive { await startSession(listenNow: false) }
-                guard sessionActive, controller.isReady else { return }
+                guard sessionActive else { return }
                 if liveClient == nil { setupLiveClient() }
+                if prefs.provider == .skydive { skydiveSpeaker.stop() }
                 liveClient?.sendText(text)
+                if prefs.provider == .skydive && controller.isReady {
+                    await controller.returnToLastTargetAppIfForeground()
+                }
             }
             return
         }
@@ -1311,14 +1335,22 @@ final class PhoneDiveAgent {
         let cue = autoProceed
             ? L10n.f("confirm.cue_countdown", lang: lang, cleanQ, Int(cooldown))
             : question
-        speaker.speakCue(cue)
+        if prefs.provider == .skydive {
+            skydiveSpeaker.say(cue)
+        } else {
+            speaker.speakCue(cue)
+        }
 
         confirmToken += 1
         let token = confirmToken
         let noticeID = UUID()
         activeConfirmNoticeID = noticeID
         Task { @MainActor [weak self] in
-            await self?.noticeDesk.showConfirm(id: noticeID, question: question, autoProceedSeconds: Int(cooldown))
+            guard let self else { return }
+            let shown = await self.noticeDesk.showConfirm(id: noticeID, question: question, autoProceedSeconds: Int(cooldown))
+            if !shown && UIApplication.shared.applicationState != .active {
+                await self.controller.bringPhoneDiveToFront()
+            }
         }
         let timeoutSeconds: Double = autoProceed ? cooldown : manualTimeout
         let outcome = await withCheckedContinuation { (cont: CheckedContinuation<ConfirmOutcome, Never>) in
@@ -1351,6 +1383,7 @@ final class PhoneDiveAgent {
     func resolveConfirm(_ yes: Bool) {
         activeConfirmNoticeID = nil
         noticeDesk.withdrawConfirm()
+        skydiveSpeaker.stop()
         if let cont = confirmCont {
             confirmCont = nil
             pendingConfirmQuestion = nil

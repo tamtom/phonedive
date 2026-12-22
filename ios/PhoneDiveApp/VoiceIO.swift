@@ -694,7 +694,7 @@ final class SpeechTranscriber {
     }
 }
 
-/// Bilingual natural TTS engine: `off` | `gemini_tts` (`gemini-3.8-flash-tts`) | `system` (`AVSpeechSynthesizer`).
+/// Bilingual natural TTS engine: `off` | `neural` (Paradee-8M) | `gemini_tts` | `system` (`AVSpeechSynthesizer`).
 @MainActor
 final class SpeechSpeaker: NSObject, AVSpeechSynthesizerDelegate {
     var onFinished: (() -> Void)?
@@ -702,6 +702,8 @@ final class SpeechSpeaker: NSObject, AVSpeechSynthesizerDelegate {
     private let synth = AVSpeechSynthesizer()
     private var player: AVAudioPlayer?
     private var playTask: Task<Void, Never>?
+    private var speechGeneration: UInt64 = 0
+    private var activeSystemUtteranceID: ObjectIdentifier?
     private(set) var speaking = false
 
     init(prefs: PhoneDivePrefs) {
@@ -715,31 +717,60 @@ final class SpeechSpeaker: NSObject, AVSpeechSynthesizerDelegate {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         if synth.isSpeaking { synth.stopSpeaking(at: .immediate) }
-        speakSystem(trimmed)
+        speakSystem(trimmed, trackCompletion: false)
     }
 
     func speak(_ text: String, force: Bool = false) {
         let mode = prefs.ttsMode
-        guard (force || mode != .off), !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard (force || mode != .off), !trimmed.isEmpty else { return }
         stop()
+        speechGeneration &+= 1
+        let gen = speechGeneration
         speaking = true
-        let useGemini = (mode == .gemini || (force && !prefs.geminiKey.isEmpty)) && !prefs.geminiKey.isEmpty
+
+        if mode == .neural {
+            if NeuralReplyVoice.shared.state == .none {
+                NeuralReplyVoice.shared.prepareDownload()
+            }
+            let lang = String(voiceLocale(for: trimmed).prefix { $0 != "-" })
+            if NeuralReplyVoice.shared.canSpeak(language: lang) {
+                playTask = Task { [weak self] in
+                    guard let self else { return }
+                    let ok = await self.speakNeural(trimmed, language: lang)
+                    guard !Task.isCancelled, self.speechGeneration == gen else { return }
+                    if !ok {
+                        self.speakSystem(trimmed, trackCompletion: true)
+                    } else {
+                        self.speaking = false
+                        self.onFinished?()
+                    }
+                }
+                return
+            }
+        }
+
+        let useGemini = (mode == .gemini || (force && mode != .neural && !prefs.geminiKey.isEmpty)) && !prefs.geminiKey.isEmpty
         if useGemini {
             playTask = Task { [weak self] in
                 guard let self else { return }
-                let ok = await self.speakGemini(text)
-                if !ok && !Task.isCancelled { self.speakSystem(text) }
-                else {
+                let ok = await self.speakGemini(trimmed)
+                guard !Task.isCancelled, self.speechGeneration == gen else { return }
+                if !ok {
+                    self.speakSystem(trimmed, trackCompletion: true)
+                } else {
                     self.speaking = false
                     self.onFinished?()
                 }
             }
         } else {
-            speakSystem(text)
+            speakSystem(trimmed, trackCompletion: true)
         }
     }
 
     func stop() {
+        speechGeneration &+= 1
+        activeSystemUtteranceID = nil
         playTask?.cancel(); playTask = nil
         player?.stop(); player = nil
         if synth.isSpeaking { synth.stopSpeaking(at: .immediate) }
@@ -762,11 +793,20 @@ final class SpeechSpeaker: NSObject, AVSpeechSynthesizerDelegate {
         return prefs.primaryLanguage
     }
 
-    private func speakSystem(_ text: String) {
+    private func speakSystem(_ text: String, trackCompletion: Bool) {
         let utt = AVSpeechUtterance(string: text)
         utt.voice = AVSpeechSynthesisVoice(language: voiceLocale(for: text))
         utt.rate = 0.52
+        activeSystemUtteranceID = trackCompletion ? ObjectIdentifier(utt) : nil
         synth.speak(utt)
+    }
+
+    private func speakNeural(_ text: String, language: String) async -> Bool {
+        guard let samples = await NeuralReplyVoice.shared.synthesize(text: text, language: language),
+              !samples.isEmpty,
+              !Task.isCancelled else { return false }
+        let pcm = PCMFormatConverter.float32ToInt16LE(samples)
+        return await playWAVData(wrapPCM24kAsWAV(pcm))
     }
 
     private func speakGemini(_ text: String) async -> Bool {
@@ -792,7 +832,11 @@ final class SpeechSpeaker: NSObject, AVSpeechSynthesizerDelegate {
               let inline = parts.first?["inlineData"] as? [String: Any],
               let b64 = inline["data"] as? String,
               let pcm = Data(base64Encoded: b64) else { return false }
-        let wav = wrapPCM24kAsWAV(pcm)
+        return await playWAVData(wrapPCM24kAsWAV(pcm))
+    }
+
+    private func playWAVData(_ wav: Data) async -> Bool {
+        guard !Task.isCancelled else { return false }
         do {
             try AVAudioSession.sharedInstance().setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .allowBluetoothHFP, .mixWithOthers])
             try AVAudioSession.sharedInstance().setActive(true)
@@ -801,6 +845,10 @@ final class SpeechSpeaker: NSObject, AVSpeechSynthesizerDelegate {
             p.play()
             while p.isPlaying && !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(80))
+            }
+            if Task.isCancelled {
+                p.stop()
+                return false
             }
             return true
         } catch {
@@ -830,7 +878,10 @@ final class SpeechSpeaker: NSObject, AVSpeechSynthesizerDelegate {
     }
 
     nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
+        let finishedID = ObjectIdentifier(utterance)
         Task { @MainActor in
+            guard self.activeSystemUtteranceID == finishedID else { return }
+            self.activeSystemUtteranceID = nil
             self.speaking = false
             self.onFinished?()
         }

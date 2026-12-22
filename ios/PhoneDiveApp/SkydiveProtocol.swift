@@ -701,6 +701,76 @@ public struct SkydiveMicWatch: Sendable {
     }
 }
 
+/// Independent control-channel recovery state machine (adapted from Mobile Dive `ControlRecovery`).
+/// Runs beside inputs: transient slowness keeps inputs flowing; after `expiry` seconds without
+/// a healthy foreground read, it reopens the AX channel first and replaces the control session
+/// on every 3rd attempt — keeping ScreenCaptureKit and WebRTC alive the whole time.
+public struct SkydiveControlRecovery: Equatable, Sendable {
+    public enum Action: Equatable, Sendable { case poll, reopenContext, replaceDriver }
+
+    public private(set) var attempt = 0
+    private var next = 0.0
+    public var paused: Bool { attempt >= 3 }
+    public static let expiry: Double = 2.4
+
+    public init() {}
+
+    public mutating func step(at now: Double, lastValid: Double) -> Action {
+        guard now - lastValid >= Self.expiry, now >= next else { return .poll }
+        attempt += 1
+        next = now + min(15.0, Double(attempt) * 2.0)
+        return attempt % 3 == 0 ? .replaceDriver : .reopenContext
+    }
+
+    public mutating func restored() {
+        self = Self()
+    }
+}
+
+/// Pure control-readiness rule shared between `PhoneController` and unit tests.
+/// During Skydive (`nativePNGPaused && !sharingDisplay`), ScreenCaptureKit owns the screen stream
+/// and native PNG polling is intentionally paused — so control readiness depends only on the live
+/// paired HID session (`hasSession && inputReady`), never on receiving a native PNG frame.
+public enum ControlReadiness {
+    public static func isReady(
+        hasSession: Bool,
+        inputReady: Bool,
+        sharingDisplay: Bool,
+        nativePNGPaused: Bool,
+        frameAgeSeconds: TimeInterval?
+    ) -> Bool {
+        guard hasSession, inputReady else { return false }
+        if nativePNGPaused && !sharingDisplay { return true }
+        guard let frameAgeSeconds else { return false }
+        return sharingDisplay || frameAgeSeconds < 3.0
+    }
+}
+
+/// Pure PCM format conversion helper for local neural TTS (`[Float]` 24 kHz mono -> signed 16-bit LE PCM).
+public enum PCMFormatConverter {
+    public static func float32ToInt16LE(_ samples: [Float]) -> Data {
+        var out = Data(capacity: samples.count * 2)
+        for sample in samples {
+            let finite = sample.isFinite ? sample : 0
+            let clamped = max(-1.0, min(1.0, finite))
+            var v = Int16((clamped * 32767.0).rounded()).littleEndian
+            withUnsafeBytes(of: &v) { out.append(contentsOf: $0) }
+        }
+        return out
+    }
+}
+
+/// Focus-settle grace period between a tap and immediate text entry in the same batch.
+/// Web pages and search fields take ~200 ms to focus after a tap; typing sooner drops the first character.
+public enum SkydiveFocusGrace {
+    public static let seconds: Double = 0.20
+
+    public static func delay(lastTapAt: Double, now: Double, isTextInput: Bool) -> Double {
+        guard isTextInput, lastTapAt > 0 else { return 0 }
+        return max(0, (lastTapAt + seconds) - now)
+    }
+}
+
 public enum SkydiveScreenFit {
     public static func alike(_ a: CGSize, _ b: CGSize) -> Bool {
         guard a.width > 0, a.height > 0, b.width > 0, b.height > 0 else { return false }

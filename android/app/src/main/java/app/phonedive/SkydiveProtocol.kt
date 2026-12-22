@@ -649,14 +649,18 @@ data class SkydiveTrouble(val kind: Kind, val code: String) {
 }
 
 class SkydiveFreshView {
+    @get:Synchronized
     var view: Long = 0L
         private set
+    @get:Synchronized
     var visibleSince: Double = Double.POSITIVE_INFINITY
         private set
     private var minCapture: Double = 0.0
 
+    @get:Synchronized
     val shown: Boolean get() = visibleSince.isFinite()
 
+    @Synchronized
     fun update(revision: Long, after: Double): Boolean {
         if (revision <= view) return false
         view = revision
@@ -665,15 +669,18 @@ class SkydiveFreshView {
         return true
     }
 
+    @Synchronized
     fun presented(revision: Long, captured: Double, now: Double) {
         if (view == 0L || revision != view || captured <= minCapture || captured > now) return
         if (!visibleSince.isFinite()) visibleSince = now
     }
 
+    @Synchronized
     fun still(now: Double) {
         if (view != 0L && !shown) visibleSince = now
     }
 
+    @Synchronized
     fun admits(arrival: Double): Boolean =
         view > 0L && arrival.isFinite() && visibleSince.isFinite() && arrival >= visibleSince
 }

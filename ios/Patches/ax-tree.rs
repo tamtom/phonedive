@@ -31,6 +31,7 @@ mod ax_tree {
     static EPOCH: OnceLock<Instant> = OnceLock::new();
     static WAKE: Notify = Notify::const_new();
     static FORCE_FLAG: Mutex<bool> = Mutex::new(false);
+    static REOPEN_FLAG: Mutex<bool> = Mutex::new(false);
 
     fn mono_ms() -> u64 {
         EPOCH
@@ -43,6 +44,8 @@ mod ax_tree {
     #[derive(Default)]
     struct SharedState {
         available: bool,
+        connected: bool,
+        front_pid: i32,
         seq: u64,
         arrived_ms: u64,
         asked_at: Option<Instant>,
@@ -68,6 +71,8 @@ mod ax_tree {
                     return None;
                 }
                 s.available = true;
+                s.connected = false;
+                s.front_pid = 0;
                 s.seq = 0;
                 s.arrived_ms = 0;
                 s.asked_at = None;
@@ -84,6 +89,8 @@ mod ax_tree {
         fn drop(&mut self) {
             with_state(|s| {
                 s.available = false;
+                s.connected = false;
+                s.front_pid = 0;
                 s.answer_due = false;
                 s.asked_at = None;
                 s.initial = None;
@@ -104,6 +111,27 @@ mod ax_tree {
     #[unsafe(no_mangle)]
     pub extern "C" fn phonedive_ax_tree_available() -> bool {
         with_state(|s| s.available)
+    }
+
+    /// True only when the DTX accessibility channel is actively subscribed and healthy (false while reconnecting).
+    #[unsafe(no_mangle)]
+    pub extern "C" fn phonedive_ax_connected() -> bool {
+        with_state(|s| s.available && s.connected)
+    }
+
+    /// Latest known foreground application PID from `remoteAXService` (`0` when unknown/disconnected).
+    #[unsafe(no_mangle)]
+    pub extern "C" fn phonedive_ax_front_pid() -> i32 {
+        with_state(|s| if s.available && s.connected { s.front_pid } else { 0 })
+    }
+
+    /// Drops and immediately reopens the `remoteAXService` DTX channel without touching the paired HID/VPN tunnel.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn phonedive_ax_reopen() {
+        if let Ok(mut flag) = REOPEN_FLAG.lock() {
+            *flag = true;
+        }
+        WAKE.notify_one();
     }
 
     /// Monotonic millisecond clock shared between Swift mutation markers and Rust dump timestamps.
@@ -1057,11 +1085,26 @@ mod ax_tree {
         .await
     }
 
+    pub(crate) fn primary_front_pid(dump: &Dump) -> i32 {
+        for key in &dump.applications {
+            if key.pid > 0 && key.pid <= i64::from(i32::MAX) {
+                return key.pid as i32;
+            }
+        }
+        for key in &dump.order {
+            if key.pid > 0 && key.pid <= i64::from(i32::MAX) {
+                return key.pid as i32;
+            }
+        }
+        0
+    }
+
     fn store_dump(dump: Dump) {
         if dump.elements.is_empty() || dump.applications.is_empty() {
             return;
         }
         let arrived_ms = mono_ms();
+        let pid = primary_front_pid(&dump);
         match dump.kind {
             DumpKind::Initial => {
                 let initial_arc = Arc::new(dump);
@@ -1074,6 +1117,9 @@ mod ax_tree {
                 with_state(|s| {
                     s.seq = next_seq;
                     s.arrived_ms = arrived_ms;
+                    if pid > 0 {
+                        s.front_pid = pid;
+                    }
                     s.initial = Some(initial_arc);
                     s.latest_json = json;
                     s.answer_due = false;
@@ -1154,6 +1200,7 @@ mod ax_tree {
                 continue;
             }
             with_state(|s| {
+                s.connected = true;
                 s.asked_at = Some(Instant::now());
                 s.answer_due = true;
                 s.status = "subscribed".into();
@@ -1162,6 +1209,15 @@ mod ax_tree {
             loop {
                 tokio::select! {
                     _ = WAKE.notified() => {
+                        let reopen = REOPEN_FLAG.lock().map(|mut r| {
+                            let v = *r;
+                            *r = false;
+                            v
+                        }).unwrap_or(false);
+                        if reopen {
+                            set_status("reopening");
+                            break;
+                        }
                         let force = FORCE_FLAG.lock().map(|mut f| {
                             let v = *f;
                             *f = false;
@@ -1222,6 +1278,7 @@ mod ax_tree {
             }
 
             with_state(|s| {
+                s.connected = false;
                 s.answer_due = false;
             });
             tokio::select! {
@@ -1410,6 +1467,7 @@ mod ax_tree {
             assert_eq!(screen.elements[2].label, "Airplane Mode");
             assert_eq!(screen.elements[2].value, "0");
             assert_eq!(screen.elements[2].identifier, "AIRPLANE_MODE_SWITCH");
+            assert_eq!(primary_front_pid(&dump), 100);
         }
 
         #[test]

@@ -378,6 +378,8 @@ class MainActivity : Activity() {
         capCard.addView(switchRow(getString(R.string.cap_som), prefs.setOfMarks) { prefs.setOfMarks = it })
         capCard.addView(switchRow(getString(R.string.cap_macro), prefs.macroReplayEnabled) { prefs.macroReplayEnabled = it })
         capCard.addView(switchRow(getString(R.string.cap_brain), prefs.phoneBrainEnabled) { prefs.phoneBrainEnabled = it })
+        capCard.addView(switchRow(getString(R.string.cap_fast_capture), prefs.fastScreenCapture) { prefs.fastScreenCapture = it })
+        capCard.addView(mutedText(getString(R.string.hint_fast_capture)), lp(bottom = 4))
         val langField = cleanInput(getString(R.string.hint_speech_languages), prefs.languages)
         langField.setOnFocusChangeListener { _, has ->
             if (!has) prefs.languages = langField.text.toString().replace(" ", "").ifEmpty { "en-US,ar-JO" }
@@ -485,9 +487,35 @@ class MainActivity : Activity() {
             requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.POST_NOTIFICATIONS), REQ_MIC_AND_START)
             return
         }
+        launchSessionWithOptionalProjection(svc, wantVoice)
+    }
+
+    private fun launchSessionWithOptionalProjection(svc: AgentService, wantVoice: Boolean) {
+        val wantProjection = ((prefs.provider == "skydive" && prefs.skydiveSignedIn) || prefs.fastScreenCapture) &&
+            !svc.projectionStream.isActive && svc.pendingProjectionIntent == null
+        if (wantProjection) {
+            val mgr = getSystemService(android.media.projection.MediaProjectionManager::class.java)
+            if (mgr != null) {
+                pendingProjectionVoice = wantVoice
+                startActivityForResult(mgr.createScreenCaptureIntent(), REQ_MEDIA_PROJECTION)
+                return
+            }
+        }
         svc.startSession(listenNow = wantVoice)
         moveTaskToBack(true)
         refresh()
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQ_MEDIA_PROJECTION) {
+            val svc = AgentService.instance ?: return
+            val grant = if (resultCode == RESULT_OK) data else null
+            svc.startSession(listenNow = pendingProjectionVoice, projectionIntent = grant)
+            moveTaskToBack(true)
+            refresh()
+        }
     }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
@@ -496,8 +524,7 @@ class MainActivity : Activity() {
             pendingStartAfterMicGrant = false
             val granted = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
             AgentService.instance?.let { svc ->
-                svc.startSession(listenNow = granted && prefs.micMode != "type")
-                moveTaskToBack(true)
+                launchSessionWithOptionalProjection(svc, granted && prefs.micMode != "type")
             }
         }
         if (requestCode == REQ_SETUP_MIC &&
@@ -745,7 +772,9 @@ class MainActivity : Activity() {
                 }
             }
             SetupStep.ACCESS -> {
-                addView(setupDetail(getString(R.string.setup_access_desc)), lp(bottom = 10))
+                val guide = AccessGuide.current()
+                val descRes = if (guide.isSamsung) R.string.setup_access_desc_samsung else R.string.setup_access_desc
+                addView(setupDetail(getString(descRes)), lp(bottom = 10))
                 addView(pillButton(getString(R.string.btn_open_accessibility), accentBlue) { openAccessibilitySettings() })
                 if (showRestrictedHelp) {
                     addView(setupDetail(getString(R.string.setup_restricted_desc)), lp(top = 10, bottom = 8))
@@ -1813,9 +1842,12 @@ class MainActivity : Activity() {
     private fun lp(top: Int = 0, bottom: Int = 0) =
         LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(top.toFloat()); bottomMargin = dp(bottom.toFloat()) }
 
+    private var pendingProjectionVoice = false
+
     private companion object {
         const val REQ_MIC_AND_START = 101
         const val REQ_SETUP_MIC = 102
+        const val REQ_MEDIA_PROJECTION = 103
         const val STATE_SHOWING_SETTINGS = "showing_settings"
     }
 }

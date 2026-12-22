@@ -1261,8 +1261,24 @@ struct ContentView: View {
                     ForEach(TtsMode.allCases) { mode in
                         chipButton(mode.title, selected: agent.prefs.ttsMode == mode) {
                             agent.prefs.ttsMode = mode
+                            if mode == .neural {
+                                NeuralReplyVoice.shared.prepareDownload()
+                            }
                         }
                     }
+                }
+                if agent.prefs.ttsMode == .neural {
+                    Text(NeuralReplyVoice.shared.statusNote)
+                        .font(.caption2)
+                        .foregroundStyle(NeuralReplyVoice.shared.state == .ready ? accentGreen : textMuted)
+                }
+                if agent.prefs.ttsMode != .off {
+                    Toggle(t("voice.listen_while_speaking"), isOn: $agent.prefs.listenWhileSpeaking)
+                        .font(.caption.weight(.semibold))
+                        .tint(accentBlue)
+                    Text(t("voice.listen_while_speaking_hint"))
+                        .font(.caption2)
+                        .foregroundStyle(textMuted)
                 }
             }
             .padding(14)

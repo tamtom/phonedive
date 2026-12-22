@@ -136,8 +136,11 @@ extension SessionNotices {
         _ = try? await center.requestAuthorization(options: [.alert, .sound])
     }
 
-    static func local(_ desk: NoticeDesk) -> SessionNotices {
+    static func local(_ desk: NoticeDesk, onSpoken: ((String) -> Void)? = nil) -> SessionNotices {
         SessionNotices { [weak desk] event in
+            if case .answer(let value, _) = event {
+                onSpoken?(value)
+            }
             guard let desk else { return }
             guard UIApplication.shared.applicationState != .active,
                   UIApplication.shared.isProtectedDataAvailable else { return }

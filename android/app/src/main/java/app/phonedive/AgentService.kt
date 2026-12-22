@@ -40,6 +40,7 @@ class AgentService : AccessibilityService(), Voice.Listener {
     lateinit var wake: WakeWord
     lateinit var agent: Agent
     lateinit var apps: Apps
+    lateinit var projectionStream: MediaProjectionStream
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     @Volatile var lastEventAt = 0L
@@ -48,17 +49,35 @@ class AgentService : AccessibilityService(), Voice.Listener {
     @Volatile var ownTouchUntil = 0L
     @Volatile var micHealthy = true
     @Volatile var voiceSessionActive = false
+    @Volatile var editorBinding: EditorBinding? = null
+    @Volatile var pendingProjectionIntent: Intent? = null
     private var treeRefreshJob: kotlinx.coroutines.Job? = null
+    private var screenOffRegistered = false
+    private val screenOffReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (sessionOn) endSession("screen locked")
+        }
+    }
     var sessionOn = false
         private set
 
-    fun checkExecutionHealth(voiceRequired: Boolean = voiceSessionActive): ExecutionHealthVerdict =
-        ExecutionHealthGate.check(
-            screenReady = instance != null && rootInActiveWindow != null,
+    fun isDeviceInteractiveAndUnlocked(): Boolean {
+        val km = getSystemService(android.app.KeyguardManager::class.java)
+        val pm = getSystemService(android.os.PowerManager::class.java)
+        return km?.isKeyguardLocked != true && pm?.isInteractive != false
+    }
+
+    fun checkExecutionHealth(voiceRequired: Boolean = voiceSessionActive): ExecutionHealthVerdict {
+        if (!isDeviceInteractiveAndUnlocked()) {
+            return ExecutionHealthVerdict.Paused("screen is locked or off")
+        }
+        return ExecutionHealthGate.check(
+            screenReady = instance != null && (rootInActiveWindow != null || projectionStream.isActive),
             inputReady = instance != null && sessionOn,
             voiceRequired = voiceRequired,
             micHealthy = micHealthy,
         )
+    }
 
     private fun scheduleBackgroundTreeRefresh() {
         if (!sessionOn || !::screen.isInitialized) return
@@ -82,6 +101,7 @@ class AgentService : AccessibilityService(), Voice.Listener {
         executor = Executor(this)
         overlay = Overlay(this)
         apps = Apps(this)
+        projectionStream = MediaProjectionStream(this)
         voice = Voice(this, prefs, this)
         wake = WakeWord(this) { onWakeWordDetected() }
         agent = Agent(this)
@@ -110,11 +130,33 @@ class AgentService : AccessibilityService(), Voice.Listener {
         }
     }
 
-    /** Enables Android 13+ direct AccessibilityInputConnection for WebViews, Flutter, Compose, and search keys. */
+    /** Enables Android 13+ direct AccessibilityInputConnection & tracks EditorBinding for tree-less editors (Joyride pattern). */
     override fun onCreateInputMethod(): InputMethod = object : InputMethod(this) {
         override fun onStartInput(attribute: EditorInfo, restarting: Boolean) {
             super.onStartInput(attribute, restarting)
             lastEventAt = SystemClock.uptimeMillis()
+            val win = runCatching { windows.firstOrNull { it.isFocused && it.isActive } }.getOrNull()
+            val pkg = attribute.packageName
+            editorBinding = if (win != null && !pkg.isNullOrBlank()) {
+                val cues = listOfNotNull(attribute.hintText, attribute.label, attribute.fieldName)
+                    .map { it.toString().trim() }
+                    .filter { it.isNotEmpty() }
+                    .joinToString(" ")
+                EditorBinding(win.id, pkg, attribute.inputType, cues)
+            } else {
+                null
+            }
+            // Moving between two inputs in the same window retires cached screen trees immediately.
+            contentSerial++
+            if (::screen.isInitialized) screen.invalidateCache()
+            if (sessionOn) agent.onScreenMutated()
+        }
+
+        override fun onFinishInput() {
+            super.onFinishInput()
+            editorBinding = null
+            contentSerial++
+            if (sessionOn) agent.onScreenMutated()
         }
     }
 
@@ -161,7 +203,7 @@ class AgentService : AccessibilityService(), Voice.Listener {
                 contentSerial++
                 if (::screen.isInitialized) screen.invalidateCache()
                 if (sessionOn) {
-                    agent.onScreenMutated()
+                    agent.onWindowChanged()
                     scheduleBackgroundTreeRefresh()
                 }
                 if (memory.isRecording && pkg.isNotEmpty()) {
@@ -224,19 +266,53 @@ class AgentService : AccessibilityService(), Voice.Listener {
     }
 
     /**
-     * Starts an PhoneDive session.
+     * Starts a PhoneDive session.
      * In SMART mode (default), mic starts OFF unless [listenNow]=true (e.g. triggered by Assistant/Widget)!
+     * When [projectionIntent] is provided, upgrades the foreground service with `mediaProjection` so
+     * Skydive gets 30 FPS hardware WebRTC video and all other providers get ~5 ms GPU screenshots.
      */
-    fun startSession(listenNow: Boolean = false) {
+    fun startSession(listenNow: Boolean = false, projectionIntent: Intent? = null) {
+        if (projectionIntent != null) {
+            pendingProjectionIntent = projectionIntent
+        }
+        val withProjection = pendingProjectionIntent != null || projectionStream.isActive
         if (!sessionOn) {
             sessionOn = true
             overlay.show()
-            runCatching { startForegroundService(Intent(this, VoiceService::class.java)) }
-                .onFailure { L.w(TAG, "mic foreground service failed: ${it.message}") }
+            if (!screenOffRegistered) {
+                runCatching {
+                    registerReceiver(screenOffReceiver, IntentFilter(Intent.ACTION_SCREEN_OFF), Context.RECEIVER_NOT_EXPORTED)
+                    screenOffRegistered = true
+                }
+            }
+            val vsIntent = Intent(this, VoiceService::class.java)
+                .putExtra(VoiceService.EXTRA_WITH_PROJECTION, withProjection)
+            runCatching { startForegroundService(vsIntent) }
+                .onFailure { L.w(TAG, "foreground service failed: ${it.message}") }
             agent.warm()
             apps.preload()
             TileService.requestListeningState(this, ComponentName(this, StartTile::class.java))
-            L.i(TAG, "session started (provider=${prefs.provider}, micMode=${prefs.micMode})")
+            L.i(TAG, "session started (provider=${prefs.provider}, micMode=${prefs.micMode}, projection=$withProjection)")
+        } else if (projectionIntent != null) {
+            val vsIntent = Intent(this, VoiceService::class.java)
+                .putExtra(VoiceService.EXTRA_WITH_PROJECTION, true)
+            runCatching { startForegroundService(vsIntent) }
+        }
+        // For non-Skydive providers, start the shared 30 FPS MediaProjection ImageReader stream if granted.
+        if (prefs.provider != "skydive" && pendingProjectionIntent != null && !projectionStream.isActive) {
+            val grant = pendingProjectionIntent
+            pendingProjectionIntent = null
+            if (grant != null) {
+                val (w, h) = screen.size()
+                val dpi = resources.displayMetrics.densityDpi
+                scope.launch {
+                    if (VoiceService.awaitProjectionReady() && sessionOn && !projectionStream.isActive) {
+                        projectionStream.start(grant, w, h, dpi) {
+                            L.i(TAG, "MediaProjection stream stopped by system")
+                        }
+                    }
+                }
+            }
         }
         if ((prefs.provider == "skydive" && prefs.skydiveSignedIn) ||
             (prefs.provider == "gemini_live" && !prefs.geminiKey.isNullOrBlank()) ||
@@ -279,6 +355,9 @@ class AgentService : AccessibilityService(), Voice.Listener {
     /** Call after the provider, the Live model, or the microphone mode changes. It restarts the listening setup. */
     fun applySettings() {
         if (!sessionOn) return
+        if (prefs.provider == "skydive" && projectionStream.isActive) {
+            projectionStream.stop()
+        }
         agent.stopLive()
         voice.stop()
         wake.stop()
@@ -323,12 +402,24 @@ class AgentService : AccessibilityService(), Voice.Listener {
         if (reason != "service destroyed") prefs.resumeUntil = 0
         if (!sessionOn) return
         sessionOn = false
+        if (screenOffRegistered) {
+            runCatching { unregisterReceiver(screenOffReceiver) }
+            screenOffRegistered = false
+        }
+        editorBinding = null
+        pendingProjectionIntent = null
+        projectionStream.stop()
         memory.stopRecording(save = false)
         agent.stopLive()
         agent.stopTask(spoken = false)
         wake.stop()
         voice.stop()
-        overlay.hide()
+        val showPill = reason == "screen locked" || reason.contains("timed out", ignoreCase = true)
+        if (showPill) {
+            overlay.showEndPill(reason)
+        } else {
+            overlay.hide()
+        }
         stopService(Intent(this, VoiceService::class.java))
         TileService.requestListeningState(this, ComponentName(this, StartTile::class.java))
         L.i(TAG, "session ended ($reason)")

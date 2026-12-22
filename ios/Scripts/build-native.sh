@@ -129,10 +129,10 @@ patch('Vendor/idevice/idevice/src/remote_pairing/responder.rs', [
      '        self.setup_stage = "pair_setup_saving";\n        persist_pairing_around_m6(&verified_peer,'),
 ])
 
-# Preserve shorter HID holds for snappy touch response.
+# Preserve shorter HID holds for snappy touch response (matches Mobile Dive 20 ms tap hold).
 patch('Vendor/idevice/idevice/src/services/core_device/hid.rs', [
     ('crate::time::sleep(std::time::Duration::from_millis(50)).await;',
-     'crate::time::sleep(std::time::Duration::from_millis(34)).await;'),
+     'crate::time::sleep(std::time::Duration::from_millis(20)).await;'),
 ])
 
 # Wire pre-generated pairing code, pair-setup milestone errors, and on-device Cryptex1 DDI preparation.

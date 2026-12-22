@@ -286,6 +286,8 @@ class GeminiTranscriber(private val context: Context, private val prefs: Prefs, 
         var speechEndShown = false
         var turnStartAt = 0L
         var endSentAt = 0L
+        var turnDoneAt = 0L
+        var emptyFinalStreak = 0
         var firstInterimAt = 0L
         var peak = 0.0
         var partial = ""
@@ -308,6 +310,7 @@ class GeminiTranscriber(private val context: Context, private val prefs: Prefs, 
         fun beginTurn(now: Long) {
             state = SPEECH
             turnStartAt = now
+            turnDoneAt = 0L
             silenceFrames = 0
             speechEndShown = false
             firstInterimAt = 0L
@@ -331,18 +334,37 @@ class GeminiTranscriber(private val context: Context, private val prefs: Prefs, 
         }
         /** @return true when the run must end. */
         fun finishTurn(now: Long, timedOut: Boolean): Boolean {
-            val rawText = finals.toString().ifBlank { if (timedOut) partial else "" }.trim().removeSuffix(".").trim()
+            val finalStr = finals.toString().trim()
+            val usedPartial = finalStr.isEmpty() && partial.isNotBlank()
+            val rawText = (if (finalStr.isNotEmpty()) finalStr else partial).trim().removeSuffix(".").trim()
             val text = cleanSttNoiseLabel(rawText)
             val clipName = saveClip(clip)
-            L.i(TAG, "stt gemini: \"$rawText\"${if (rawText.isNotEmpty() && text.isEmpty()) " (filtered noise)" else ""} " +
+            L.i(TAG, "stt gemini: \"$rawText\"${if (rawText.isNotEmpty() && text.isEmpty()) " (filtered noise)" else ""}" +
+                "${if (usedPartial) " (fallback partial)" else ""} " +
                 "(lang=${lang.ifEmpty { "?" }}, speech ${endSentAt - turnStartAt} ms, " +
                 "pause $pauseMs ms, first partial ${if (firstInterimAt > 0) firstInterimAt - turnStartAt else -1} ms, " +
-                "final +${now - endSentAt} ms${if (timedOut) " TIMEOUT, used the partial text" else ""}, " +
+                "final +${now - endSentAt} ms${if (timedOut) " TIMEOUT" else ""}, " +
                 "peak rms ${peak.toInt()}, clip $clipName)")
             state = WAITING
+            turnDoneAt = 0L
             speechRun = 0
             r.endRequested = false
             vad.reset()
+            if (finalStr.isNotEmpty()) {
+                emptyFinalStreak = 0
+            } else if (usedPartial || peak >= 2000.0) {
+                emptyFinalStreak++
+            }
+            // If the WebSocket stops delivering final inputTranscription frames (wedged session), recycle it cleanly.
+            if (r.continuous && ready && emptyFinalStreak >= 2) {
+                L.w(TAG, "stt: $emptyFinalStreak consecutive turns without final inputTranscription -> reconnecting socket")
+                emptyFinalStreak = 0
+                ready = false
+                connectStartedAt = now
+                outbox.clear()
+                runCatching { r.ws?.close(1000, "reset") }
+                r.connect()
+            }
             if (text.isEmpty()) {
                 // Do not immediately kill the mic on a brief click/breath/background sound — keep waiting until noSpeechMs expires!
                 if (r.continuous) {
@@ -385,8 +407,15 @@ class GeminiTranscriber(private val context: Context, private val prefs: Prefs, 
                     if (finals.isNotEmpty()) finals.append(' ')
                     finals.append(ev.text.trim())
                     if (ev.extra.isNotEmpty()) lang = ev.extra
+                    if (state == AWAIT && turnDoneAt > 0L) return finishTurn(now, timedOut = false)
                 }
-                TURN_DONE -> if (state == AWAIT) return finishTurn(now, timedOut = false)
+                TURN_DONE -> if (state == AWAIT) {
+                    if (finals.isNotBlank() || partial.isBlank()) {
+                        return finishTurn(now, timedOut = false)
+                    }
+                    // Give a trailing inputTranscription up to 350ms to arrive before falling back to partial.
+                    if (turnDoneAt == 0L) turnDoneAt = now
+                }
                 CLOSED -> {
                     L.w(TAG, "stt: socket closed (${ev.text}), state=$state, ready=$ready")
                     if (state == AWAIT && (finals.isNotBlank() || partial.isNotBlank())) {
@@ -431,6 +460,9 @@ class GeminiTranscriber(private val context: Context, private val prefs: Prefs, 
                     lastKeepAliveAt = now0
                     r.ws?.send("{\"realtimeInput\":{\"audio\":{\"data\":\"$SILENT_FRAME_PCM\",\"mimeType\":\"audio/pcm;rate=16000\"}}}")
                 }
+                if (state == AWAIT && turnDoneAt > 0L && now0 - turnDoneAt >= FINAL_GRACE_MS) {
+                    if (finishTurn(now0, timedOut = false)) break
+                }
                 if (state == AWAIT && now0 - endSentAt > FINAL_TIMEOUT_MS) { if (finishTurn(now0, timedOut = true)) break }
 
                 if (!micOpen) {
@@ -466,7 +498,13 @@ class GeminiTranscriber(private val context: Context, private val prefs: Prefs, 
                     SPEECH -> {
                         sendAudio(frame.copyOf())
                         if (rms > peak) peak = rms
-                        if (p >= END_PROB) { silenceFrames = 0; speechEndShown = false } else silenceFrames++
+                        if (p >= END_PROB) {
+                            silenceFrames = 0
+                            if (speechEndShown) {
+                                speechEndShown = false
+                                post(r) { cb.sttSpeechStart() }
+                            }
+                        } else silenceFrames++
                         val silenceMs = silenceFrames * FRAME_MS
                         if (!r.hold && !speechEndShown && silenceMs >= 400) {
                             speechEndShown = true
@@ -607,6 +645,7 @@ class GeminiTranscriber(private val context: Context, private val prefs: Prefs, 
         private const val END_PROB = 0.35f
         private const val START_FRAMES = 3         // 96 ms of speech starts an utterance
         private const val SETUP_TIMEOUT_MS = 4000L
+        private const val FINAL_GRACE_MS = 350L
         private const val FINAL_TIMEOUT_MS = 4000L
         private const val MAX_TURN_MS = 60_000L
         private const val KEEP_CLIPS = 10

@@ -23,6 +23,12 @@ mod fast_input {
         pub(super) delay_ms: u32,
     }
 
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum FastShortcut {
+        Spotlight,
+        AppSwitcher,
+    }
+
     pub(super) enum FastOpKind {
         TypeAscii {
             keys: Vec<(u16, bool)>,
@@ -32,6 +38,7 @@ mod fast_input {
             steps: Vec<TouchStep>,
             hold_start_ms: u32,
         },
+        Shortcut(FastShortcut),
     }
 
     pub(super) struct FastOp {
@@ -211,6 +218,7 @@ mod fast_input {
         op: FastOp,
         universal_hid: &mut super::UniversalHidServiceClient<Box<dyn idevice::ReadWrite>>,
         keyboard_service_id: u64,
+        indigo_hid: &mut super::IndigoHidClient<Box<dyn idevice::ReadWrite>>,
         cleanup: &mut super::InputCleanupState,
     ) -> Result<(), super::PublicFailure> {
         let id = op.id;
@@ -316,6 +324,66 @@ mod fast_input {
                         cleanup.touch_active = false;
                         Ok(true)
                     }
+                }
+            }
+            FastOpKind::Shortcut(FastShortcut::Spotlight) => {
+                // Native Cmd+Space over HID keyboard (matches RoamRun / Mobile Dive).
+                if is_cancelled(id) {
+                    Ok(false)
+                } else {
+                    let mut pressed = BTreeSet::new();
+                    pressed.insert(
+                        super::KeyboardUsage::new(0xE3)
+                            .map_err(|e| super::classify_hid_error(e.into(), "keyboard_input"))?,
+                    );
+                    pressed.insert(
+                        super::KeyboardUsage::new(0x2C)
+                            .map_err(|e| super::classify_hid_error(e.into(), "keyboard_input"))?,
+                    );
+                    cleanup.pressed_keys.insert(0x2C, 0x08);
+                    universal_hid
+                        .set_keyboard_usages(keyboard_service_id, pressed, None)
+                        .await
+                        .map_err(|e| super::classify_hid_error(e, "keyboard_input"))?;
+                    let still_ok = cancellable_sleep(id, Duration::from_millis(65)).await;
+                    universal_hid
+                        .set_keyboard_usages(keyboard_service_id, BTreeSet::new(), None)
+                        .await
+                        .map_err(|e| super::classify_hid_error(e, "keyboard_input"))?;
+                    cleanup.pressed_keys.remove(&0x2C);
+                    Ok(still_ok)
+                }
+            }
+            FastOpKind::Shortcut(FastShortcut::AppSwitcher) => {
+                // Native double-Home press over Indigo HID (matches RoamRun / Mobile Dive).
+                if is_cancelled(id) {
+                    Ok(false)
+                } else {
+                    let mut ok = true;
+                    for press_idx in 0..2 {
+                        if is_cancelled(id) {
+                            ok = false;
+                            break;
+                        }
+                        indigo_hid
+                            .send_hardware_button(super::HardwareButton::Home, super::ButtonState::Down)
+                            .await
+                            .map_err(|e| super::classify_hid_error(e, "hardware_button"))?;
+                        let held = cancellable_sleep(id, Duration::from_millis(55)).await;
+                        indigo_hid
+                            .send_hardware_button(super::HardwareButton::Home, super::ButtonState::Up)
+                            .await
+                            .map_err(|e| super::classify_hid_error(e, "hardware_button"))?;
+                        if !held {
+                            ok = false;
+                            break;
+                        }
+                        if press_idx == 0 && !cancellable_sleep(id, Duration::from_millis(75)).await {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    Ok(ok)
                 }
             }
         };
@@ -433,6 +501,33 @@ mod fast_input {
         id
     }
 
+    /// Triggers a native HID system shortcut (`1 = spotlight`, `2 = appswitcher`).
+    #[unsafe(no_mangle)]
+    pub extern "C" fn phonedive_perform_shortcut(kind: u8, callback: FastCallback) -> u64 {
+        let shortcut = match kind {
+            1 => FastShortcut::Spotlight,
+            2 => FastShortcut::AppSwitcher,
+            _ => return 0,
+        };
+        let id = with_state(|s| {
+            if !s.available {
+                return 0;
+            }
+            let id = s.next_id;
+            s.next_id = s.next_id.wrapping_add(1).max(1);
+            s.queue.push_back(FastOp {
+                id,
+                kind: FastOpKind::Shortcut(shortcut),
+                callback: Some(callback),
+            });
+            id
+        });
+        if id != 0 {
+            OP_WAKE.notify_one();
+        }
+        id
+    }
+
     #[unsafe(no_mangle)]
     pub extern "C" fn phonedive_cancel_fast_op(id: u64) {
         let dropped: Vec<FastOp> = with_state(|s| {
@@ -502,6 +597,12 @@ mod fast_input {
             assert!(id > 0);
             phonedive_cancel_fast_op(id);
             assert_eq!(LAST.load(Ordering::SeqCst), id * 10);
+
+            assert_eq!(phonedive_perform_shortcut(99, cb), 0);
+            let sid = phonedive_perform_shortcut(1, cb);
+            assert!(sid > 0);
+            phonedive_cancel_fast_op(sid);
+            assert_eq!(LAST.load(Ordering::SeqCst), sid * 10);
         }
     }
 }
