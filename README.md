@@ -1,7 +1,7 @@
 <div align="center">
   <img src="docs/assets/phonedive-icon.png" alt="PhoneDive Icon" width="120" height="120" />
   <h1>PhoneDive</h1>
-  <p><strong>Real-time voice, vision, and on-device AI operator for Android &amp; iOS — with zero provider lock-in.</strong></p>
+  <p><strong>Free, open-source Skydive alternative for Android &amp; iOS (iPhone) — real-time voice, vision, and on-device AI control with zero provider lock-in.</strong></p>
   <p>
     <img src="https://img.shields.io/badge/Android-13%E2%80%9316%20(Kotlin)-3DDC84?style=flat-square&logo=android&logoColor=white" alt="Android" />
     <img src="https://img.shields.io/badge/iOS-27%20(Swift%206%20%2B%20Rust)-007AFF?style=flat-square&logo=apple&logoColor=white" alt="iOS" />
@@ -12,7 +12,7 @@
 
 ---
 
-PhoneDive sees your live screen, hears your voice, and drives any app on **Android** or **iPhone** directly from the device — no cloud relay, no desktop tether after setup, and full choice of AI model.
+**PhoneDive** is a free, open-source **Skydive alternative for Android and iOS (iPhone)**. It sees your live screen, hears your voice, and drives any app directly from your phone — no cloud relay, no desktop tether after setup, and full choice of AI model (Gemini Live, OpenAI Realtime, ChatGPT, DeepSeek, Gemini Flash, or Claude).
 
 ## Highlights
 
