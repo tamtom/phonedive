@@ -24,13 +24,17 @@ enum VisionEngine {
         includeImage: Bool = true,
         maxDim: CGFloat = 960,
         quality: CGFloat = 0.78,
-        annotateSoM: Bool = true
+        annotateSoM: Bool = true,
+        screenRevision: Int = 0,
+        visualHash: UInt64 = 0
     ) async -> ScreenObservation {
         await Task.detached(priority: .userInitiated) {
-            let ocrElements = recognizeElements(in: cgImage)
-            let merged = UITreeFusion.merge(
+            let native = UITreeFusion.merge(snapshot: uiTree, ocrElements: [],
+                imageWidth: cgImage.width, imageHeight: cgImage.height, topMaskFraction: topMaskFraction)
+            let enoughControls = native.elements.filter { $0.enabled && $0.isInteractive && !$0.label.isEmpty }.count >= 8
+            let merged = enoughControls ? native : UITreeFusion.merge(
                 snapshot: uiTree,
-                ocrElements: ocrElements,
+                ocrElements: recognizeElements(in: cgImage),
                 imageWidth: cgImage.width,
                 imageHeight: cgImage.height,
                 topMaskFraction: topMaskFraction
@@ -67,16 +71,29 @@ enum VisionEngine {
                 imageBase64: base64,
                 somAnnotated: didSoM,
                 hasNativeUITree: merged.usedNativeTree,
-                keyboard: merged.keyboard
+                keyboard: merged.keyboard,
+                screenRevision: screenRevision,
+                visualHash: visualHash
             )
+        }.value
+    }
+
+    static func attachingImage(_ obs: ScreenObservation, frame: CGImage, annotate: Bool) async -> ScreenObservation {
+        await Task.detached(priority: .userInitiated) {
+            let marks = annotate ? obs.elements : []
+            guard let data = renderJPEG(cgImage: frame, maxDim: 960, quality: 0.78, elements: marks) else { return obs }
+            return ScreenObservation(width: obs.width, height: obs.height, appHint: obs.appHint,
+                elements: obs.elements, fingerprint: obs.fingerprint, imageBase64: data.base64EncodedString(),
+                somAnnotated: !marks.isEmpty, hasNativeUITree: obs.hasNativeUITree, keyboard: obs.keyboard,
+                screenRevision: obs.screenRevision, visualHash: obs.visualHash)
         }.value
     }
 
     /// Fast masked 768px Q75 JPEG for Gemini Live video stream (Google recommended 768px;
     /// empirically fastest encode + transport and strongest raw visual accuracy).
-    static func encodeLiveFrame(cgImage: CGImage, maxDim: CGFloat = 768, quality: CGFloat = 0.75) -> EncodedLiveFrame? {
+    static func encodeLiveFrame(cgImage: CGImage, maxDim: CGFloat = 768, quality: CGFloat = 0.75, marks: [ScreenElement] = []) -> EncodedLiveFrame? {
         let t0 = CFAbsoluteTimeGetCurrent()
-        guard let data = renderJPEG(cgImage: cgImage, maxDim: maxDim, quality: quality, elements: []) else { return nil }
+        guard let data = renderJPEG(cgImage: cgImage, maxDim: maxDim, quality: quality, elements: marks) else { return nil }
         let encodeMs = Int(round((CFAbsoluteTimeGetCurrent() - t0) * 1000.0))
         return EncodedLiveFrame(base64: data.base64EncodedString(), byteCount: data.count, encodeMs: encodeMs)
     }

@@ -188,19 +188,12 @@ class Memory(context: Context) {
 
     /** Resolves a semantic MacroStep onto the live screen without brittle pixel dependence. */
     fun resolveElement(step: MacroStep, obs: Observation): Element? {
-        if (step.viewId.isNotBlank()) {
-            val byId = obs.elements.filter { it.viewId == step.viewId }
-            if (byId.size == 1) return byId.first()
-            if (byId.size > 1 && step.label.isNotBlank()) {
-                byId.firstOrNull { Words.norm(it.label) == Words.norm(step.label) }?.let { return it }
-            }
+        if (step.pkg.isNotBlank() && step.pkg != obs.pkg) return null
+        if (step.viewId.isBlank()) return obs.findByLabel(step.label)
+        return obs.elements.singleOrNull {
+            it.viewId == step.viewId && "disabled" !in it.flags &&
+                (step.label.isBlank() || it.label.trim().equals(step.label.trim(), true))
         }
-        if (step.label.isNotBlank()) {
-            val nl = Words.norm(step.label)
-            obs.elements.firstOrNull { Words.norm(it.label) == nl }?.let { return it }
-            obs.elements.firstOrNull { Words.norm(it.label).contains(nl) || nl.contains(Words.norm(it.label)) && it.label.length >= 3 }?.let { return it }
-        }
-        return null
     }
 
     // ---- Per-App Personal Notes ----

@@ -90,8 +90,16 @@ enum Prompt {
         let hints = [
             "photo", "image", "picture", "color", "colour", "icon", "video", "chart", "graph", "map",
             "look", "see", "describe", "what is this", "on screen", "screenshot",
-            "صورة", "صور", "لون", "ايقونة", "فيديو", "خريطة", "شوف", "اوصف", "شو هاد", "شو هذا", "عالشاشة"
+            "draw", "sketch", "doodle", "paint", "canvas", "illustrate",
+            "صورة", "صور", "لون", "ايقونة", "فيديو", "خريطة", "شوف", "اوصف", "شو هاد", "شو هذا", "عالشاشة",
+            "ارسم", "رسم", "تلوين", "خربش"
         ]
+        return hints.contains { low.contains($0) }
+    }
+
+    static func drawing(_ text: String) -> Bool {
+        let low = text.lowercased()
+        let hints = ["draw", "sketch", "doodle", "paint", "canvas", "illustrate", "ارسم", "رسم", "تلوين", "خربش"]
         return hints.contains { low.contains($0) }
     }
 

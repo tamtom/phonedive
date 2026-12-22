@@ -67,7 +67,7 @@ object LivePrompt {
 
 /**
  * Full-duplex OpenAI Realtime API client (`wss://api.openai.com/v1/realtime`, 24 kHz PCM16 voice + live 768px screen + tools).
- * 100% policy-compliant using the user's own OpenAI API key, with the same serial tool execution and safety gates as [GeminiLiveClient].
+ * Uses the user's own OpenAI API key, with the same serial tool execution and safety gates as [GeminiLiveClient].
  */
 class OpenAIRealtimeClient(
     private val svc: AgentService,
@@ -104,9 +104,11 @@ class OpenAIRealtimeClient(
     private var watchdogJob: Job? = null
     private var audioTrack: AudioTrack? = null
     private val playQueue = LinkedBlockingQueue<ByteArray>()
+    private val quietAudio = java.io.ByteArrayOutputStream()
     private var playThread: Thread? = null
     @Volatile private var playbackEndsAt = 0L
 
+    private var trailingFrame: Job? = null
     private var lastFrameAt = 0L
     private var lastFrameFingerprint = 0
     private var screenSeq = 0
@@ -164,7 +166,10 @@ class OpenAIRealtimeClient(
         lastActivityAt = SystemClock.uptimeMillis()
     }
 
+    private val intentRevision = java.util.concurrent.atomic.AtomicLong()
+
     override fun sendText(text: String) {
+        intentRevision.incrementAndGet()
         recorder.begin()
         recorder.heard(text)
         stopPlayback()
@@ -190,21 +195,32 @@ class OpenAIRealtimeClient(
 
     override fun pushScreenIfChanged(force: Boolean) {
         if (!sessionReady || closed) return
-        if (!force && !micStreaming && !modelBusy && toolsRunning == 0) return
+        if (!force && ((!micStreaming && !modelBusy) || toolsRunning != 0)) return
         val now = SystemClock.uptimeMillis()
-        if (!force && now - lastFrameAt < 1500) return
+        val remaining = 1500L - (now - lastFrameAt)
+        if (!force && remaining > 0) {
+            if (trailingFrame?.isActive != true) {
+                trailingFrame = scope.launch(Dispatchers.Main) {
+                    delay(remaining)
+                    trailingFrame = null
+                    pushScreenIfChanged(false)
+                }
+            }
+            return
+        }
         lastFrameAt = now
         scope.launch(Dispatchers.Main) { pushScreenNow(force) }
     }
 
-    private suspend fun pushScreenNow(force: Boolean): Int = withContext(Dispatchers.Main) {
+    private suspend fun pushScreenNow(force: Boolean, snapshot: Observation? = null): Int = withContext(Dispatchers.Main) {
         if (!sessionReady || closed) return@withContext 0
-        val obs = svc.screen.tree()
+        val sourceSocket = sockId
+        val obs = snapshot ?: svc.screen.tree()
         if (!force && obs.fingerprint == lastFrameFingerprint) return@withContext 0
-        lastFrameFingerprint = obs.fingerprint
         lastFrameAt = SystemClock.uptimeMillis()
-        val b64 = svc.screen.captureClean(maxDim = 768, quality = 75, somFor = if (obs.labelled < 6) obs else null)
-        if (b64 != null) {
+        val b64 = svc.screen.captureClean(maxDim = 768, quality = 75, somFor = if (svc.prefs.setOfMarks && snapshot != null) obs else null)
+        if (b64 != null && !closed && sourceSocket == sockId && svc.windowSerial == obs.windowSerial && (force || toolsRunning == 0)) {
+            lastFrameFingerprint = obs.fingerprint
             send(JSONObject()
                 .put("type", "conversation.item.create")
                 .put("item", JSONObject()
@@ -275,6 +291,9 @@ class OpenAIRealtimeClient(
     }
 
     private fun disconnect() {
+        trailingFrame?.cancel()
+        trailingFrame = null
+        lastFrameFingerprint = 0
         sockId++
         sessionReady = false
         userSpeaking = false
@@ -421,6 +440,7 @@ class OpenAIRealtimeClient(
                     }
                 }
                 "input_audio_buffer.speech_started" -> {
+                    if (confirmBox == null) intentRevision.incrementAndGet()
                     lastActivityAt = now
                     userSpeaking = true
                     userSpeakingSince = now
@@ -464,15 +484,16 @@ class OpenAIRealtimeClient(
                     modelBusy = true
                     lastActivityAt = now
                     agentTurn.setLength(0)
+                    quietAudio.reset()
                 }
                 "response.audio.delta", "response.output_audio.delta" -> {
-                    if (!actionMode) {
-                        val b64 = ev.optString("delta")
-                        if (b64.isNotEmpty()) {
-                            modelBusy = true
-                            lastActivityAt = now
-                            playPcm(Base64.decode(b64, Base64.DEFAULT))
-                        }
+                    val b64 = ev.optString("delta")
+                    if (b64.isNotEmpty()) {
+                        modelBusy = true
+                        lastActivityAt = now
+                        val pcm = Base64.decode(b64, Base64.DEFAULT)
+                        if (!actionMode) playPcm(pcm)
+                        else if (quietAudio.size() + pcm.size <= 480_000) quietAudio.write(pcm)
                     }
                 }
                 "response.audio_transcript.delta", "response.output_audio_transcript.delta",
@@ -504,12 +525,17 @@ class OpenAIRealtimeClient(
                     lastActivityAt = now
                     val said = agentTurn.toString().trim()
                     if (said.isNotEmpty()) {
-                        val question = actionMode && (said.endsWith("?") || said.endsWith("؟"))
-                        val how = if (!actionMode) "spoken" else if (question) "muted, shown as a question" else "muted after an action"
+                        val question = actionMode && LiveQuestionDetector.isClarifyingQuestion(said)
+                        val how = if (!actionMode) "spoken" else if (question) "clarification" else "muted after an action"
                         L.i(TAG, "oai-rt: model said ($how): \"${said.take(300)}\"")
-                        if (question) { lastActivityAt = now; onAgentTranscript(said) }
+                        if (question) {
+                            lastActivityAt = now
+                            onAgentTranscript(said)
+                            if (quietAudio.size() > 0) playPcm(quietAudio.toByteArray())
+                        }
                         if (!actionMode || question) recorder.answered(said)
                     }
+                    quietAudio.reset()
                     recordTurn()
                     agentTurn.setLength(0)
                     if (toolsRunning == 0 && confirmBox == null) {
@@ -568,17 +594,19 @@ class OpenAIRealtimeClient(
 
     private fun handleToolCall(callId: String, name: String, argsJson: String) {
         val sock = sockId
+        val revision = intentRevision.get()
         tools.incrementAndGet()
         scope.launch(Dispatchers.Main) {
             try { toolLock.lock() } catch (e: CancellationException) { tools.decrementAndGet(); throw e }
             try {
+                if (revision != intentRevision.get() || sock != sockId || closed) return@launch
                 val args = runCatching { JSONObject(argsJson) }.getOrDefault(JSONObject())
                 L.i(TAG, "oai-rt: tool call: $name(${argsJson.take(200)})")
                 onState(AgentState.ACTING, name)
                 val resultText = when (name) {
                     "read_screen" -> {
                         val obs = svc.screen.tree()
-                        pushScreenNow(force = true)
+                        pushScreenNow(force = true, snapshot = obs)
                         val sid = stampScreen(obs)
                         "[Screen #$sid] App: ${obs.app} (${obs.pkg}), keyboard=${obs.keyboard}\n${obs.describe()}"
                     }
@@ -590,7 +618,6 @@ class OpenAIRealtimeClient(
                         else -> PhoneBrain.formatNotifications(12)
                     }
                     "run_commands" -> runCommands(args.optString("commands")).also {
-                        recorder.did(args.optString("commands"))
                         recordTurn()
                     }
                     else -> "Unknown tool $name"
@@ -625,26 +652,19 @@ class OpenAIRealtimeClient(
     }
 
     private fun staleRefReason(cmd: Cmd, live: Observation): String? {
+        if (cmd.verb in setOf("tap", "double", "long", "swipe", "drag") && cmd.nums.isNotEmpty() &&
+            lastFrameFingerprint != live.fingerprint) return "the displayed image changed before the gesture"
         val refs = listOfNotNull(cmd.ref, cmd.ref2)
         if (refs.isEmpty()) return null
-        val prev = lastObservedTree
-            ?: return "no screen element table was read yet (refused #${refs.first()})"
-        if (live.windowSerial == prev.windowSerial && live.fingerprint == prev.fingerprint) return null
-        if (live.pkg == prev.pkg) {
-            val allStillMatch = refs.all { r ->
-                val a = prev.element(r) ?: return@all false
-                val b = live.element(r) ?: return@all false
-                Words.norm(a.label) == Words.norm(b.label) &&
-                    kotlin.math.abs(a.bounds.centerX() - b.bounds.centerX()) <= 45 &&
-                    kotlin.math.abs(a.bounds.centerY() - b.bounds.centerY()) <= 45
-            }
-            if (allStillMatch) return null
-        }
-        return "screen changed since Screen #$screenSeq (${prev.app} -> ${live.app}); element #${refs.first()} is stale"
+        val old = lastObservedTree ?: return "read the screen before using element IDs"
+        return if (refs.all { live.sameTarget(it, old) }) null else "missing or changed target"
     }
 
     private suspend fun runCommands(raw: String): String {
         val t0 = SystemClock.uptimeMillis()
+        val revision = intentRevision.get()
+        val socket = sockId
+        fun interrupted() = revision != intentRevision.get() || socket != sockId || closed
         val parsed = ArrayList<Cmd>()
         val log = ArrayList<String>()
         for (line in Grammar.splitCommands(raw)) {
@@ -657,23 +677,33 @@ class OpenAIRealtimeClient(
                 parsed += cmd
             }
         }
-        if (parsed.isEmpty()) {
+        if (parsed.isEmpty() || log.isNotEmpty()) {
             return "Nothing ran (invalid command syntax):\n${log.joinToString("\n")}"
         }
 
+        val health = svc.checkExecutionHealth(voiceRequired = micStreaming)
+        if (health is ExecutionHealthVerdict.Paused) {
+            return "Actions paused (${health.reason}). No commands ran."
+        }
         val initialObs = svc.screen.tree()
-        staleRefReason(parsed.first(), initialObs)?.let { reason ->
-            pushScreenNow(force = true)
+        parsed.firstNotNullOfOrNull { staleRefReason(it, initialObs) }?.let { reason ->
+            pushScreenNow(force = true, snapshot = initialObs)
             val sid = stampScreen(initialObs)
             return "STALE SCREEN: $reason. Nothing ran. Use the fresh [Screen #$sid] table below:\n" +
-                "Current app: ${initialObs.app}\n${initialObs.describe().take(2400)}"
+                "Current app: ${initialObs.app}\n${initialObs.describe()}"
         }
 
         var currentObs = initialObs
         for ((idx, cmd) in parsed.withIndex()) {
-            val stepSerial = currentObs.windowSerial
-            val stepFp = currentObs.fingerprint
-            var stepOk = true
+            if (interrupted() || (cmd.verb !in Cmd.DRAWING && svc.windowSerial != currentObs.windowSerial)) {
+                log += "stopped: interrupted or window changed"
+                break
+            }
+            val stepHealth = svc.checkExecutionHealth(voiceRequired = micStreaming)
+            if (stepHealth is ExecutionHealthVerdict.Paused) {
+                log += "paused before ${cmd.raw}: ${stepHealth.reason}"
+                break
+            }
             when (cmd.verb) {
                 "point" -> { svc.executor.target(cmd, currentObs)?.let { (x, y) -> svc.overlay.mark(x, y, cmd.text) }; log += "${cmd.raw} -> shown" }
                 "arrow" -> {
@@ -690,32 +720,54 @@ class OpenAIRealtimeClient(
                         log += "${cmd.raw} -> THE USER DECLINED. Do not try this action again."
                         break
                     }
+                    if (interrupted()) break
                     val out = svc.executor.run(cmd, currentObs)
-                    stepOk = out.ok
+                    if (out.ok && !interrupted()) recorder.did(cmd.raw)
                     log += "${cmd.raw} -> ${out.note}"
+                    if (!out.ok || interrupted()) break
                 }
             }
-            if (idx + 1 < parsed.size && stepOk && cmd.verb in Cmd.SCREEN_CHANGING) {
-                svc.awaitIdle(quietMs = 180, maxMs = 1000)
-                currentObs = svc.screen.tree()
-                val nextCmd = parsed[idx + 1]
-                val mutated = currentObs.windowSerial != stepSerial || currentObs.fingerprint != stepFp
-                if (mutated && (nextCmd.ref != null || nextCmd.ref2 != null)) {
-                    log += "stopped batch before ${nextCmd.raw}: screen changed after ${cmd.raw}, so old #N IDs are stale"
-                    break
+            if (idx + 1 < parsed.size && (cmd.verb in Cmd.SCREEN_CHANGING || cmd.verb in Cmd.DRAWING)) {
+                val next = parsed[idx + 1]
+                val fresh = if (cmd.verb in Cmd.DRAWING && next.verb in Cmd.DRAWING) currentObs else svc.screen.tree(forceFresh = true)
+                if (BatchPolicy.canContinue(cmd, next, currentObs, fresh)) {
+                    currentObs = fresh
+                    continue
                 }
+                log += "stopped before ${next.raw}: inspect the updated screen and continue"
+                break
             }
         }
+        if (interrupted()) return "Interrupted. Check the current screen before continuing."
         val tAct = SystemClock.uptimeMillis()
         svc.awaitIdle(quietMs = 200, maxMs = 1100)
         val tSettle = SystemClock.uptimeMillis()
-        val after = svc.screen.tree()
-        val bytes = pushScreenNow(force = true)
+        var after = svc.screen.tree(forceFresh = true)
+        if (parsed.size == 1 && parsed[0].verb == "tap" &&
+            after.pkg == initialObs.pkg && after.fingerprint == initialObs.fingerprint &&
+            after.windowSerial == initialObs.windowSerial &&
+            Safety.risk(parsed[0], initialObs, svc) == null
+        ) {
+            val orig = parsed[0].ref?.let { initialObs.element(it) } ?: parsed[0].text?.let { initialObs.findByLabel(it) }
+            val freshEl = orig?.let { o -> after.element(o.id)?.takeIf { it.label == o.label && "disabled" !in it.flags } ?: after.findByLabel(o.label) }
+            if (freshEl != null && !interrupted()) {
+                val retryCmd = Cmd("tap", ref = freshEl.id, raw = "tap #${freshEl.id}")
+                val retryOut = svc.executor.run(retryCmd, after)
+                if (retryOut.ok) {
+                    log += "auto-retry ${retryCmd.raw} -> ${retryOut.note}"
+                    svc.awaitIdle(quietMs = 180, maxMs = 900)
+                    after = svc.screen.tree(forceFresh = true)
+                }
+            } else {
+                log += "verify: no visible or state change after tap"
+            }
+        }
+        val bytes = pushScreenNow(force = true, snapshot = after)
         val sid = stampScreen(after)
         val tEnd = SystemClock.uptimeMillis()
         L.i(TAG, "BENCH[oai-rt]: cmd=\"${raw.replace('\n', ';').take(80)}\" act_ms=${tAct - t0} settle_ms=${tSettle - tAct} frame_ms=${tEnd - tSettle} total_ms=${tEnd - t0} kb=${"%.1f".format(bytes / 1024.0)}")
         return "[Screen #$sid] Executed:\n${log.joinToString("\n")}\nScreen diff: ${Observation.diff(initialObs, after)}\n" +
-            "Current app: ${after.app}\n${after.describe().take(2400)}"
+            "Current app: ${after.app}\n${after.describe()}"
     }
 
     private fun spokenAnswer(text: String): Boolean? = Words.strictSpokenConfirm(text)
@@ -805,7 +857,7 @@ class OpenAIRealtimeClient(
                 delay(150)
             }
             if (rec == null) {
-                main.post { onError("Could not open microphone for OpenAI Realtime") }
+                main.post { setMicActive(false); onError("Could not open microphone for OpenAI Realtime") }
                 return@launch
             }
             val aec = if (comm && AcousticEchoCanceler.isAvailable()) AcousticEchoCanceler.create(rec.audioSessionId)?.apply { enabled = true } else null

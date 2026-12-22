@@ -9,7 +9,7 @@ public enum ScreenElementSource: String, Sendable, Equatable {
 }
 
 /// One visible, addressable element on the iPhone screen, normalized to the 0–1000 PhoneDive grid.
-public struct ScreenElement: Sendable {
+public struct ScreenElement: Sendable, Equatable {
     public let id: Int
     public let label: String
     /// Normalized 0–1000 center coordinates (top-left origin, matching Android PhoneDive grid).
@@ -65,6 +65,12 @@ public struct ScreenElement: Sendable {
         self.source = source
     }
 
+    func matches(_ label: String) -> Bool {
+        let query = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        return !query.isEmpty && self.label.trimmingCharacters(in: .whitespacesAndNewlines)
+            .caseInsensitiveCompare(query) == .orderedSame
+    }
+
     public var isInteractive: Bool {
         clickable || editable || [
             "button", "switch", "search_field", "text_field", "secure_text_field",
@@ -74,7 +80,7 @@ public struct ScreenElement: Sendable {
 }
 
 /// One full observation of the iPhone screen: semantic UI tree (and/or OCR elements),
-/// optional 960px Set-of-Marks JPEG, and change fingerprint.
+/// optional 960px Set-of-Marks JPEG, monotonic revision, visual hash, and change fingerprint.
 public struct ScreenObservation: Sendable {
     public let width: Int
     public let height: Int
@@ -85,6 +91,8 @@ public struct ScreenObservation: Sendable {
     public let somAnnotated: Bool
     public let hasNativeUITree: Bool
     public let keyboard: Bool
+    public let screenRevision: Int
+    public let visualHash: UInt64
 
     public init(
         width: Int,
@@ -95,7 +103,9 @@ public struct ScreenObservation: Sendable {
         imageBase64: String?,
         somAnnotated: Bool,
         hasNativeUITree: Bool = false,
-        keyboard: Bool = false
+        keyboard: Bool = false,
+        screenRevision: Int = 0,
+        visualHash: UInt64 = 0
     ) {
         self.width = width
         self.height = height
@@ -106,10 +116,58 @@ public struct ScreenObservation: Sendable {
         self.somAnnotated = somAnnotated
         self.hasNativeUITree = hasNativeUITree
         self.keyboard = keyboard
+        self.screenRevision = screenRevision
+        self.visualHash = visualHash
     }
 
     public func element(_ id: Int) -> ScreenElement? {
         elements.first { $0.id == id }
+    }
+
+    // Tap labels are identifiers, not search terms. Preserve punctuation and operator keys.
+    func uniqueTarget(_ label: String) -> ScreenElement? {
+        let matches = elements.filter { $0.enabled && $0.matches(label) }
+        let controls = matches.filter(\.isInteractive)
+        let pool = controls.isEmpty ? matches : controls
+        return pool.count == 1 ? pool.first : nil
+    }
+
+    func target(_ cmd: Cmd) -> ScreenElement? {
+        if let id = cmd.ref {
+            guard let el = element(id), el.enabled,
+                  cmd.text.map({ el.matches($0) }) ?? true else { return nil }
+            return el
+        }
+        guard cmd.nums.isEmpty, let label = cmd.text else { return nil }
+        return uniqueTarget(label)
+    }
+
+    func sameTarget(_ id: Int, as old: ScreenObservation) -> Bool {
+        guard appHint == old.appHint, width == old.width, height == old.height,
+              let a = old.element(id), let b = element(id), b.enabled,
+              a.role == b.role, a.source == b.source, a.identifier == b.identifier,
+              a.label == b.label, a.value == b.value, a.box == b.box else { return false }
+        return a.gridX == b.gridX && a.gridY == b.gridY
+    }
+
+    // Only native Calculator keys can bypass a full animation settle. Recheck the
+    // foreground app and the entire keypad on a fresh tree between each pair.
+    func calculatorKey(_ cmd: Cmd) -> ScreenElement? {
+        guard hasNativeUITree, !keyboard,
+              ["calculator", "com.apple.calculator", "الحاسبة"].contains(appHint.lowercased()),
+              cmd.verb == "tap", let key = target(cmd), key.source == .axTree, key.isInteractive,
+              ["0","1","2","3","4","5","6","7","8","9","+","−","-","×","÷","=",".","plus","minus","equals","multiply","divide"].contains(key.label.lowercased())
+        else { return nil }
+        return key
+    }
+
+    func allowsKeyPair(_ first: Cmd, _ next: Cmd, fresh: ScreenObservation) -> Bool {
+        guard calculatorKey(first) != nil, let key = calculatorKey(next),
+              fresh.calculatorKey(next)?.id == key.id else { return false }
+        let controls = elements.filter { $0.source == .axTree && $0.isInteractive }
+        return controls.count >= 10 &&
+            controls.count == fresh.elements.filter { $0.source == .axTree && $0.isInteractive }.count &&
+            controls.allSatisfy { fresh.sameTarget($0.id, as: self) }
     }
 
     public func nearestElement(gridX: Int, gridY: Int, maxDist: Int = 75) -> ScreenElement? {
@@ -127,16 +185,17 @@ public struct ScreenObservation: Sendable {
 
     /// Structured element table formatted to match Android PhoneDive's rich UI-tree schema
     /// when native iOS Accessibility UI Tree is available, or compact OCR table on fallback.
-    public func describe(limit: Int = 75) -> String {
+    public func describe(limit: Int = 90) -> String {
         guard !elements.isEmpty else {
             return "(no readable elements — rely on attached screenshot)"
         }
+        let chosen = UITreePrioritizer.select(elements, budget: limit)
         if !hasNativeUITree {
-            return elements.prefix(limit).map { el in
+            return chosen.map { el in
                 "#\(el.id) \(Self.quote(el.label)) (\(el.gridX),\(el.gridY))"
             }.joined(separator: "\n")
         }
-        return elements.prefix(limit).map { el in
+        return chosen.map { el in
             var line = "#\(el.id) \(el.role)"
             if !el.label.isEmpty {
                 line += " \(Self.quote(el.label))"
@@ -424,13 +483,9 @@ public enum UITreeFusion {
             }
         }
 
-        // Sort top-to-bottom then left-to-right and assign deterministic 1-based #N IDs.
-        combined.sort { a, b in
-            if abs(a.box.midY - b.box.midY) > 0.018 { return a.box.midY < b.box.midY }
-            return a.box.midX < b.box.midX
-        }
-
-        let numbered: [ScreenElement] = combined.prefix(maxElements).enumerated().map { idx, el in
+        // Prioritize relevant controls when dense, then keep top-to-bottom reading order with deterministic #N IDs.
+        let prioritized = UITreePrioritizer.select(combined, budget: maxElements)
+        let numbered: [ScreenElement] = prioritized.enumerated().map { idx, el in
             ScreenElement(
                 id: idx + 1,
                 label: el.label,
@@ -475,6 +530,241 @@ public enum UITreeFusion {
             hasher.combine(el.gridY / 20)
         }
         return hasher.finalize()
+    }
+}
+
+// MARK: - Intelligent UI-Tree Prioritization, Target Resolution, Batch Policy, Outcome Verification & Health Gate
+
+/// Prioritizes focused inputs, enabled controls, and top/bottom chrome so dense screens never drop
+/// Send/Submit/Tab bars when capping element count, while preserving top-to-bottom reading order.
+public enum UITreePrioritizer {
+    public static func score(_ el: ScreenElement) -> Int {
+        var s = 0
+        if el.focused { s += 100 }
+        if el.editable || el.role == "search_field" || el.role == "text_field" || el.role == "secure_text_field" { s += 80 }
+        if el.isInteractive && el.enabled { s += 55 }
+        else if el.isInteractive { s += 15 }
+        if el.isInteractive && (el.gridY < 160 || el.gridY > 820) { s += 20 }
+        if el.selected { s += 15 }
+        if !el.label.isEmpty { s += 12 }
+        if !el.value.isEmpty { s += 8 }
+        if !el.enabled { s -= 15 }
+        return s
+    }
+
+    public static func select(_ elements: [ScreenElement], budget: Int) -> [ScreenElement] {
+        guard budget > 0 else { return [] }
+        let sortedByLayout = elements.sorted { a, b in
+            if abs(a.box.midY - b.box.midY) > 0.018 { return a.box.midY < b.box.midY }
+            return a.box.midX < b.box.midX
+        }
+        guard sortedByLayout.count > budget else { return sortedByLayout }
+        let ranked = sortedByLayout.enumerated().sorted { lhs, rhs in
+            let sl = score(lhs.element), sr = score(rhs.element)
+            if sl != sr { return sl > sr }
+            return lhs.offset < rhs.offset
+        }
+        let keepIndices = Set(ranked.prefix(budget).map(\.offset))
+        return sortedByLayout.enumerated().compactMap { keepIndices.contains($0.offset) ? $0.element : nil }
+    }
+}
+
+/// Strict, ambiguity-aware target resolver used for contacts, tabs, and specialized searches.
+public enum TargetResolution<T> {
+    case unique(T)
+    case ambiguous([T])
+    case notFound
+}
+
+public enum TargetResolver {
+    /// Resolves a contact/row/tab label cleanly: exact match first, unambiguous prefix/contains only if unique.
+    /// Never blindly picks the first candidate when multiple matches exist!
+    public static func resolve<T>(
+        query: String,
+        in candidates: [T],
+        label: (T) -> String,
+        enabled: (T) -> Bool = { _ in true },
+        preferInteractive: (T) -> Bool = { _ in true },
+        allowSubstring: Bool = true
+    ) -> TargetResolution<T> {
+        let rawQ = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !rawQ.isEmpty else { return .notFound }
+        let active = candidates.filter(enabled)
+        guard !active.isEmpty else { return .notFound }
+
+        func pick(_ pool: [T]) -> TargetResolution<T>? {
+            guard !pool.isEmpty else { return nil }
+            let interactive = pool.filter(preferInteractive)
+            let narrowed = interactive.isEmpty ? pool : interactive
+            return narrowed.count == 1 ? .unique(narrowed[0]) : .ambiguous(narrowed)
+        }
+
+        // 1. Exact raw case-insensitive match (preserves symbols like "+", "-", "×").
+        let rawExact = active.filter { label($0).trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare(rawQ) == .orderedSame }
+        if let res = pick(rawExact) { return res }
+
+        // 2. Exact normalized match (handles Arabic hamza/tashkeel normalization).
+        let nq = Words.norm(rawQ)
+        guard !nq.isEmpty else { return .notFound }
+        let normExact = active.filter { Words.norm(label($0)) == nq }
+        if let res = pick(normExact) { return res }
+
+        guard allowSubstring else { return .notFound }
+
+        // 3. Whole-word or prefix match (never guesses if 2+ contacts share the prefix).
+        let prefix = active.filter {
+            let nl = Words.norm(label($0))
+            return nl.hasPrefix(nq + " ") || (nq.count >= 3 && nl.hasPrefix(nq))
+        }
+        if let res = pick(prefix) { return res }
+
+        // 4. Substring match for >= 3 chars (strictly unique only).
+        if nq.count >= 3 {
+            let contains = active.filter { Words.norm(label($0)).contains(nq) }
+            if let res = pick(contains) { return res }
+        }
+        return .notFound
+    }
+}
+
+/// Verified multi-step batching policy (Action #20): safely chains Calculator keypads,
+/// `tap <editable field> -> type/replace/type_enter`, `type/replace -> enter/key`,
+/// multi-field form entry, and canvas drawing strokes without unnecessary model round-trips.
+enum BatchPolicy {
+    static func canContinue(
+        after prev: Cmd,
+        next: Cmd,
+        before: ScreenObservation?,
+        fresh: ScreenObservation?
+    ) -> Bool {
+        // 1. Canvas drawing bursts always chain cleanly on the same app.
+        if prev.isDrawing && next.isDrawing {
+            if let before, let fresh, !before.appHint.isEmpty, !fresh.appHint.isEmpty, before.appHint != fresh.appHint {
+                return false
+            }
+            return true
+        }
+        guard let before, let fresh else { return false }
+        if !before.appHint.isEmpty && !fresh.appHint.isEmpty && before.appHint != fresh.appHint {
+            return false
+        }
+        // 2. Verified Calculator keypad sequence.
+        if before.allowsKeyPair(prev, next, fresh: fresh) {
+            return true
+        }
+        // 3. Tap editable field -> immediately type/replace/type_enter into it.
+        if prev.verb == "tap", ["type", "replace", "type_enter"].contains(next.verb) {
+            let tapped = before.target(prev)
+            let isFieldTap = tapped?.editable == true
+                || tapped?.role == "search_field"
+                || tapped?.role == "text_field"
+                || tapped?.role == "secure_text_field"
+            if isFieldTap {
+                let sameTargetRef = next.ref == nil || next.ref == tapped?.id
+                let stillHasEditable = fresh.keyboard || fresh.elements.contains(where: { $0.editable || $0.role == "search_field" })
+                if sameTargetRef && stillHasEditable { return true }
+            }
+        }
+        // 4. Type / replace -> enter / special key / hide_keyboard on the same screen.
+        if ["type", "replace"].contains(prev.verb), ["enter", "key", "hide_keyboard"].contains(next.verb) {
+            return true
+        }
+        // 5. Multi-field form fill: type/replace -> tap another verified editable field still at same bounds.
+        if ["type", "replace"].contains(prev.verb), next.verb == "tap", let nextEl = before.target(next),
+           nextEl.editable || nextEl.role == "search_field" || nextEl.role == "text_field" || nextEl.role == "secure_text_field",
+           fresh.sameTarget(nextEl.id, as: before) {
+            return true
+        }
+        return false
+    }
+}
+
+/// Post-action outcome verifier & missed-tap recovery advisor (Action #14).
+enum ActionOutcomeCheck: Equatable {
+    case verified(String)
+    case retryTarget(ScreenElement)
+    case unverified(String)
+}
+
+enum ActionOutcomeVerifier {
+    static func verify(
+        cmd: Cmd,
+        before: ScreenObservation?,
+        after: ScreenObservation?,
+        visuallyChanged: Bool,
+        allowRetry: Bool
+    ) -> ActionOutcomeCheck {
+        guard let before, let after else {
+            return visuallyChanged ? .verified("screen changed") : .verified("completed")
+        }
+        if before.appHint != after.appHint && !after.appHint.isEmpty {
+            return .verified("app -> \(after.appHint)")
+        }
+        if visuallyChanged || before.fingerprint != after.fingerprint || before.keyboard != after.keyboard {
+            return .verified(ScreenObservation.diff(before, after))
+        }
+        // Zero visual and zero UI-tree change after a tap: check if target is still present for 1 automatic retry.
+        if cmd.verb == "tap", allowRetry, let oldEl = before.target(cmd) {
+            if let freshEl = after.element(oldEl.id), freshEl.enabled, freshEl.matches(oldEl.label) {
+                return .retryTarget(freshEl)
+            }
+            if !oldEl.label.isEmpty, let freshUnique = after.uniqueTarget(oldEl.label) {
+                return .retryTarget(freshUnique)
+            }
+        }
+        return .unverified("no visible or state change after \(cmd.verb)")
+    }
+}
+
+/// Detects clarifying questions in English & Arabic (even if ASR omits trailing `?`) so quiet-action mode
+/// always lets the assistant speak clarifying questions out loud (Action #3).
+public enum LiveQuestionDetector {
+    private static let enStarters = [
+        "which ", "who ", "what ", "where ", "when ", "do you want", "would you like",
+        "should i ", "can you ", "could you ", "did you mean", "are you sure"
+    ]
+    private static let arStarters = [
+        "اي ", "أي ", "مين ", "شو ", "وين ", "هل ", "بدك ", "تريد ", "قصدك ", "تقصد "
+    ]
+
+    public static func isClarifyingQuestion(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        if trimmed.hasSuffix("?") || trimmed.hasSuffix("؟") || trimmed.contains("?") || trimmed.contains("؟") {
+            return true
+        }
+        guard trimmed.count <= 140 else { return false }
+        let low = trimmed.lowercased()
+        if enStarters.contains(where: { low.hasPrefix($0) }) { return true }
+        let norm = Words.norm(trimmed)
+        return arStarters.contains(where: { norm.hasPrefix(Words.norm($0)) })
+    }
+}
+
+/// Execution health gate (Action #33): pauses queued physical actions immediately whenever screen capture
+/// or control is lost, or when the microphone unexpectedly drops during a voice-controlled session,
+/// while keeping typed-text sessions (`voiceRequired == false`) usable with mic off.
+public enum ExecutionHealthVerdict: Equatable, Sendable {
+    case ready
+    case paused(reason: String)
+
+    public var isReady: Bool {
+        if case .ready = self { return true }
+        return false
+    }
+}
+
+public enum ExecutionHealthGate {
+    public static func check(
+        screenReady: Bool,
+        inputReady: Bool,
+        voiceRequired: Bool,
+        micHealthy: Bool
+    ) -> ExecutionHealthVerdict {
+        if !screenReady { return .paused(reason: "screen capture unavailable") }
+        if !inputReady { return .paused(reason: "phone input control unavailable") }
+        if voiceRequired && !micHealthy { return .paused(reason: "microphone interrupted") }
+        return .ready
     }
 }
 

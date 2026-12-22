@@ -1,0 +1,782 @@
+// Adapted for PhoneDive from PallavAg/mobile-dive & JuanQuenga/skydive-ios (Apache-2.0).
+import Foundation
+import UIKit
+@preconcurrency import WebRTC
+
+private struct SkydiveIncoming: Sendable {
+    let bytes: Data
+    let arrival: TimeInterval
+}
+
+private final class SkydiveDataChannelReader: NSObject, RTCDataChannelDelegate, @unchecked Sendable {
+    let stream: AsyncStream<SkydiveIncoming>
+    private let sink: AsyncStream<SkydiveIncoming>.Continuation
+    private let lock = NSLock()
+    private var ended = false
+
+    var withdrawn: Bool { lock.withLock { ended } }
+    func asking() { lock.withLock { ended = false } }
+
+    override init() {
+        (stream, sink) = AsyncStream.makeStream(of: SkydiveIncoming.self, bufferingPolicy: .bufferingOldest(1024))
+        super.init()
+    }
+
+    func dataChannelDidChangeState(_ channel: RTCDataChannel) {
+        if channel.readyState == .closed { finish() }
+    }
+
+    func dataChannel(_ channel: RTCDataChannel, didReceiveMessageWith buffer: RTCDataBuffer) {
+        let event = SkydiveIncoming(bytes: buffer.data, arrival: ProcessInfo.processInfo.systemUptime)
+        guard event.bytes.count <= 512 * 1024 else { finish(); return }
+        if SkydiveCallLine.takesBack(event.bytes) { lock.withLock { ended = true } }
+        if case .dropped = sink.yield(event) { finish() }
+    }
+
+    func finish() {
+        lock.withLock { ended = true }
+        sink.finish()
+    }
+}
+
+/// Thread-safe audio relay so a rejoined WebRTC session keeps receiving the same ScreenCaptureKit mic stream.
+private final class SkydiveMicRelay: @unchecked Sendable {
+    private let lock = NSLock()
+    private var target: SkydiveSoloAudio?
+
+    func use(_ audio: SkydiveSoloAudio?) {
+        lock.withLock { target = audio }
+    }
+
+    func push(_ pcm: Data) {
+        let dest = lock.withLock { target }
+        dest?.pushPCM(pcm)
+    }
+}
+
+/// Full-duplex OpenAI Skydive WebRTC client for PhoneDive iOS (`https://chatgpt.com/realtime/sd`),
+/// implementing the same protocol, ScreenCaptureKit screen+mic streaming, action batching,
+/// confirmations, and drop-recovery as `PallavAg/mobile-dive`.
+@MainActor
+final class SkydiveClient: LiveSessionClient {
+    var onPhase: ((PhoneDiveAttributes.ContentState.Phase, String) -> Void)?
+    var onUserTranscript: ((String) -> Void)?
+    var onAgentTranscript: ((String) -> Void)?
+    var onNewUserTurn: (() -> Void)?
+    var onStep: ((String) -> Void)?
+    var onRms: ((Float) -> Void)?
+    var onMicSleep: (() -> Void)?
+    var onError: ((String) -> Void)?
+    var onLog: ((String) -> Void)?
+    var onConfirmRequest: ((String) async -> Bool)?
+    var onConfirmSpoken: ((Bool) -> Void)?
+    var conversationContext: (() -> String)?
+    var onTurnRecorded: ((ConversationTurn) -> Void)?
+    /// Called when Skydive invokes `computer.hangup` or the user stops system screen sharing.
+    var onSessionEnded: (() -> Void)?
+
+    private(set) var micStreaming = false
+
+    private static let sslInitialized: Void = { RTCInitializeSSL() }()
+
+    private let prefs: PhoneDivePrefs
+    private let auth: SkydiveAuth
+    private let controller: PhoneController
+    private let micRelay = SkydiveMicRelay()
+
+    private var closed = false
+    private var active = false
+    private var capture: SkydiveCapture?
+    private var sessionTask: Task<Void, Never>?
+    private var rejoins = 0
+    private var lastAnswer: String?
+
+    // Per-connection WebRTC state
+    private var audioInput: SkydiveSoloAudio?
+    private var peer: RTCPeerConnection?
+    private var factory: RTCPeerConnectionFactory?
+    private var channel: RTCDataChannel?
+    private var micTrack: RTCAudioTrack?
+    private var videoTrack: RTCVideoTrack?
+    private var events: SkydiveDataChannelReader?
+    private var pumpTask: Task<Void, Never>?
+    private var pulseTask: Task<Void, Never>?
+    private var beat: AsyncStream<Void>.Continuation?
+    private var flushTask: Task<Void, Never>?
+
+    private var cursor = SkydiveCursor(width: 720, height: 1280)
+    private var receipts = [String: [String: Any]]()
+    private var scene = SkydiveFreshView()
+    private var viewRevision: UInt64 = 0
+    private var origin = 0.0
+    private var sentAt = 0.0
+    private var fenceAt = 0.0
+    private var switchedAt = 0.0
+    private var movedAt = 0.0
+    private var wanted = false
+    private var sent = [(captured: Double, at: Double)]()
+    private var scrolling = false
+    private var checking = false
+    private var accepted = false
+    private var strikes = 0
+    private var errors = 0
+    private var trouble: (what: SkydiveTrouble, at: Double)?
+    private var outbox = [[String: Any]]()
+    private var heldSince = 0.0
+    private var postedAt = 0.0
+    private var line = SkydiveCallLine()
+    private var pendingConfirmContinuation: CheckedContinuation<Bool, Never>?
+    private var pendingConfirmTask: Task<Void, Never>?
+    private var lastRmsAt = 0.0
+
+    private var now: Double { ProcessInfo.processInfo.systemUptime }
+
+    private var mediaAlive: Bool {
+        guard let capture else { return false }
+        return capture.latestFrame != nil && now - capture.lastAudioAt < 3.0
+    }
+
+    private var alive: Bool {
+        active && channel?.readyState == .open && mediaAlive && controller.isReady
+    }
+
+    init(prefs: PhoneDivePrefs, auth: SkydiveAuth, controller: PhoneController) {
+        self.prefs = prefs
+        self.auth = auth
+        self.controller = controller
+    }
+
+    func start() {
+        closed = false
+        rejoins = 0
+        lastAnswer = nil
+        guard prefs.skydiveSignedIn else {
+            onError?(L10n.t("skydive.sign_in_required"))
+            return
+        }
+        guard capture == nil else { return }
+
+        // Pause redundant native PNG polling while ScreenCaptureKit supplies the display frames.
+        controller.setNativePNGPaused(true)
+        onPhase?(.thinking, L10n.t("skydive.status.share"))
+        onLog?("skydive: presenting ScreenCaptureKit picker")
+
+        let relay = micRelay
+        let screen = SkydiveCapture { [weak self] pcm, peak in
+            relay.push(pcm)
+            Task { @MainActor [weak self] in
+                guard let self, !self.closed else { return }
+                let t = self.now
+                if t - self.lastRmsAt >= 0.05 {
+                    self.lastRmsAt = t
+                    self.onRms?(peak)
+                }
+            }
+        }
+        capture = screen
+        screen.onEnd = { [weak self] reason in
+            guard let self, !self.closed else { return }
+            self.onLog?("skydive: capture ended (\(reason ?? "user stopped"))")
+            if let reason {
+                self.onError?(reason)
+            }
+            let notify = self.onSessionEnded
+            self.close()
+            notify?()
+        }
+        screen.onReady = { [weak self] in
+            guard let self, !self.closed else { return }
+            self.onPhase?(.thinking, L10n.t("skydive.status.connecting"))
+            self.onLog?("skydive: screen + mic ready, connecting WebRTC")
+            self.startCall(earlier: nil)
+        }
+        screen.present()
+    }
+
+    func setMicActive(_ active: Bool) {
+        micStreaming = active
+        micTrack?.isEnabled = active && self.active
+        audioInput?.enabled = active && self.active
+        if self.active {
+            onPhase?(active ? .listening : .idle, active ? L10n.t("status.listening") : L10n.t("status.ready"))
+        }
+    }
+
+    func sendText(_ text: String) {
+        let words = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard active, !words.isEmpty, words.utf8.count <= 4000,
+              channel?.readyState == .open,
+              let data = try? JSONSerialization.data(withJSONObject: [
+                  "type": "input.text.append",
+                  "event_id": UUID().uuidString,
+                  "submission_id": UUID().uuidString,
+                  "source": "typed",
+                  "text": words,
+              ]) else { return }
+        line.moved()
+        _ = channel?.sendData(RTCDataBuffer(data: data, isBinary: false))
+        onLog?("skydive: sent typed text (\(words.count) chars)")
+    }
+
+    func resolveConfirm(_ yes: Bool) {
+        pendingConfirmTask?.cancel()
+        pendingConfirmTask = nil
+        if let cont = pendingConfirmContinuation {
+            pendingConfirmContinuation = nil
+            cont.resume(returning: yes)
+        }
+    }
+
+    func pushScreenIfChanged(force: Bool) {
+        if force { wanted = true }
+        beat?.yield()
+    }
+
+    func stopPlayback() {}
+
+    func close() {
+        closed = true
+        teardownConnection()
+        sessionTask?.cancel()
+        sessionTask = nil
+        let oldCapture = capture
+        capture = nil
+        if let oldCapture {
+            Task { await oldCapture.stop() }
+        }
+        micStreaming = false
+        controller.setNativePNGPaused(false)
+    }
+
+    // MARK: - Connection & Rejoin Lifecycle
+
+    private func teardownConnection() {
+        active = false
+        resolveConfirm(false)
+        flushTask?.cancel(); flushTask = nil
+        outbox.removeAll()
+        micRelay.use(nil)
+        audioInput?.stop()
+        audioInput = nil
+        pumpTask?.cancel(); pumpTask = nil
+        pulseTask?.cancel(); pulseTask = nil
+        beat?.finish(); beat = nil
+        micTrack?.isEnabled = false
+        videoTrack?.isEnabled = false
+        events?.finish()
+        channel?.delegate = nil
+        channel?.close()
+        peer?.close()
+        peer = nil
+        micTrack = nil
+        videoTrack = nil
+        events = nil
+        channel = nil
+        factory = nil
+    }
+
+    private func startCall(earlier: String?) {
+        sessionTask?.cancel()
+        sessionTask = Task { @MainActor [weak self] in
+            guard let self, !self.closed, let capture = self.capture else { return }
+            do {
+                try await self.waitForActiveApp(limit: 30)
+                try await self.connectWebRTC(capture: capture, earlier: earlier)
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !self.closed else { return }
+                let canRejoin: Bool = {
+                    if let authErr = error as? SkydiveAuthError {
+                        if authErr.accountIssue { return false }
+                        if let t = authErr.trouble, !t.mayRejoin { return false }
+                    }
+                    if let t = self.trouble?.what, !t.mayRejoin { return false }
+                    return self.rejoins < 3 && self.mediaAlive && self.controller.isReady
+                }()
+                if canRejoin {
+                    self.rejoins += 1
+                    let delayMs = 500 * self.rejoins * self.rejoins
+                    self.onLog?("skydive: dropped (\(error.localizedDescription)); rejoining #\(self.rejoins) in \(delayMs)ms")
+                    self.teardownConnection()
+                    try? await Task.sleep(for: .milliseconds(delayMs))
+                    if !self.closed {
+                        self.startCall(earlier: self.lastAnswer ?? "")
+                    }
+                } else {
+                    self.onLog?("skydive: fatal error: \(error.localizedDescription)")
+                    self.onError?(error.localizedDescription)
+                    let notify = self.onSessionEnded
+                    self.close()
+                    notify?()
+                }
+            }
+        }
+    }
+
+    private func waitForActiveApp(limit: Double) async throws {
+        // Wait briefly after the ScreenCaptureKit system sheet dismisses.
+        let deadline = now + limit
+        while now < deadline {
+            try Task.checkCancellation()
+            if UIApplication.shared.applicationState == .active || rejoins > 0 { return }
+            try await Task.sleep(for: .milliseconds(75))
+        }
+    }
+
+    private struct OfferBundle {
+        let peer: RTCPeerConnection
+        let source: RTCVideoSource
+        let capturer: RTCVideoCapturer
+        let channel: RTCDataChannel
+        let events: SkydiveDataChannelReader
+        let screen: RTCRtpTransceiver
+        let sdp: String
+    }
+
+    private func createOffer() async throws -> OfferBundle {
+        _ = Self.sslInitialized
+        let config = RTCConfiguration()
+        config.sdpSemantics = .unifiedPlan
+        let audio = SkydiveSoloAudio()
+        audioInput = audio
+        micRelay.use(audio)
+        let f = RTCPeerConnectionFactory(
+            encoderFactory: RTCDefaultVideoEncoderFactory(),
+            decoderFactory: RTCDefaultVideoDecoderFactory(),
+            audioDevice: audio
+        )
+        factory = f
+        let constraints = RTCMediaConstraints(mandatoryConstraints: nil, optionalConstraints: nil)
+        guard let pc = f.peerConnection(with: config, constraints: constraints, delegate: nil) else {
+            throw SkydiveAuthError("WebRTC couldn't start.")
+        }
+        peer = pc
+        let microphone = f.audioTrack(withTrackId: "mic")
+        let source = f.videoSource(forScreenCast: true)
+        let capturer = RTCVideoCapturer(delegate: source)
+        let screen = f.videoTrack(with: source, trackId: "screen")
+        let send = RTCRtpTransceiverInit()
+        send.direction = .sendOnly
+        microphone.isEnabled = false
+        micTrack = microphone
+        videoTrack = screen
+        guard pc.add(microphone, streamIds: ["glide"]) != nil,
+              let tx = pc.addTransceiver(with: screen, init: send) else {
+            throw SkydiveAuthError("Unable to add the screen or microphone track.")
+        }
+        let dc = RTCDataChannelConfiguration()
+        dc.isNegotiated = true
+        dc.channelId = 0
+        dc.isOrdered = true
+        guard let dataChannel = pc.dataChannel(forLabel: "", configuration: dc) else {
+            throw SkydiveAuthError("Unable to create the Skydive command channel.")
+        }
+        let reader = SkydiveDataChannelReader()
+        events = reader
+        channel = dataChannel
+        dataChannel.delegate = reader
+
+        let offer = try await pc.offer(for: constraints)
+        try Task.checkCancellation()
+        try await pc.setLocalDescription(offer)
+        for _ in 0..<150 where pc.iceGatheringState != .complete {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        try Task.checkCancellation()
+        return OfferBundle(
+            peer: pc, source: source, capturer: capturer, channel: dataChannel,
+            events: reader, screen: tx, sdp: pc.localDescription?.sdp ?? offer.sdp
+        )
+    }
+
+    private func connectWebRTC(capture: SkydiveCapture, earlier: String?) async throws {
+        teardownConnection()
+        receipts.removeAll()
+        scene = SkydiveFreshView()
+        sent.removeAll()
+        accepted = false
+        strikes = 0
+        errors = 0
+        trouble = nil
+        checking = false
+        scrolling = false
+        line = SkydiveCallLine()
+
+        let local = try await createOffer()
+        let pc = local.peer
+        let w = Int(capture.size.width) / 2 * 2
+        let h = Int(capture.size.height) / 2 * 2
+        guard w > 0, h > w else {
+            throw SkydiveAuthError("Keep your iPhone upright to use Skydive.")
+        }
+        cursor = SkydiveCursor(width: w, height: h)
+
+        let answerSDP = try await auth.answer(
+            sdp: local.sdp,
+            width: w,
+            height: h,
+            earlier: earlier,
+            aloud: prefs.ttsMode != .off,
+            languageMode: prefs.languageMode
+        )
+        try Task.checkCancellation()
+        try await pc.setRemoteDescription(RTCSessionDescription(type: .answer, sdp: answerSDP))
+        for _ in 0..<600 where local.channel.readyState != .open {
+            guard local.channel.readyState != .closed else { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        try Task.checkCancellation()
+        guard local.channel.readyState == .open else {
+            throw SkydiveAuthError("Skydive couldn't connect. Check your internet connection and try again.")
+        }
+
+        let params = local.screen.sender.parameters
+        params.degradationPreference = NSNumber(value: RTCDegradationPreference.maintainResolution.rawValue)
+        params.encodings.first?.maxBitrateBps = 8_000_000
+        local.screen.sender.parameters = params
+        _ = pc.setBweMinBitrateBps(300_000, currentBitrateBps: 3_000_000, maxBitrateBps: 10_000_000)
+
+        let renderer = SkydiveScreenRenderer(width: w, height: h)
+        origin = now
+        active = true
+
+        // Navigate to Home Screen on initial connect if PhoneDive is currently in front (same as mobile-dive).
+        let departed = now
+        if earlier == nil, UIApplication.shared.applicationState == .active {
+            _ = await controller.performSkydiveGesture(.home)
+            try? await Task.sleep(for: .milliseconds(350))
+        }
+        viewRevision &+= 1
+        changeView(viewRevision, after: earlier == nil ? departed : now - 0.001)
+
+        // Arm microphone if not Type Only.
+        if prefs.micMode != .type {
+            micStreaming = true
+            micTrack?.isEnabled = true
+            audioInput?.enabled = true
+            onPhase?(.listening, L10n.t("status.listening"))
+        } else {
+            micStreaming = false
+            onPhase?(.idle, L10n.t("status.ready"))
+        }
+        onLog?("skydive: WebRTC live (\(w)x\(h), rejoins=\(rejoins))")
+
+        let echoes = [0.08, 0.16, 0.3]
+        let (beats, beatSink) = AsyncStream.makeStream(of: Void.self, bufferingPolicy: .bufferingNewest(1))
+        beat = beatSink
+        capture.watch { beatSink.yield() }
+        pulseTask = Task {
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(80))
+                beatSink.yield()
+            }
+        }
+        pumpTask = Task { [weak self] in
+            var stamp: Date?
+            var prior = 0.0
+            var echo = 0
+            for await _ in beats {
+                guard let self, !Task.isCancelled, self.active else { break }
+                guard self.alive, !self.scrolling else { continue }
+                let t = self.now
+                let version = self.scene.view
+                let captured = capture.lastFrameAt
+                let due = self.wanted
+                    || t - self.sentAt > (echo < echoes.count ? echoes[echo] : 0.95)
+                    || (!self.scene.shown && t - self.switchedAt >= 0.3)
+                guard version > 0, captured > 0, due || captured > prior, let image = capture.latestFrame else { continue }
+                guard SkydiveScreenFit.hasContrast(image) else { continue }
+
+                let when = Date()
+                let prepared = await renderer.prepare(image, time: when, compareWith: due ? nil : stamp)
+                guard !Task.isCancelled, self.alive, !self.scrolling else { continue }
+                guard version == self.scene.view, t >= self.fenceAt else { beatSink.yield(); continue }
+                if let prepared, !prepared.duplicate {
+                    let frame = RTCVideoFrame(
+                        buffer: RTCCVPixelBuffer(pixelBuffer: prepared.buffer),
+                        rotation: ._0,
+                        timeStampNs: Int64(t * 1e9)
+                    )
+                    local.source.capturer(local.capturer, didCapture: frame)
+                    self.wanted = false
+                    let area = SkydiveScreenFit.area(
+                        of: CGSize(width: image.width, height: image.height),
+                        in: CGSize(width: w, height: h)
+                    )
+                    if area != self.cursor.area { self.cursor = self.cursor.showing(area) }
+                    self.sentAt = t
+                    self.sent.append((captured, self.now))
+                    if self.sent.count > 48 { self.sent.removeFirst(24) }
+                    self.scene.presented(version, captured: captured, now: self.now)
+                    if self.now - self.switchedAt >= 0.3 { self.scene.still(now: self.now) }
+                    stamp = when
+                    echo = captured > prior ? 0 : echo + 1
+                }
+                prior = captured
+            }
+        }
+
+        for await item in local.events.stream {
+            try Task.checkCancellation()
+            guard active else { return }
+            try await handle(item)
+        }
+        if active {
+            throw partingError() ?? SkydiveAuthError("Skydive disconnected. Start a new session.")
+        }
+    }
+
+    // MARK: - View Fencing & Frame Echoes
+
+    private func changeView(_ rev: UInt64, after time: Double) {
+        guard scene.update(rev, after: time) else { return }
+        switchedAt = now
+        guard let first = sent.first(where: { $0.captured > time }) else { fence(); return }
+        cursor = cursor.idle
+        scene.presented(rev, captured: first.captured, now: first.at)
+        fenceAt = max(fenceAt, first.at)
+    }
+
+    private func fence() {
+        cursor = cursor.idle
+        sentAt = 0
+        fenceAt = now
+        beat?.yield()
+    }
+
+    private func confirmFrame() {
+        let done = now
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(90))
+            guard let self, self.active, self.sentAt < done else { return }
+            self.wanted = true
+            self.beat?.yield()
+        }
+    }
+
+    private func settleAfterScroll() async throws {
+        try await Task.sleep(for: .milliseconds(20))
+        let asked = now
+        wanted = true
+        beat?.yield()
+        while sentAt < asked, now - asked < 0.08 {
+            try await Task.sleep(for: .milliseconds(4))
+        }
+    }
+
+    // MARK: - DataChannel Message Handling & Receipt Batching
+
+    private func partingError() -> SkydiveAuthError? {
+        guard let trouble, now - trouble.at < 5 else { return nil }
+        return SkydiveAuthError(trouble.what.userMessage, accountIssue: trouble.what.kind == .access, trouble: trouble.what)
+    }
+
+    private func postOutbox(more: Bool = false) throws {
+        while !outbox.isEmpty, active {
+            if more, outbox.count < 8, now - heldSince < 0.15 { return }
+            let wait = postedAt + 0.025 - now
+            guard wait <= 0 else {
+                if flushTask == nil {
+                    flushTask = Task { @MainActor [weak self] in
+                        do { try await Task.sleep(for: .seconds(wait)) } catch { return }
+                        guard let self else { return }
+                        self.flushTask = nil
+                        do { try self.postOutbox() } catch {
+                            self.onError?(error.localizedDescription)
+                        }
+                    }
+                }
+                return
+            }
+            let part = Array(outbox.prefix(16))
+            let data = try SkydiveReceipt.packet(part)
+            guard channel?.sendData(RTCDataBuffer(data: data, isBinary: false)) == true else {
+                throw partingError() ?? SkydiveAuthError("Connection lost. Check the last action before retrying.")
+            }
+            outbox.removeFirst(part.count)
+            postedAt = now
+        }
+    }
+
+    private func askOwnerConfirm(_ body: [String: Any]) async -> Bool {
+        let req = SkydiveConfirmRequest(body)
+        events?.asking()
+        onPhase?(.waitingConfirm, L10n.t("status.confirm"))
+        onLog?("skydive: confirm requested — \(req.text)")
+        guard let onConfirmRequest else { return false }
+
+        let result: Bool = await withCheckedContinuation { cont in
+            self.pendingConfirmContinuation = cont
+            self.pendingConfirmTask = Task { @MainActor [weak self] in
+                guard let self else { return }
+                let approved = await onConfirmRequest(req.text)
+                self.resolveConfirm(approved)
+            }
+            Task { @MainActor [weak self] in
+                let deadline = (self?.now ?? 0) + 90
+                while let self, self.pendingConfirmContinuation != nil {
+                    if !self.active || self.events?.withdrawn == true || self.now >= deadline {
+                        self.resolveConfirm(false)
+                        return
+                    }
+                    try? await Task.sleep(for: .milliseconds(40))
+                }
+            }
+        }
+        if active {
+            onPhase?(micStreaming ? .listening : .idle, micStreaming ? L10n.t("status.listening") : L10n.t("status.ready"))
+        }
+        return result && active && events?.withdrawn == false
+    }
+
+    private func handle(_ packet: SkydiveIncoming) async throws {
+        guard let message = try? JSONSerialization.jsonObject(with: packet.bytes) as? [String: Any] else { return }
+        switch message["type"] as? String {
+        case "computer.safety.started":
+            checking = true
+            return
+        case "computer.safety.finished":
+            if message["outcome"] as? String == "blocked" {
+                fence()
+                onLog?("skydive: safety check blocked a step")
+            }
+            checking = false
+            return
+        case "session.created":
+            accepted = true
+            return
+        case "session.closed", "closed":
+            let reason = SkydiveTrouble(["code": message["reason"] as? String ?? ""])
+            onLog?("skydive: closed (\(reason.code))")
+            if reason.code == "hangup" {
+                let notify = onSessionEnded
+                close()
+                notify?()
+                return
+            }
+            if let err = partingError() ?? (reason.code.hasSuffix("error") ? SkydiveAuthError(reason.userMessage, trouble: reason) : nil) {
+                throw err
+            }
+            return
+        case "error":
+            let what = SkydiveTrouble(message)
+            trouble = (what, now)
+            strikes += 1
+            errors += 1
+            onLog?("skydive: error \(what.note) (strikes=\(strikes))")
+            guard accepted, !what.ends, strikes < 12 else {
+                throw SkydiveAuthError(what.userMessage, accountIssue: what.kind == .access, trouble: what)
+            }
+            fence()
+            return
+        case "computer.commands":
+            accepted = true
+        default:
+            return
+        }
+
+        let actions = (message["updates"] as? [[String: Any]] ?? []).filter { $0["op"] as? String == "ready" }
+        guard actions.count <= 128 else { throw SkydiveAuthError("Too many actions in one Skydive batch.") }
+
+        func report(_ receipt: [String: Any]) throws {
+            if outbox.isEmpty { heldSince = now }
+            outbox.append(receipt)
+            try postOutbox(more: true)
+        }
+
+        var fragments = [String]()
+        let entryView = scene.view
+        for update in actions {
+            try Task.checkCancellation()
+            guard let id = update["command_id"] as? String, !id.isEmpty, id.utf8.count < 1024, receipts.count < 6000 else {
+                throw SkydiveAuthError("Skydive session limit reached. Start a new session.")
+            }
+            if let earlier = receipts[id] {
+                try report(earlier)
+                continue
+            }
+            let body = update["command"] as? [String: Any] ?? [:]
+            var ok = false
+            switch body["type"] as? String {
+            case "computer.hangup":
+                if line.mayHangUp() {
+                    let notify = onSessionEnded
+                    close()
+                    notify?()
+                    return
+                }
+            case "computer.confirm":
+                ok = await askOwnerConfirm(body)
+                try Task.checkCancellation()
+                guard active else { return }
+            case "computer.confirm.cancel", "computer.stop":
+                resolveConfirm(false)
+                ok = true
+            case "computer.ink":
+                if let text = SkydiveReply.text(body), active {
+                    line.said(text, question: SkydiveReply.kind(body, text: text) == .question)
+                    if text != fragments.last { fragments.append(text) }
+                    let combined = String(fragments.joined(separator: "\n").prefix(2048))
+                    lastAnswer = combined
+                    onAgentTranscript?(combined)
+                    ok = true
+                }
+            case "computer.annotations.clear":
+                ok = true
+            default:
+                var next = cursor
+                if !checking, alive, entryView == scene.view, scene.admits(packet.arrival),
+                   packet.arrival >= fenceAt,
+                   !(packet.arrival < movedAt && body["type"] as? String != "computer.scroll"),
+                   sentAt > 0, now - sentAt < 2, now - packet.arrival < 5 {
+                    if let command = try? next.decode(body, now: now) {
+                        cursor = next
+                        switch command {
+                        case .inspect, .position:
+                            ok = true
+                        case .wait(let seconds):
+                            try await Task.sleep(for: .seconds(seconds))
+                            ok = true
+                        case .action(let action):
+                            if let gesture = action.phoneGesture, gesture.valid {
+                                let isDrag = gesture.isDrag
+                                scrolling = isDrag
+                                defer { scrolling = false }
+                                onPhase?(.acting, gesture.summary)
+                                onStep?(gesture.summary)
+                                ok = await controller.performSkydiveGesture(gesture)
+                                scrolling = false
+                                if isDrag { movedAt = now }
+                                if ok {
+                                    strikes = 0
+                                    line.moved()
+                                    if isDrag {
+                                        try await settleAfterScroll()
+                                    } else {
+                                        confirmFrame()
+                                    }
+                                    if case .open = gesture {
+                                        viewRevision &+= 1
+                                        changeView(viewRevision, after: now)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if !ok, packet.arrival >= fenceAt {
+                fence()
+            }
+            let receipt = SkydiveReceipt.result(id: id, success: ok, elapsed: now - origin)
+            receipts[id] = receipt
+            try report(receipt)
+        }
+        try postOutbox()
+        if active {
+            onPhase?(micStreaming ? .listening : .idle, micStreaming ? L10n.t("status.listening") : L10n.t("status.ready"))
+        }
+    }
+}

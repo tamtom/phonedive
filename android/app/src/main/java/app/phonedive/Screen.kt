@@ -23,6 +23,14 @@ import java.io.ByteArrayOutputStream
 import kotlin.coroutines.resume
 import kotlin.math.roundToInt
 
+internal fun <T> List<T>.uniqueEnabledLabel(
+    query: String, label: (T) -> String, enabled: (T) -> Boolean, control: (T) -> Boolean,
+): T? {
+    if (query.isBlank()) return null
+    val exact = filter { enabled(it) && label(it).trim().equals(query.trim(), ignoreCase = true) }
+    return exact.filter(control).ifEmpty { exact }.singleOrNull()
+}
+
 class Element(
     val id: Int,
     val node: AccessibilityNodeInfo,
@@ -37,7 +45,7 @@ class Element(
     val flags: List<String>,
 )
 
-/** One look at the screen: semantic element table, optional 960px (or Set-of-Marks) screenshot, and fingerprint. */
+/** One look at the screen: semantic element table, optional 960px (or Set-of-Marks) screenshot, monotonic revision, and fingerprint. */
 class Observation(
     val pkg: String,
     val app: String,
@@ -50,17 +58,19 @@ class Observation(
     val sensitiveSystemDialog: Boolean = false,
     val takenAt: Long = SystemClock.uptimeMillis(),
     val splitPanes: List<WindowBox> = emptyList(),
+    var screenRevision: Int = 0,
+    val contentSerial: Int = 0,
 ) {
     var image: String? = null
     var somAnnotated: Boolean = false
 
     val labelled get() = elements.count { it.label.isNotEmpty() }
 
-    /** Fingerprint changes when package, labels, flags, or editor text lengths change (catches keypad progress!). */
+    /** Fingerprint changes when package, labels, flags, or editor text or bounds change (catches keypad progress!). */
     val fingerprint: Int by lazy {
         val sb = StringBuilder(pkg).append('|').append(keyboard).append('|')
         for (e in elements) {
-            sb.append(e.label).append(':').append(e.value.length).append(':').append(e.flags).append(';')
+            sb.append(e.label).append(':').append(e.value).append(e.bounds).append(e.viewId).append(':').append(e.flags).append(';')
         }
         sb.toString().hashCode()
     }
@@ -77,18 +87,40 @@ class Observation(
     fun at(x: Float, y: Float) = elements.filter { it.bounds.contains(x.toInt(), y.toInt()) }
         .minByOrNull { it.bounds.width().toLong() * it.bounds.height() }
 
-    /** Finds a clickable/tab element matching a requested label (for compound open + target). */
-    fun findByLabel(query: String): Element? {
-        val q = Words.norm(query)
-        if (q.isEmpty()) return null
-        elements.firstOrNull { Words.norm(it.label) == q && it.role != "text" }?.let { return it }
-        elements.firstOrNull { Words.norm(it.label) == q }?.let { return it }
-        elements.firstOrNull { Words.norm(it.label).contains(q) && it.role != "text" }?.let { return it }
-        return elements.firstOrNull { Words.norm(it.label).contains(q) }
+    fun findByLabel(query: String): Element? = elements.uniqueEnabledLabel(
+        query, { it.label }, { "disabled" !in it.flags }, { it.role != "text" })
+
+    fun sameWindow(other: Observation) = pkg == other.pkg && windowId == other.windowId &&
+        windowSerial == other.windowSerial && width == other.width && height == other.height &&
+        !sensitiveSystemDialog && !other.sensitiveSystemDialog
+
+    fun sameTarget(id: Int, old: Observation): Boolean {
+        val a = old.element(id) ?: return false
+        val b = element(id) ?: return false
+        return sameWindow(old) && a.label == b.label && a.viewId == b.viewId &&
+            a.role == b.role && a.value == b.value && a.bounds == b.bounds &&
+            a.flags == b.flags && "disabled" !in b.flags
     }
 
-    fun describe(): String = buildString {
-        for (e in elements) {
+    fun calculatorKey(cmd: Cmd): Element? {
+        if (keyboard || cmd.verb != "tap" || cmd.nums.isNotEmpty() ||
+            pkg !in setOf("com.google.android.calculator", "com.android.calculator2", "com.sec.android.app.popupcalculator")) return null
+        val key = if (cmd.ref != null) element(cmd.ref) else findByLabel(cmd.text.orEmpty())
+        return key?.takeIf { it.role != "text" && "disabled" !in it.flags &&
+            it.label.lowercase() in setOf("0","1","2","3","4","5","6","7","8","9","+","−","-","×","÷","=",".","plus","minus","equals","multiply","divide") }
+    }
+
+    fun allowsKeyPair(first: Cmd, next: Cmd, fresh: Observation): Boolean {
+        val keys = elements.filter { it.role != "text" }
+        return calculatorKey(first) != null && calculatorKey(next) != null &&
+            fresh.calculatorKey(next)?.id == calculatorKey(next)?.id &&
+            keys.size >= 10 && keys.size == fresh.elements.count { it.role != "text" } &&
+            keys.all { fresh.sameTarget(it.id, this) }
+    }
+
+    fun describe(limit: Int = Screen.PROMPT_ELEMENT_BUDGET): String = buildString {
+        val chosen = UiTreePrioritizer.select(elements, limit)
+        for (e in chosen) {
             append('#').append(e.id).append(' ').append(e.role)
             if (e.label.isNotEmpty()) append(' ').append(quote(e.label))
             if (e.value.isNotEmpty()) append(" = ").append(quote(e.value))
@@ -133,6 +165,22 @@ class Screen(private val svc: AgentService) {
         "com.android.packageinstaller",
         "com.google.android.packageinstaller",
     )
+    private val revisionCounter = java.util.concurrent.atomic.AtomicInteger(0)
+    @Volatile private var cachedTree: Observation? = null
+    @Volatile private var cachedImageRevision = -1
+    @Volatile private var cachedImageSom = false
+    @Volatile private var cachedImageBase64: String? = null
+
+    fun invalidateCache() {
+        cachedTree = null
+        cachedImageRevision = -1
+        cachedImageBase64 = null
+    }
+
+    /** Refreshes the cached accessibility tree proactively on background window/content events (Action #21). */
+    fun refreshCacheInBackground() {
+        runCatching { tree(forceFresh = true) }
+    }
 
     fun size(): Pair<Int, Int> {
         val b = svc.getSystemService(WindowManager::class.java).maximumWindowMetrics.bounds
@@ -144,8 +192,19 @@ class Screen(private val svc: AgentService) {
             ?: svc.rootInActiveWindow?.windowId ?: -1
     }.getOrDefault(-1)
 
-    /** Reads the semantic element table fast (~20-60 ms). */
-    fun tree(): Observation {
+    /** Reads the semantic element table fast (~20-60 ms), reusing a hot cache when unchanged (Actions #21/#22). */
+    fun tree(forceFresh: Boolean = false): Observation {
+        val now = SystemClock.uptimeMillis()
+        if (!forceFresh) {
+            val cached = cachedTree
+            if (cached != null &&
+                cached.windowSerial == svc.windowSerial &&
+                cached.contentSerial == svc.contentSerial &&
+                now - cached.takenAt < 250L
+            ) {
+                return cached
+            }
+        }
         val (w, h) = size()
         val screen = Rect(0, 0, w, h)
         val out = ArrayList<Element>()
@@ -239,7 +298,50 @@ class Screen(private val svc: AgentService) {
             }
         }
         for (root in roots) walk(root, false, 0)
-        return Observation(pkg, appLabel(pkg), out, w, h, keyboard, svc.windowSerial, winId, sensitive, splitPanes = splitPanes)
+        val candidate = Observation(
+            pkg = pkg,
+            app = appLabel(pkg),
+            elements = out,
+            width = w,
+            height = h,
+            keyboard = keyboard,
+            windowSerial = svc.windowSerial,
+            windowId = winId,
+            sensitiveSystemDialog = sensitive,
+            splitPanes = splitPanes,
+            screenRevision = 0,
+            contentSerial = svc.contentSerial,
+        )
+        val prev = cachedTree
+        val sameVisualTree = prev != null &&
+            prev.pkg == candidate.pkg &&
+            prev.windowId == candidate.windowId &&
+            prev.keyboard == candidate.keyboard &&
+            prev.fingerprint == candidate.fingerprint
+        val rev = if (sameVisualTree && prev.screenRevision > 0) prev.screenRevision else revisionCounter.incrementAndGet()
+        candidate.screenRevision = rev
+        cachedTree = candidate
+        return candidate
+    }
+
+    private suspend fun captureRawBitmap(allowSplit: Boolean, timeoutMs: Long, retryOnNull: Boolean): Bitmap? {
+        var bmp: Bitmap? = null
+        if (Build.VERSION.SDK_INT >= 34 && !allowSplit) {
+            val win = runCatching { svc.windows }.getOrDefault(emptyList())
+                .firstOrNull { it.isActive && it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
+            val r = Rect().also { win?.getBoundsInScreen(it) }
+            val (w, h) = size()
+            if (win != null && r.left <= 0 && r.top <= 0 && r.right >= w && r.bottom >= h) {
+                bmp = withTimeoutOrNull(timeoutMs) { shotWindow(win.id) }
+            }
+        }
+        if (bmp == null) {
+            bmp = svc.overlay.hiddenWhile {
+                withTimeoutOrNull(timeoutMs) { shot() }
+                    ?: if (retryOnNull) { delay(340); withTimeoutOrNull(timeoutMs) { shot() } } else null
+            }
+        }
+        return bmp
     }
 
     /**
@@ -249,24 +351,42 @@ class Screen(private val svc: AgentService) {
      * When [somFor] is provided, draws compact Set-of-Marks (#N) badges on the image sent to the VLM.
      */
     suspend fun captureClean(maxDim: Int = 960, quality: Int = 78, somFor: Observation? = null): String? {
-        var bmp: Bitmap? = null
+        val rev = somFor?.screenRevision ?: -1
+        val wantSom = somFor != null && somFor.elements.isNotEmpty()
+        if (rev > 0 && rev == cachedImageRevision && wantSom == cachedImageSom && cachedImageBase64 != null &&
+            somFor != null && somFor.windowSerial == svc.windowSerial && somFor.contentSerial == svc.contentSerial
+        ) {
+            return cachedImageBase64
+        }
         val isSplit = somFor?.splitPanes?.size?.let { it >= 2 } == true
-        if (Build.VERSION.SDK_INT >= 34 && !isSplit) {
-            val win = runCatching { svc.windows }.getOrDefault(emptyList())
-                .firstOrNull { it.isActive && it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
-            val r = Rect().also { win?.getBoundsInScreen(it) }
-            val (w, h) = size()
-            if (win != null && r.left <= 0 && r.top <= 0 && r.right >= w && r.bottom >= h) {
-                bmp = withTimeoutOrNull(1500) { shotWindow(win.id) }
-            }
+        val bmp = captureRawBitmap(allowSplit = isSplit, timeoutMs = 1500, retryOnNull = true) ?: return null
+        val encoded = withContext(Dispatchers.Default) { encode(bmp, maxDim, quality, somFor) }
+        if (rev > 0) {
+            cachedImageRevision = rev
+            cachedImageSom = wantSom
+            cachedImageBase64 = encoded
         }
-        if (bmp == null) {
-            bmp = svc.overlay.hiddenWhile {
-                withTimeoutOrNull(1500) { shot() } ?: run { delay(340); withTimeoutOrNull(1500) { shot() } }
-            }
+        return encoded
+    }
+
+    /**
+     * Captures a clean ARGB_8888 bitmap (without PhoneDive's overlay) for Skydive WebRTC streaming.
+     * When [targetWidth] and [targetHeight] are provided, scales directly to that exact size in one pass.
+     */
+    suspend fun captureBitmapClean(maxDim: Int = 1536, targetWidth: Int = 0, targetHeight: Int = 0): Bitmap? {
+        val bmp = captureRawBitmap(allowSplit = false, timeoutMs = 1200, retryOnNull = false) ?: return null
+        val (tw, th) = if (targetWidth > 0 && targetHeight > 0) {
+            if (bmp.width == targetWidth && bmp.height == targetHeight) return bmp
+            targetWidth to targetHeight
+        } else {
+            val ratio = minOf(1f, maxDim.toFloat() / maxOf(bmp.width, bmp.height).coerceAtLeast(1))
+            if (ratio >= 0.99f) return bmp
+            ((bmp.width * ratio).roundToInt() / 2 * 2).coerceAtLeast(2) to
+                ((bmp.height * ratio).roundToInt() / 2 * 2).coerceAtLeast(2)
         }
-        bmp ?: return null
-        return withContext(Dispatchers.Default) { encode(bmp, maxDim, quality, somFor) }
+        val scaled = Bitmap.createScaledBitmap(bmp, tw, th, true)
+        if (scaled !== bmp) bmp.recycle()
+        return scaled
     }
 
     @android.annotation.TargetApi(34)
@@ -342,6 +462,13 @@ class Screen(private val svc: AgentService) {
     private fun clean(text: CharSequence?): String =
         (text?.toString() ?: "").replace(Regex("\\s+"), " ").trim().take(80)
 
+    fun stillMatches(element: Element): Boolean {
+        val node = element.node
+        val label = if (node.isEditable) clean(node.hintText ?: node.contentDescription ?: idName(node))
+            else ownLabel(node).ifEmpty { childText(node).ifEmpty { idName(node) } }
+        return label == element.label && node.viewIdResourceName.orEmpty() == element.viewId
+    }
+
     private fun ownLabel(node: AccessibilityNodeInfo): String {
         val base = clean(node.text).ifEmpty { clean(node.contentDescription) }
         val state = clean(node.stateDescription)
@@ -387,5 +514,167 @@ class Screen(private val svc: AgentService) {
         if (node.isPassword) add("password")
     }
 
-    companion object { const val MAX_ELEMENTS = 180 }
+    companion object {
+        const val MAX_ELEMENTS = 180
+        const val PROMPT_ELEMENT_BUDGET = 120
+    }
+}
+
+// ---- Pure Testable UI-Tree Prioritization, Target Resolution, Batch Policy, Outcome Verifier & Health Gate ----
+
+/** Prioritizes focused inputs, enabled interactive controls, and top/bottom chrome over passive middle text (Action #11). */
+object UiTreePrioritizer {
+    fun <T> selectGeneric(
+        items: List<T>,
+        budget: Int,
+        scoreOf: (T) -> Int,
+    ): List<T> {
+        if (budget <= 0) return emptyList()
+        if (items.size <= budget) return items
+        val keep = items.withIndex()
+            .sortedWith(compareByDescending<IndexedValue<T>> { scoreOf(it.value) }.thenBy { it.index })
+            .take(budget)
+            .mapTo(HashSet()) { it.index }
+        return items.withIndex().filter { it.index in keep }.map { it.value }
+    }
+
+    fun score(e: Element): Int {
+        var s = 0
+        if ("focused" in e.flags) s += 100
+        if (e.editable || e.role == "field") s += 80
+        val interactive = e.role != "text" && e.role != "list"
+        val enabled = "disabled" !in e.flags
+        if (interactive && enabled) s += 55 else if (interactive) s += 15
+        if ("selected" in e.flags) s += 15
+        if (e.label.isNotEmpty()) s += 12
+        if (e.value.isNotEmpty()) s += 8
+        if (!enabled) s -= 15
+        return s
+    }
+
+    fun select(elements: List<Element>, budget: Int): List<Element> =
+        selectGeneric(elements, budget, ::score)
+}
+
+/** Strict ambiguity-aware resolver for contacts, tabs, and specialized searches (Actions #9/#10). */
+sealed interface TargetResolution<out T> {
+    data class Unique<T>(val item: T) : TargetResolution<T>
+    data class Ambiguous<T>(val matches: List<T>) : TargetResolution<T>
+    data object NotFound : TargetResolution<Nothing>
+}
+
+object TargetResolver {
+    fun <T> resolve(
+        query: String,
+        candidates: List<T>,
+        label: (T) -> String,
+        enabled: (T) -> Boolean = { true },
+        preferInteractive: (T) -> Boolean = { true },
+        allowSubstring: Boolean = true,
+    ): TargetResolution<T> {
+        val rawQ = query.trim()
+        if (rawQ.isEmpty()) return TargetResolution.NotFound
+        val active = candidates.filter(enabled)
+        if (active.isEmpty()) return TargetResolution.NotFound
+
+        fun pick(pool: List<T>): TargetResolution<T>? {
+            if (pool.isEmpty()) return null
+            val narrowed = pool.filter(preferInteractive).ifEmpty { pool }
+            return if (narrowed.size == 1) TargetResolution.Unique(narrowed[0]) else TargetResolution.Ambiguous(narrowed)
+        }
+
+        val rawExact = active.filter { label(it).trim().equals(rawQ, ignoreCase = true) }
+        pick(rawExact)?.let { return it }
+
+        val nq = Words.norm(rawQ)
+        if (nq.isEmpty()) return TargetResolution.NotFound
+        val normExact = active.filter { Words.norm(label(it)) == nq }
+        pick(normExact)?.let { return it }
+
+        if (!allowSubstring) return TargetResolution.NotFound
+
+        val prefix = active.filter {
+            val nl = Words.norm(label(it))
+            nl.startsWith("$nq ") || (nq.length >= 3 && nl.startsWith(nq))
+        }
+        pick(prefix)?.let { return it }
+
+        if (nq.length >= 3) {
+            val contains = active.filter { Words.norm(label(it)).contains(nq) }
+            pick(contains)?.let { return it }
+        }
+        return TargetResolution.NotFound
+    }
+}
+
+/** Verified multi-step batching beyond Calculator (Action #20). */
+object BatchPolicy {
+    fun canContinue(prev: Cmd, next: Cmd, before: Observation, fresh: Observation): Boolean {
+        if (prev.verb in Cmd.DRAWING && next.verb in Cmd.DRAWING) {
+            return before.pkg == fresh.pkg
+        }
+        if (before.pkg != fresh.pkg || fresh.sensitiveSystemDialog) return false
+        if (before.allowsKeyPair(prev, next, fresh)) return true
+        if (prev.verb == "tap" && next.verb in setOf("type", "replace", "type_enter")) {
+            val tapped = prev.ref?.let { before.element(it) } ?: prev.text?.let { before.findByLabel(it) }
+            if (tapped != null && (tapped.editable || tapped.role == "field")) {
+                val sameRef = next.ref == null || next.ref == tapped.id
+                val stillEditable = fresh.keyboard || fresh.elements.any { it.editable || it.role == "field" }
+                if (sameRef && stillEditable) return true
+            }
+        }
+        if (prev.verb in setOf("type", "replace") && next.verb in setOf("enter", "key", "hide_keyboard")) {
+            return true
+        }
+        if (prev.verb in setOf("type", "replace") && next.verb == "tap") {
+            val target = next.ref?.let { before.element(it) } ?: next.text?.let { before.findByLabel(it) }
+            if (target != null && (target.editable || target.role == "field") && fresh.sameTarget(target.id, before)) {
+                return true
+            }
+        }
+        return false
+    }
+}
+
+/** Detects clarifying questions in English & Arabic even without trailing `?` (Action #3). */
+object LiveQuestionDetector {
+    private val enStarters = listOf(
+        "which ", "who ", "what ", "where ", "when ", "do you want", "would you like",
+        "should i ", "can you ", "could you ", "did you mean", "are you sure"
+    )
+    private val arStarters = listOf(
+        "اي ", "أي ", "مين ", "شو ", "وين ", "هل ", "بدك ", "تريد ", "قصدك ", "تقصد "
+    )
+
+    fun isClarifyingQuestion(text: String): Boolean {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) return false
+        if ('?' in trimmed || '؟' in trimmed) return true
+        if (trimmed.length > 140) return false
+        val low = trimmed.lowercase()
+        if (enStarters.any { low.startsWith(it) }) return true
+        val norm = Words.norm(trimmed)
+        return arStarters.any { norm.startsWith(Words.norm(it)) }
+    }
+}
+
+/** Execution health gate pausing pending gestures on screen/control/mic loss while keeping typed sessions usable (Action #33). */
+sealed interface ExecutionHealthVerdict {
+    data object Ready : ExecutionHealthVerdict
+    data class Paused(val reason: String) : ExecutionHealthVerdict
+    val isReady: Boolean get() = this is Ready
+}
+
+object ExecutionHealthGate {
+    fun check(
+        screenReady: Boolean,
+        inputReady: Boolean,
+        voiceRequired: Boolean,
+        micHealthy: Boolean,
+    ): ExecutionHealthVerdict = when {
+        !screenReady -> ExecutionHealthVerdict.Paused("screen capture unavailable")
+        !inputReady -> ExecutionHealthVerdict.Paused("phone control unavailable")
+        voiceRequired && !micHealthy -> ExecutionHealthVerdict.Paused("microphone interrupted")
+        else -> ExecutionHealthVerdict.Ready
+    }
 }

@@ -50,6 +50,8 @@ class Executor(private val svc: AgentService) {
             val ok = swipe(obs.pxX(n[0]), obs.pxY(n[1]), obs.pxX(n[2]), obs.pxY(n[3]), (n.getOrNull(4) ?: 320).toLong().coerceIn(80, 3000))
             Outcome(ok, if (ok) "swiped" else "swipe failed")
         }
+        "stroke" -> drawStroke(cmd, obs)
+        "circle" -> drawCircle(cmd, obs)
         "scroll" -> scroll(cmd, obs)
         "scroll_until" -> scrollUntil(cmd.text ?: "", cmd.word ?: "down", obs)
         "wait_for" -> waitFor(cmd.text ?: "", (cmd.nums.firstOrNull() ?: 6000).toLong().coerceIn(500, 10_000))
@@ -103,49 +105,34 @@ class Executor(private val svc: AgentService) {
         return null
     }
 
-    private fun findElementByLabel(query: String, obs: Observation): Element? {
-        obs.findByLabel(query)?.let { return it }
-        val pq = svc.apps.phoneticKey(query)
-        if (pq.length >= 4) {
-            val maxDist = if (pq.length >= 7) 2 else 1
-            obs.elements.firstOrNull { el ->
-                val pe = svc.apps.phoneticKey(el.label)
-                pe.length >= 4 && svc.apps.editDistance(pq, pe) <= maxDist
-            }?.let { return it }
-        }
-        return null
-    }
+    private fun findElementByLabel(query: String, obs: Observation): Element? = obs.findByLabel(query)
 
-    /** Rechecks a node right before tapping so stale actions never misfire after a sudden popup or layout shift. */
     private fun refreshPoint(cmd: Cmd, obs: Observation): Pair<Float, Float>? {
-        val el = cmd.ref?.let { obs.element(it) }
-            ?: cmd.text?.takeIf { cmd.nums.size < 2 && it.isNotBlank() }?.let { findElementByLabel(it, obs) }
-        if (el != null) {
-            if (el.node.refresh()) {
-                val r = Rect().also(el.node::getBoundsInScreen)
-                if (!r.isEmpty && el.node.isVisibleToUser) return r.exactCenterX() to r.exactCenterY()
-            }
-            return el.bounds.exactCenterX() to el.bounds.exactCenterY()
+        if (svc.windowSerial != obs.windowSerial || svc.screen.activeWindowId() != obs.windowId) return null
+        if (cmd.ref == null && cmd.nums.size == 2) {
+            if (cmd.nums.any { it !in 0..1000 }) return null
+            return obs.pxX(cmd.nums[0]) to obs.pxY(cmd.nums[1])
         }
-        if (cmd.nums.size >= 2) return obs.pxX(cmd.nums[0]) to obs.pxY(cmd.nums[1])
-        return null
+        val el = (if (cmd.ref != null) obs.element(cmd.ref) else obs.findByLabel(cmd.text.orEmpty())) ?: return null
+        if (cmd.text != null && !el.label.trim().equals(cmd.text.trim(), true)) return null
+        if (!el.node.refresh() || !el.node.isEnabled || !el.node.isVisibleToUser) return null
+        val bounds = Rect().also(el.node::getBoundsInScreen)
+        if (bounds.isEmpty || !bounds.intersect(0, 0, obs.width, obs.height) || bounds != el.bounds) return null
+        if (!svc.screen.stillMatches(el)) return null
+        return bounds.exactCenterX() to bounds.exactCenterY()
     }
 
     private suspend fun pointer(cmd: Cmd, obs: Observation): Outcome {
         if (obs.sensitiveSystemDialog) return Outcome(false, "blocked over system permission/install dialog")
-        val (x, y) = refreshPoint(cmd, obs) ?: return Outcome(false, "element #${cmd.ref} is no longer visible")
+        val (x, y) = refreshPoint(cmd, obs) ?: return Outcome(false, "target missing, ambiguous, disabled or changed. Inspect the latest screen.")
         svc.overlay.cursorTo(x, y, press = true)
         val gap = MIN_TAP_GAP_MS - (SystemClock.uptimeMillis() - lastGestureEnd)
         delay(maxOf(60L, gap))
+        if (refreshPoint(cmd, obs) != (x to y)) return Outcome(false, "target changed before gesture")
         val ok = when (cmd.verb) {
             "long" -> stroke(x, y, x, y, 620)
             "double" -> doubleTap(x, y)
             else -> stroke(x, y, x, y, 42)
-        }
-        if (!ok && cmd.ref != null) {
-            val node = obs.element(cmd.ref)?.node
-            val action = if (cmd.verb == "long") AccessibilityNodeInfo.ACTION_LONG_CLICK else AccessibilityNodeInfo.ACTION_CLICK
-            if (node != null && clickable(node)?.performAction(action) == true) return Outcome(true, "${cmd.verb} done by element action")
         }
         if (ok) svc.overlay.ripple(x, y)
         return Outcome(ok, if (ok) "${cmd.verb} done" else "${cmd.verb} failed")
@@ -459,8 +446,24 @@ class Executor(private val svc: AgentService) {
     /** Scrolls deterministically up to 6 times until [target] appears on screen, returning its exact #N ID! */
     private suspend fun scrollUntil(target: String, direction: String, initialObs: Observation): Outcome {
         if (target.isBlank()) return Outcome(false, "scroll_until requires target text")
-        findElementByLabel(target, initialObs)?.let {
-            return Outcome(true, "\"${it.label}\" is already visible at #${it.id} (${initialObs.gridX(it.bounds.centerX())},${initialObs.gridY(it.bounds.centerY())})")
+        fun findUniqueOrReport(obs: Observation): TargetResolution<Element> = TargetResolver.resolve(
+            query = target,
+            candidates = obs.elements,
+            label = { it.label },
+            enabled = { "disabled" !in it.flags },
+            preferInteractive = { it.role != "text" },
+            allowSubstring = true,
+        )
+        when (val hit = findUniqueOrReport(initialObs)) {
+            is TargetResolution.Unique -> {
+                val it = hit.item
+                return Outcome(true, "\"${it.label}\" is already visible at #${it.id} (${initialObs.gridX(it.bounds.centerX())},${initialObs.gridY(it.bounds.centerY())})")
+            }
+            is TargetResolution.Ambiguous -> {
+                val choices = hit.matches.take(4).joinToString(", ") { "#${it.id} \"${it.label}\"" }
+                return Outcome(true, "multiple matches for \"$target\" already visible: $choices")
+            }
+            TargetResolution.NotFound -> {}
         }
         var obs = initialObs
         for (step in 1..6) {
@@ -468,9 +471,17 @@ class Executor(private val svc: AgentService) {
             val out = scroll(Cmd("scroll", word = direction, raw = "scroll $direction"), obs)
             if (!out.ok) return out
             svc.awaitIdle(quietMs = 180, maxMs = 1000)
-            obs = svc.screen.tree()
-            findElementByLabel(target, obs)?.let {
-                return Outcome(true, "found \"${it.label}\" at #${it.id} (${obs.gridX(it.bounds.centerX())},${obs.gridY(it.bounds.centerY())}) after $step scroll(s)")
+            obs = svc.screen.tree(forceFresh = true)
+            when (val hit = findUniqueOrReport(obs)) {
+                is TargetResolution.Unique -> {
+                    val it = hit.item
+                    return Outcome(true, "found \"${it.label}\" at #${it.id} (${obs.gridX(it.bounds.centerX())},${obs.gridY(it.bounds.centerY())}) after $step scroll(s)")
+                }
+                is TargetResolution.Ambiguous -> {
+                    val choices = hit.matches.take(4).joinToString(", ") { "#${it.id} \"${it.label}\"" }
+                    return Outcome(true, "found multiple matches for \"$target\" after $step scroll(s): $choices")
+                }
+                TargetResolution.NotFound -> {}
             }
             if (obs.fingerprint == beforeFp) {
                 return Outcome(false, "reached end of list after $step scroll(s); \"$target\" not found")
@@ -484,9 +495,24 @@ class Executor(private val svc: AgentService) {
         if (target.isBlank()) return Outcome(false, "wait_for requires target text")
         val until = SystemClock.uptimeMillis() + timeoutMs
         while (SystemClock.uptimeMillis() < until) {
-            val obs = svc.screen.tree()
-            findElementByLabel(target, obs)?.let {
-                return Outcome(true, "\"${it.label}\" appeared at #${it.id} (${obs.gridX(it.bounds.centerX())},${obs.gridY(it.bounds.centerY())})")
+            val obs = svc.screen.tree(forceFresh = true)
+            when (val hit = TargetResolver.resolve(
+                query = target,
+                candidates = obs.elements,
+                label = { it.label },
+                enabled = { "disabled" !in it.flags },
+                preferInteractive = { it.role != "text" },
+                allowSubstring = true,
+            )) {
+                is TargetResolution.Unique -> {
+                    val it = hit.item
+                    return Outcome(true, "\"${it.label}\" appeared at #${it.id} (${obs.gridX(it.bounds.centerX())},${obs.gridY(it.bounds.centerY())})")
+                }
+                is TargetResolution.Ambiguous -> {
+                    val choices = hit.matches.take(4).joinToString(", ") { "#${it.id} \"${it.label}\"" }
+                    return Outcome(true, "multiple matches for \"$target\" appeared: $choices")
+                }
+                TargetResolution.NotFound -> {}
             }
             delay(250)
         }
@@ -499,32 +525,44 @@ class Executor(private val svc: AgentService) {
         if (digits.length >= 7) return Teleport.whatsappNumber(svc, digits, message)
         val searchRes = appSearch("WhatsApp", target)
         if (!searchRes.ok || message.isBlank()) return searchRes
-        // Do not silently drop `message`: wait for search results, open the matching contact row, and type draft without sending.
+        // Do not silently drop `message`: wait for search results, require a UNIQUE matching contact row,
+        // and type draft without sending (never guess when multiple contacts match!).
         svc.awaitIdle(quietMs = 200, maxMs = 1100)
-        val resultsObs = svc.screen.tree()
-        val normTarget = Words.norm(target)
-        val contactRow = resultsObs.elements.firstOrNull { el ->
-            !el.editable && resultsObs.gridY(el.bounds.centerY()) in 160..820 && run {
-                val l = Words.norm(el.label)
-                l == normTarget || l.startsWith(normTarget) || (normTarget.length >= 3 && l.contains(normTarget))
-            }
+        val resultsObs = svc.screen.tree(forceFresh = true)
+        val rowPool = resultsObs.elements.filter { el ->
+            !el.editable && "disabled" !in el.flags && resultsObs.gridY(el.bounds.centerY()) in 160..820 && el.label.isNotBlank()
         }
-        if (contactRow != null) {
-            val tapOut = pointer(Cmd("tap", ref = contactRow.id, raw = "tap #${contactRow.id}"), resultsObs)
-            if (tapOut.ok) {
-                svc.awaitIdle(quietMs = 200, maxMs = 1100)
-                val chatObs = svc.screen.tree()
-                val compose = chatObs.elements.firstOrNull { it.editable }
-                if (compose != null) {
-                    val typed = type(Cmd("type", ref = compose.id, text = message, raw = "type \"$message\" #${compose.id}"), chatObs)
-                    if (typed.ok) {
-                        return Outcome(true, "opened WhatsApp chat with \"${contactRow.label}\" and typed draft \"${message.take(40)}\" (not sent yet)")
+        when (val resolved = TargetResolver.resolve(
+            query = target,
+            candidates = rowPool,
+            label = { it.label },
+            enabled = { "disabled" !in it.flags },
+            preferInteractive = { it.role != "text" },
+            allowSubstring = true,
+        )) {
+            is TargetResolution.Unique -> {
+                val contactRow = resolved.item
+                val tapOut = pointer(Cmd("tap", ref = contactRow.id, raw = "tap #${contactRow.id}"), resultsObs)
+                if (tapOut.ok) {
+                    svc.awaitIdle(quietMs = 200, maxMs = 1100)
+                    val chatObs = svc.screen.tree(forceFresh = true)
+                    val compose = chatObs.elements.firstOrNull { it.editable && "disabled" !in it.flags }
+                    if (compose != null) {
+                        val typed = type(Cmd("type", ref = compose.id, text = message, raw = "type \"$message\" #${compose.id}"), chatObs)
+                        if (typed.ok) {
+                            return Outcome(true, "opened WhatsApp chat with \"${contactRow.label}\" and typed draft \"${message.take(40)}\" (not sent yet)")
+                        }
                     }
+                    return Outcome(false, "opened WhatsApp chat with \"${contactRow.label}\", but could not type \"${message.take(40)}\" — tap the message input and call `type`")
                 }
-                return Outcome(false, "opened WhatsApp chat with \"${contactRow.label}\", but could not type \"${message.take(40)}\" — tap the message input and call `type`")
             }
+            is TargetResolution.Ambiguous -> {
+                val choices = resolved.matches.take(5).joinToString(", ") { "#${it.id} \"${it.label}\"" }
+                return Outcome(false, "ambiguous WhatsApp contact \"$target\" — multiple matches: $choices. Ask the user or tap the exact #N contact, then type the draft.")
+            }
+            TargetResolution.NotFound -> {}
         }
-        return Outcome(false, "searched WhatsApp for \"$target\", but message \"${message.take(40)}\" was NOT typed yet — tap the matching contact on screen, then run `type`")
+        return Outcome(false, "searched WhatsApp for \"$target\", but no unique matching contact appeared — inspect the screen, tap the right contact, then run `type`")
     }
 
     private suspend fun open(name: String, thenTapLabel: String? = null): Outcome {
@@ -546,10 +584,13 @@ class Executor(private val svc: AgentService) {
         // Wait for the target package to settle, then tap the requested tab/control.
         svc.awaitIdle(quietMs = 200, maxMs = 1200)
         val fresh = svc.screen.tree()
+        if (fresh.pkg != component.packageName) return Outcome(false, "target app is not in front")
         val match = fresh.findByLabel(thenTapLabel)
-            ?: return Outcome(true, "opened ${component.packageName} (\"$thenTapLabel\" not visible yet)")
-        val tapRes = pointer(Cmd("tap", ref = match.id, raw = "tap #${match.id}"), fresh)
-        return Outcome(tapRes.ok, "opened ${component.packageName} and tapped \"${match.label}\"")
+            ?: return Outcome(false, "opened ${component.packageName}, no unique enabled target")
+        val cmd = Cmd("tap", ref = match.id, raw = "tap #${match.id}")
+        if (Safety.risk(cmd, fresh, svc) != null) return Outcome(false, "request the tap separately for confirmation")
+        val tapRes = pointer(cmd, fresh)
+        return Outcome(tapRes.ok, "opened ${component.packageName}, ${tapRes.note}")
     }
 
     /** Closes the foreground app via Recents swipe-up, then returns home. */
@@ -637,6 +678,82 @@ class Executor(private val svc: AgentService) {
         return stroke(cx(x1), cy(y1), cx(x2), cy(y2), ms)
     }
 
+    /** Executes a normalized gesture translated from OpenAI Skydive's desktop command stream. */
+    suspend fun executeSkydiveGesture(gesture: SkydiveGesture): Boolean {
+        val (w, h) = svc.screen.size()
+        return when (gesture) {
+            is SkydiveGesture.Tap -> {
+                val x = (gesture.x.toFloat() * (w - 1)).coerceIn(1f, w - 2f)
+                val y = (gesture.y.toFloat() * (h - 1)).coerceIn(1f, h - 2f)
+                svc.overlay.cursorTo(x, y, press = true)
+                val ok = stroke(x, y, x, y, 42)
+                if (ok) svc.overlay.ripple(x, y)
+                ok
+            }
+            is SkydiveGesture.Drag -> {
+                val x1 = (gesture.x1.toFloat() * (w - 1)).coerceIn(1f, w - 2f)
+                val y1 = (gesture.y1.toFloat() * (h - 1)).coerceIn(1f, h - 2f)
+                val x2 = (gesture.x2.toFloat() * (w - 1)).coerceIn(1f, w - 2f)
+                val y2 = (gesture.y2.toFloat() * (h - 1)).coerceIn(1f, h - 2f)
+                val ms = (gesture.durationSec * 1000.0).toLong().coerceIn(150L, 650L)
+                swipe(x1, y1, x2, y2, ms)
+            }
+            is SkydiveGesture.Text -> {
+                val obs = svc.screen.tree(forceFresh = true)
+                type(Cmd(verb = "type", text = gesture.value, raw = "type \"${gesture.value}\""), obs).ok
+            }
+            SkydiveGesture.Enter -> enter().ok
+            SkydiveGesture.Erase -> sendKey("backspace").ok
+            SkydiveGesture.Home -> svc.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME)
+            SkydiveGesture.Spotlight -> svc.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME)
+            SkydiveGesture.Switcher -> svc.performGlobalAction(AccessibilityService.GLOBAL_ACTION_RECENTS)
+            is SkydiveGesture.Open -> open(gesture.appName, null).ok
+        }
+    }
+
+    private suspend fun drawStroke(cmd: Cmd, obs: Observation): Outcome {
+        if (obs.sensitiveSystemDialog) return Outcome(false, "blocked over system permission/install dialog")
+        val (w, h) = svc.screen.size()
+        val pts = StrokeGeometry.polyline(cmd.nums, w.toFloat(), h.toFloat())
+        if (pts.size < 2) return Outcome(false, "stroke needs at least 2 points")
+        val ok = dispatchPath(pts)
+        return Outcome(ok, if (ok) "stroked ${cmd.nums.size / 2} pts" else "stroke failed")
+    }
+
+    private suspend fun drawCircle(cmd: Cmd, obs: Observation): Outcome {
+        if (obs.sensitiveSystemDialog) return Outcome(false, "blocked over system permission/install dialog")
+        if (cmd.nums.size < 3) return Outcome(false, "circle needs cx cy r [ry]")
+        val (w, h) = svc.screen.size()
+        val pts = StrokeGeometry.circle(
+            cx = cmd.nums[0],
+            cy = cmd.nums[1],
+            rx = cmd.nums[2],
+            ry = cmd.nums.getOrNull(3),
+            width = w.toFloat(),
+            height = h.toFloat(),
+        )
+        if (pts.size < 2) return Outcome(false, "invalid circle dimensions")
+        val ok = dispatchPath(pts)
+        return Outcome(ok, if (ok) "drew circle" else "circle failed")
+    }
+
+    private suspend fun dispatchPath(pts: List<StrokeGeometry.Pt>): Boolean {
+        val gap = MIN_DRAW_GAP_MS - (SystemClock.uptimeMillis() - lastGestureEnd)
+        if (gap > 0) delay(gap)
+        val path = Path().apply {
+            moveTo(pts[0].x, pts[0].y)
+            for (i in 1 until pts.size) lineTo(pts[i].x, pts[i].y)
+        }
+        val dur = StrokeGeometry.durationMs(pts)
+        svc.overlay.cursorTo(pts.first().x, pts.first().y, press = false)
+        return dispatch(
+            GestureDescription.Builder().addStroke(GestureDescription.StrokeDescription(path, 0, dur)).build(),
+            dur,
+            pts.first().x,
+            pts.first().y,
+        )
+    }
+
     private suspend fun dispatch(gesture: GestureDescription, ms: Long, x: Float, y: Float): Boolean {
         svc.ownTouchUntil = SystemClock.uptimeMillis() + ms + 400
         svc.overlay.passThrough(true, x, y)
@@ -654,5 +771,8 @@ class Executor(private val svc: AgentService) {
         if (!sent && cont.isActive) cont.resume(false)
     }
 
-    private companion object { const val MIN_TAP_GAP_MS = 160L }
+    private companion object {
+        const val MIN_TAP_GAP_MS = 160L
+        const val MIN_DRAW_GAP_MS = 45L
+    }
 }

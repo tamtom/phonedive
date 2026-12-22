@@ -15,6 +15,7 @@ final class PhoneDiveAgent {
     let controller = PhoneController()
     let memory = MemoryStore()
     let chatGptAuth: ChatGptAuth
+    let skydiveAuth: SkydiveAuth
     let transcriber: SpeechTranscriber
     let speaker: SpeechSpeaker
 
@@ -52,6 +53,9 @@ final class PhoneDiveAgent {
     @ObservationIgnored private var askToken = 0
     @ObservationIgnored private var conversation = ConversationMemory()
     @ObservationIgnored private let liveActivityBox = LiveActivityBox()
+    @ObservationIgnored private let noticeDesk = NoticeDesk()
+    @ObservationIgnored private lazy var sessionNotices = SessionNotices.local(noticeDesk)
+    @ObservationIgnored private var activeConfirmNoticeID: UUID?
     @ObservationIgnored private var earlyOpenedBundle: String?
     @ObservationIgnored private var followUpTask: Task<Void, Never>?
     @ObservationIgnored private var debugBridge: AnyObject?
@@ -78,12 +82,27 @@ final class PhoneDiveAgent {
         self.prefs = p
         self.controller.uiTreeEnabled = p.uiTreeEnabled
         self.chatGptAuth = ChatGptAuth(prefs: p)
+        self.skydiveAuth = SkydiveAuth(prefs: p)
         self.transcriber = SpeechTranscriber(prefs: p)
         self.speaker = SpeechSpeaker(prefs: p)
         wireCallbacks()
     }
 
     private func wireCallbacks() {
+        noticeDesk.registerCategories(lang: prefs.appLanguage.rawValue)
+        noticeDesk.onChoice = { [weak self] id, allowed in
+            guard let self, self.activeConfirmNoticeID == id else { return }
+            self.appendLog("notice-confirm: \(allowed ? "allow" : "deny")")
+            self.resolveConfirm(allowed)
+        }
+        noticeDesk.onReply = { [weak self] text in
+            guard let self else { return }
+            self.appendLog("notice-reply: \(text)")
+            self.handle(text)
+        }
+        noticeDesk.onUnseenQuestion = { [weak self] in
+            self?.appendLog("notice: question sent while notification banners are off")
+        }
         PhoneDiveActivityActions.handler = { [weak self] action in
             self?.appendLog("island: \(action)")
             self?.handleDeepLink(URL(string: "phonedive://\(action)")!)
@@ -169,18 +188,33 @@ final class PhoneDiveAgent {
         starting = true
         defer { starting = false }
         errorBanner = nil
-        if !controller.hasSession {
+        if !controller.isReady {
             setPhase(.thinking, status: loc("status.connecting_iphone"))
             let connected = await controller.connect()
             if !connected {
                 appendLog("control not connected yet: \(controller.lastError ?? "unpaired")")
             }
         }
+        guard controller.isReady else {
+            setPhase(.error, status: loc("status.ready_no_control"))
+            return
+        }
+        if prefs.shareDisplay && prefs.provider != .skydive {
+            let started = await controller.beginDisplaySharing { [weak self] in
+                Task { @MainActor in await self?.stopSession() }
+            }
+            guard started else {
+                setPhase(.idle, status: loc("adv.share_failed"))
+                return
+            }
+        }
         sessionActive = true
+        noticeDesk.registerCategories(lang: prefs.appLanguage.rawValue)
+        await SessionNotices.requestIfNeeded()
         // PhoneDive opens other apps, so it is often in the background during a task.
         // Without this, iOS suspends it after about 30 s and the task stops on "Acting…".
         BackgroundKeepAlive.shared.acquire("session")
-        setPhase(.idle, status: controller.hasSession ? loc("status.ready") : loc("status.ready_no_control"))
+        setPhase(.idle, status: controller.isReady ? loc("status.ready") : loc("status.ready_no_control"))
         startLiveActivity()
 
         if prefs.provider.isLive {
@@ -201,6 +235,7 @@ final class PhoneDiveAgent {
 
     func stopSession() async {
         sessionActive = false
+        controller.endDisplaySharing()
         clearQueue()
         BackgroundKeepAlive.shared.release("session")
         runTask?.cancel(); runTask = nil
@@ -212,6 +247,8 @@ final class PhoneDiveAgent {
         liveClient?.close(); liveClient = nil
         resolveConfirm(false)
         resolveAsk(nil)
+        noticeDesk.withdrawConfirm()
+        sessionNotices.finish(nil)
         setPhase(.idle, status: loc("status.stopped"))
         endLiveActivity()
         if !prefs.keepTunnelWhenStopped {
@@ -223,6 +260,7 @@ final class PhoneDiveAgent {
     /// Restarts the active listening / Live client cleanly when provider or mic mode changes mid-session.
     func applySettingsIfActive() {
         controller.uiTreeEnabled = prefs.uiTreeEnabled
+        noticeDesk.registerCategories(lang: prefs.appLanguage.rawValue)
         guard sessionActive else { return }
         followUpTask?.cancel(); followUpTask = nil
         transcriber.stop()
@@ -279,11 +317,37 @@ final class PhoneDiveAgent {
         transcriber.start(continuous: continuous, followUpSeconds: windowSec)
     }
 
+    func resumePhoneControl() async {
+        guard sessionActive, !starting, !controller.connecting, !controller.isReady,
+              !prefs.shareDisplay, !controller.nativePNGPaused else { return }
+        let connected = await controller.connect()
+        guard sessionActive else { return }
+        if connected {
+            liveClient?.pushScreenIfChanged(force: true)
+        } else {
+            await stopSession()
+            setPhase(.error, status: loc("status.ready_no_control"))
+        }
+    }
+
     private func setupLiveClient() {
         liveClient?.close()
-        let lc: any LiveSessionClient = prefs.provider == .openaiRealtime
-            ? OpenAIRealtimeClient(prefs: prefs, controller: controller)
-            : GeminiLiveClient(prefs: prefs, controller: controller)
+        let lc: any LiveSessionClient
+        switch prefs.provider {
+        case .skydive:
+            let sd = SkydiveClient(prefs: prefs, auth: skydiveAuth, controller: controller)
+            sd.onSessionEnded = { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self, self.sessionActive else { return }
+                    await self.stopSession()
+                }
+            }
+            lc = sd
+        case .openaiRealtime:
+            lc = OpenAIRealtimeClient(prefs: prefs, controller: controller)
+        default:
+            lc = GeminiLiveClient(prefs: prefs, controller: controller)
+        }
         lc.onPhase = { [weak self] p, s in self?.setPhase(p, status: s) }
         lc.onUserTranscript = { [weak self] t in
             self?.liveTranscript = t
@@ -297,6 +361,10 @@ final class PhoneDiveAgent {
             self.answerText = t
             ReplyInboxStore.shared.record(text: t, prompt: self.liveTranscript)
             self.setPhase(.answering, status: self.loc("status.reply"), detail: t)
+            self.sessionNotices.answer(t)
+            if self.prefs.provider == .skydive && self.prefs.ttsMode != .off {
+                self.speaker.speak(t)
+            }
         }
         lc.onRms = { [weak self] r in self?.micLevel = r }
         lc.onMicSleep = { [weak self] in self?.setPhase(.idle, status: self?.loc("status.sleeping") ?? "") }
@@ -304,13 +372,15 @@ final class PhoneDiveAgent {
             self?.errorBanner = e
             self?.appendLog("live error: \(e)")
             self?.setPhase(.error, status: self?.loc("status.error") ?? "", detail: e)
+            self?.sessionNotices.issue(e)
         }
         lc.onLog = { [weak self] l in self?.appendLog(l) }
         lc.conversationContext = { [weak self] in self?.conversation.promptBlock() ?? "" }
         lc.onTurnRecorded = { [weak self] turn in self?.conversation.record(turn) }
+        let isSkydive = prefs.provider == .skydive
         lc.onConfirmRequest = { [weak self] q in
             guard let self else { return false }
-            return await self.askUserConfirm(question: q)
+            return await self.askUserConfirm(question: q, manualOnly: isSkydive)
         }
         lc.onConfirmSpoken = { [weak self] yes in
             self?.resolveConfirm(yes)
@@ -406,6 +476,7 @@ final class PhoneDiveAgent {
         if prefs.provider.isLive {
             Task {
                 if !sessionActive { await startSession(listenNow: false) }
+                guard sessionActive, controller.isReady else { return }
                 if liveClient == nil { setupLiveClient() }
                 liveClient?.sendText(text)
             }
@@ -422,8 +493,8 @@ final class PhoneDiveAgent {
             // A cancelled task can end after the next one starts. It must not clear the handle of the new task.
             defer { if self.runGeneration == generation { self.runTask = nil } }
             if !self.sessionActive {
-                self.sessionActive = true
-                self.startLiveActivity()
+                await self.startSession(listenNow: false)
+                guard self.sessionActive, !Task.isCancelled else { return }
             }
             self.lastRunSucceeded = false
             await self.runTurnBasedTask(text)
@@ -469,6 +540,11 @@ final class PhoneDiveAgent {
     private func performStop(spoken: String) {
         clearQueue()
         runTask?.cancel(); runTask = nil
+        quickTask?.cancel(); quickTask = nil
+        if let client = liveClient {
+            client.close()
+            liveClient = nil
+        }
         pausedTask = nil
         speaker.stop()
         resolveConfirm(false)
@@ -588,7 +664,8 @@ final class PhoneDiveAgent {
         setPhase(.acting, status: loc("status.acting"), detail: label)
         quickTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            if !self.controller.hasSession { _ = await self.controller.connect() }
+            if !self.sessionActive { await self.startSession(listenNow: false) }
+            guard self.sessionActive, self.controller.isReady, !Task.isCancelled else { return }
             await body(self)
             guard !Task.isCancelled else { return }
             if self.runTask == nil, self.phase == .acting {
@@ -641,7 +718,7 @@ final class PhoneDiveAgent {
         }
 
         // 3c. Ensure iPhone control session is live before multi-step vision loop
-        if !controller.hasSession {
+        if !controller.isReady && !prefs.shareDisplay {
             _ = await controller.connect()
         }
 
@@ -691,29 +768,26 @@ final class PhoneDiveAgent {
             setPhase(.thinking, status: locf("status.thinking_n", turnNum))
             controller.uiTreeEnabled = prefs.uiTreeEnabled
             let beforeSample = controller.currentViewportSample()
-            // UI-tree-first (with automatic OCR fusion/fallback): in "auto" mode, skip heavy 960px JPEG
-            // when the structured element table already has >= 6 elements (makes turns 3-4x faster while
-            // still attaching images on sparse/stuck/visual turns).
-            let quickObs = await controller.observe(includeImage: false, annotateSoM: false)
-            let sparse = (quickObs?.elements.count ?? 0) < 6
+            // Use one frozen image for the element table and optional JPEG.
+            guard controller.isReady, let frame = controller.latestFrame else {
+                setPhase(.error, status: loc("status.ready_no_control"))
+                return
+            }
+            let quickObs = await controller.observe(frame: frame)
+            let sparse = quickObs.elements.count < 6
             let wantImage: Bool = switch prefs.screenshotsMode {
             case "always": true
             case "never": false
             default:
-                task.lookNext || task.stuck > 0 || sparse || (turnNum == 1 && Prompt.visual(task.text))
+                task.lookNext || task.stuck > 0 || sparse || Prompt.drawing(task.text) || (turnNum == 1 && Prompt.visual(task.text))
             }
             task.lookNext = false
             let obs: ScreenObservation
             if wantImage {
                 let useSom = prefs.setOfMarks && (sparse || task.stuck > 0)
-                obs = await controller.observe(
-                    includeImage: true,
-                    maxDim: 960,
-                    quality: 0.78,
-                    annotateSoM: useSom
-                ) ?? quickObs ?? ScreenObservation(width: 1000, height: 2000, appHint: controller.activeAppHint, elements: [], fingerprint: 0, imageBase64: nil, somAnnotated: false)
+                obs = await VisionEngine.attachingImage(quickObs, frame: frame.image, annotate: useSom)
             } else {
-                obs = quickObs ?? ScreenObservation(width: 1000, height: 2000, appHint: controller.activeAppHint, elements: [], fingerprint: 0, imageBase64: nil, somAnnotated: false)
+                obs = quickObs
             }
 
             if !obs.appHint.isEmpty { task.lastAppHint = obs.appHint }
@@ -739,6 +813,9 @@ final class PhoneDiveAgent {
 
             let splitter = LineSplitter()
             @MainActor final class TurnProgress {
+                var previousBatchCmd: Cmd?
+                var previousBatchObs: ScreenObservation?
+                var batchCount = 0
                 var finished = false
                 var shouldBreakTurn = false
                 var turnChangedScreen = false
@@ -746,41 +823,78 @@ final class PhoneDiveAgent {
                 var actionKind: ScreenSettleTracker.ActionKind = .tapOrGesture
             }
             let progress = TurnProgress()
-
-            do {
-                let stream = Task { @MainActor in try await planner.stream(turn: turn) { [weak self] chunk in
-                    guard let self else { return }
-                    let lines = splitter.feed(chunk)
-                    for line in lines {
-                        if progress.finished || progress.shouldBreakTurn || self.steerPending || Task.isCancelled { return }
-                        self.commandRunning = true
-                        defer {
-                            self.commandRunning = false
-                            if self.steerPending { self.turnStream?.cancel() }
-                        }
-                        let res = await self.processStreamedLine(line, task: task, obs: obs, arabic: arabic)
-                        if res.done { progress.finished = true }
-                        if res.stopTurn { progress.shouldBreakTurn = true }
-                        if res.mutated {
-                            progress.turnChangedScreen = true
-                            progress.lastCommand = line
-                            if let kind = res.actionKind { progress.actionKind = kind }
+            let voiceRequiredForTurn = (prefs.micMode == .live) && transcriber.listening
+            // A streamed final line and a complete line must use the same batch boundary.
+            @MainActor func accept(_ line: String) async {
+                guard !progress.finished, !progress.shouldBreakTurn, !steerPending, !Task.isCancelled else { return }
+                let health = ExecutionHealthGate.check(
+                    screenReady: controller.isReady,
+                    inputReady: controller.inputReady,
+                    voiceRequired: voiceRequiredForTurn,
+                    micHealthy: !voiceRequiredForTurn || transcriber.listening
+                )
+                if case .paused(let reason) = health {
+                    task.log.append("Actions paused (\(reason)).")
+                    progress.shouldBreakTurn = true
+                    return
+                }
+                var current = progress.previousBatchObs ?? obs
+                if !progress.turnChangedScreen, let cmd = Grammar.parse(line),
+                   ["tap","long","double","drag","swipe"].contains(cmd.verb),
+                   beforeSample?.visualHash != controller.currentViewportSample()?.visualHash {
+                    task.log.append("Screen changed during planning. Re-read before acting.")
+                    progress.shouldBreakTurn = true
+                    return
+                }
+                if let previous = progress.previousBatchCmd {
+                    guard let next = Grammar.parse(line),
+                          let fresh = await controller.nextBatchObservation(after: previous, next: next, on: current),
+                          !steerPending, !Task.isCancelled else {
+                        progress.shouldBreakTurn = true
+                        return
+                    }
+                    current = fresh
+                }
+                commandRunning = true
+                defer {
+                    commandRunning = false
+                    if steerPending {
+                        controller.cancelInFlightInput()
+                        turnStream?.cancel()
+                    }
+                }
+                let res = await processStreamedLine(line, task: task, obs: current, arabic: arabic)
+                progress.finished = res.done
+                progress.shouldBreakTurn = res.stopTurn
+                if res.mutated {
+                    progress.turnChangedScreen = true
+                    progress.lastCommand = line
+                    if let kind = res.actionKind { progress.actionKind = kind }
+                    if let cmd = Grammar.parse(line) {
+                        let batchCap = cmd.isDrawing ? 36 : 8
+                        let canLeadBatch = cmd.isDrawing
+                            || current.calculatorKey(cmd) != nil
+                            || ["type", "replace"].contains(cmd.verb)
+                            || (cmd.verb == "tap" && (current.target(cmd)?.editable == true || current.target(cmd)?.role == "search_field"))
+                        if canLeadBatch {
+                            progress.previousBatchCmd = cmd
+                            progress.previousBatchObs = current
+                            progress.batchCount += 1
+                            progress.shouldBreakTurn = progress.batchCount >= batchCap
                         }
                     }
+                }
+            }
+
+            do {
+                let stream = Task { @MainActor in try await planner.stream(turn: turn) { chunk in
+                    for line in splitter.feed(chunk) { await accept(line) }
                 } }
                 turnStream = stream
                 defer { turnStream = nil }
                 try await withTaskCancellationHandler { try await stream.value } onCancel: { stream.cancel() }
                 if !progress.finished && !progress.shouldBreakTurn && !steerPending && !Task.isCancelled {
-                    for line in splitter.flush() {
-                        let res = await processStreamedLine(line, task: task, obs: obs, arabic: arabic)
-                        if res.done { progress.finished = true; break }
-                        if res.mutated {
-                            progress.turnChangedScreen = true
-                            progress.lastCommand = line
-                            if let kind = res.actionKind { progress.actionKind = kind }
-                        }
-                    }
+                    for line in splitter.flush() { await accept(line) }
                 }
             } catch {
                 if Task.isCancelled { return }
@@ -979,7 +1093,7 @@ final class PhoneDiveAgent {
             default:
                 .tapOrGesture
             }
-            return (false, cmd.screenChanging, cmd.mutating, kind)
+            return (false, !out.ok || cmd.screenChanging, out.ok && cmd.mutating, kind)
         }
     }
 
@@ -1009,9 +1123,11 @@ final class PhoneDiveAgent {
             case "open":
                 cmd = Cmd(verb: "open", text: step.text, raw: "open \"\(step.text)\"")
             case "tap":
-                if !step.label.isEmpty, let obs = await controller.observe(includeImage: false, annotateSoM: false),
-                   let match = obs.elements.first(where: { Words.norm($0.label) == Words.norm(step.label) }) {
-                    cmd = Cmd(verb: "tap", nums: [match.gridX, match.gridY], raw: "tap \(match.gridX) \(match.gridY)")
+                if !step.label.isEmpty {
+                    guard let obs = await controller.observe(includeImage: false, annotateSoM: false),
+                          let match = obs.uniqueTarget(step.label) else { return false }
+                    cmd = Cmd(verb: "tap", text: match.label, raw: "tap \(ScreenObservation.quote(match.label))")
+                    guard SafetyGuard.risk(for: cmd, observation: obs) == nil else { return false }
                 } else if step.gridX >= 0 && step.gridY >= 0 {
                     cmd = Cmd(verb: "tap", nums: [step.gridX, step.gridY], raw: "tap \(step.gridX) \(step.gridY)")
                 } else { return false }
@@ -1052,7 +1168,7 @@ final class PhoneDiveAgent {
             guard !prefs.openrouterKey.isEmpty else { return nil }
             let model = (openrouterModelOverride ?? prefs.openrouterModel).trimmingCharacters(in: .whitespacesAndNewlines)
             return OpenRouterPlanner(apiKey: prefs.openrouterKey, model: model.isEmpty ? OpenRouterCatalog.defaultModel : model)
-        case .geminiLive, .openaiRealtime:
+        case .skydive, .geminiLive, .openaiRealtime:
             return nil
         }
     }
@@ -1104,6 +1220,7 @@ final class PhoneDiveAgent {
         answerText = text
         ReplyInboxStore.shared.record(text: text, prompt: liveTranscript.isEmpty ? nil : liveTranscript)
         setPhase(.answering, status: loc("status.answer"), detail: text)
+        sessionNotices.answer(text, immediate: true)
         if prefs.ttsMode != .off {
             transcriber.setPaused(true)
         }
@@ -1123,6 +1240,7 @@ final class PhoneDiveAgent {
     private func askUserReply(question: String) async -> String? {
         answerText = question
         setPhase(.answering, status: loc("status.question"), detail: question)
+        sessionNotices.answer(question, immediate: true)
         speaker.speakCue(question)
         if !prefs.provider.isLive && prefs.micMode != .type {
             transcriber.start(continuous: true, followUpSeconds: nil)
@@ -1151,9 +1269,9 @@ final class PhoneDiveAgent {
         }
     }
 
-    func askUserConfirm(question: String) async -> Bool {
-        let autoProceed = !SafetyGuard.requiresManualApproval(question)
-        switch await askUserConfirmOutcome(question: question, autoProceed: autoProceed) {
+    func askUserConfirm(question: String, manualOnly: Bool = false) async -> Bool {
+        let autoProceed = !manualOnly && !SafetyGuard.requiresManualApproval(question)
+        switch await askUserConfirmOutcome(question: question, autoProceed: autoProceed, manualTimeout: manualOnly ? 90 : 30) {
         case .approved:
             await controller.returnToLastTargetAppIfForeground()
             return true
@@ -1165,7 +1283,7 @@ final class PhoneDiveAgent {
     /// Skydive-style 6-second auto-proceed cooldown for irreversible actions:
     /// shows a live countdown progress bar on Dynamic Island & in-app, listens hands-free for "Cancel"/"No"/"Stop"
     /// (or "Yes" to skip wait), and proceeds automatically at 0s unless cancelled.
-    private func askUserConfirmOutcome(question: String, autoProceed: Bool) async -> ConfirmOutcome {
+    private func askUserConfirmOutcome(question: String, autoProceed: Bool, manualTimeout: Double = 30) async -> ConfirmOutcome {
         let lang = uiLang(for: question)
         let cooldown = autoProceed ? SafetyGuard.autoProceedSeconds : 0
         let deadline: Date? = autoProceed ? Date().addingTimeInterval(cooldown) : nil
@@ -1197,7 +1315,12 @@ final class PhoneDiveAgent {
 
         confirmToken += 1
         let token = confirmToken
-        let timeoutSeconds: Double = autoProceed ? cooldown : 30
+        let noticeID = UUID()
+        activeConfirmNoticeID = noticeID
+        Task { @MainActor [weak self] in
+            await self?.noticeDesk.showConfirm(id: noticeID, question: question, autoProceedSeconds: Int(cooldown))
+        }
+        let timeoutSeconds: Double = autoProceed ? cooldown : manualTimeout
         let outcome = await withCheckedContinuation { (cont: CheckedContinuation<ConfirmOutcome, Never>) in
             self.confirmCont = cont
             Task { @MainActor [weak self] in
@@ -1212,6 +1335,10 @@ final class PhoneDiveAgent {
                 }
             }
         }
+        if activeConfirmNoticeID == noticeID {
+            activeConfirmNoticeID = nil
+            noticeDesk.withdrawConfirm()
+        }
         pendingConfirmQuestion = nil
         pendingConfirmDeadline = nil
         pendingConfirmDuration = nil
@@ -1222,6 +1349,8 @@ final class PhoneDiveAgent {
     }
 
     func resolveConfirm(_ yes: Bool) {
+        activeConfirmNoticeID = nil
+        noticeDesk.withdrawConfirm()
         if let cont = confirmCont {
             confirmCont = nil
             pendingConfirmQuestion = nil
@@ -1232,6 +1361,8 @@ final class PhoneDiveAgent {
     }
 
     private func resolveConfirmSteer(_ text: String) {
+        activeConfirmNoticeID = nil
+        noticeDesk.withdrawConfirm()
         if let cont = confirmCont {
             confirmCont = nil
             pendingConfirmQuestion = nil

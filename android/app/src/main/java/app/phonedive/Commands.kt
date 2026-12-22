@@ -7,6 +7,7 @@ package app.phonedive
  *   tap #N | tap "Label" | tap X Y     long #N|"Label"|X Y      double #N|"Label"|X Y
  *   drag #A #B | drag X1 Y1 X2 Y2
  *   swipe X1 Y1 X2 Y2 [MS]             scroll down|up|left|right [#N]
+ *   stroke X1 Y1 X2 Y2 [X3 Y3 ...]     circle CX CY R [RY]
  *   scroll_until "target" [dir]        wait_for "target" [ms]
  *   type "text" [#N | -> "Field"]      replace "text" [#N | -> "Field"]
  *   type_enter "text" [#N | -> "Field"]
@@ -40,14 +41,15 @@ data class Cmd(
 
     companion object {
         val MUTATING = setOf(
-            "tap", "long", "double", "drag", "swipe", "scroll", "scroll_until", "wait_for",
+            "tap", "long", "double", "drag", "swipe", "stroke", "circle", "scroll", "scroll_until", "wait_for",
             "type", "replace", "type_enter", "search", "appsearch", "key", "enter", "hide_keyboard",
             "back", "home", "recents", "notifications", "quicksettings",
             "open", "settings", "default", "maps", "navigate", "yt", "playstore", "websearch",
             "whatsapp", "sms", "mail", "call", "set_clip", "volume", "timer", "alarm", "url"
         )
+        val DRAWING = setOf("stroke", "circle")
         val SCREEN_CHANGING = setOf(
-            "tap", "long", "double", "drag", "scroll_until", "type_enter", "search", "appsearch",
+            "tap", "long", "double", "drag", "swipe", "scroll", "scroll_until", "type_enter", "search", "appsearch",
             "enter", "hide_keyboard", "back", "home", "recents", "notifications", "quicksettings",
             "open", "settings", "default", "maps", "navigate", "yt", "playstore", "websearch",
             "whatsapp", "sms", "mail", "call", "timer", "alarm", "url"
@@ -81,6 +83,9 @@ object Grammar {
         "longpress" to "long", "long_press" to "long", "hold" to "long",
         "doubletap" to "double", "double_tap" to "double",
         "fling" to "swipe", "write" to "type", "input" to "type",
+        "sketch" to "stroke", "trace" to "stroke", "path" to "stroke",
+        "draw_stroke" to "stroke", "draw_path" to "stroke", "polyline" to "stroke", "curve" to "stroke",
+        "oval" to "circle", "ellipse" to "circle",
         "clear_type" to "replace", "rewrite" to "replace", "replace_text" to "replace",
         "type_submit" to "type_enter", "submit_text" to "type_enter",
         "scrolluntil" to "scroll_until", "find" to "scroll_until",
@@ -128,6 +133,21 @@ object Grammar {
         return tokens.joinToString(" ") { it.text }.trim().ifEmpty { null }
     }
 
+    private fun parseCoordNums(tokens: List<Token>): List<Int>? {
+        if (tokens.isEmpty()) return null
+        val out = ArrayList<Int>(tokens.size * 2)
+        for (t in tokens) {
+            if (t.quoted) return null
+            val parts = t.text.split(',').filter { it.isNotEmpty() }
+            if (parts.isEmpty()) return null
+            for (p in parts) {
+                if (!p.matches(Regex("-?\\d{1,5}"))) return null
+                out += p.toInt()
+            }
+        }
+        return out
+    }
+
     fun parse(input: String): Cmd? {
         var s = input.trim().trim('`').trim()
         if (s.isEmpty() || s.startsWith("```")) return null
@@ -149,6 +169,8 @@ object Grammar {
         val quoted = quotes.getOrNull(0)
         val words = rest.filter { !it.quoted && !it.text.startsWith("#") && !it.text.matches(Regex("-?\\d+")) }
 
+        if (verb in setOf("tap", "double", "long", "drag", "swipe") &&
+            nums.take(if (verb == "drag" || verb == "swipe") 4 else 2).any { it !in 0..1000 }) return null
         return when (verb) {
             "tap", "long", "double" -> when {
                 ref != null -> if (words.isEmpty() && nums.isEmpty() && (verb != "double" || quotes.isEmpty())) Cmd(verb, ref = ref, text = if (verb == "double") null else quoted, raw = s) else null
@@ -168,10 +190,32 @@ object Grammar {
                 nums.size >= 4 -> if (words.isEmpty() && nums.size == 4) Cmd(verb, nums = nums.take(4), text = quoted, raw = s) else null
                 else -> null
             }
+            "stroke" -> {
+                val coords = parseCoordNums(rest)
+                if (coords != null && coords.size in 4..64 && coords.size % 2 == 0) {
+                    Cmd("stroke", nums = coords, raw = s)
+                } else null
+            }
+            "circle" -> {
+                val coords = parseCoordNums(rest)
+                if (coords != null && (coords.size == 3 || coords.size == 4) &&
+                    coords[2] > 0 && (coords.size < 4 || coords[3] > 0)
+                ) {
+                    Cmd("circle", nums = coords, raw = s)
+                } else null
+            }
             "draw" -> {
-                // draw color width x1 y1 x2 y2 ... (0-1000 grid)
-                val color = words.firstOrNull()?.text ?: "blue"
-                if (words.size <= 1 && quotes.isEmpty() && nums.size >= 5) Cmd(verb, word = color, nums = nums, raw = s) else null
+                // Pure numeric `draw x1 y1 x2 y2 ...` executes as a real finger canvas stroke;
+                // `draw color width x1 y1 x2 y2 ...` preserves the HUD annotation overlay.
+                val pureCoords = if (words.isEmpty() && quotes.isEmpty()) parseCoordNums(rest) else null
+                if (pureCoords != null && pureCoords.size in 4..64 && pureCoords.size % 2 == 0) {
+                    Cmd("stroke", nums = pureCoords, raw = s)
+                } else {
+                    val color = words.firstOrNull()?.text ?: "blue"
+                    if (words.size <= 1 && quotes.isEmpty() && nums.size >= 5 && (nums.size - 1) % 2 == 0) {
+                        Cmd(verb, word = color, nums = nums, raw = s)
+                    } else null
+                }
             }
             "swipe" -> if (words.isEmpty() && quotes.isEmpty() && (nums.size == 4 || nums.size == 5)) Cmd(verb, nums = nums.take(5), raw = s) else null
             "scroll" -> {
@@ -348,4 +392,152 @@ class LineSplitter {
         return out
     }
     fun flush(): List<String> = buffer.toString().trim().also { buffer.clear() }.let { if (it.isEmpty()) emptyList() else listOf(it) }
+}
+
+/**
+ * Pure, testable touch-drawing trajectory generator for smooth multi-stroke finger drawing
+ * on any Android drawing canvas (Notes, Keep, Samsung Notes, Sketchbook, Excalidraw, etc.).
+ */
+object StrokeGeometry {
+    data class Pt(val x: Float, val y: Float)
+
+    private const val MIN_X_FRAC = 0.015f
+    private const val MAX_X_FRAC = 0.985f
+    private const val MIN_Y_FRAC = 0.04f
+    private const val MAX_Y_FRAC = 0.97f
+    private const val MAX_POINTS = 56
+
+    private fun clampPt(x: Float, y: Float, w: Float, h: Float): Pt = Pt(
+        x.coerceIn((w * MIN_X_FRAC).coerceAtLeast(1f), (w * MAX_X_FRAC).coerceAtMost(w - 2f)),
+        y.coerceIn((h * MIN_Y_FRAC).coerceAtLeast(1f), (h * MAX_Y_FRAC).coerceAtMost(h - 2f)),
+    )
+
+    /** Converts `0..1000` grid coordinates to smooth pixel waypoints with sharp-corner preservation. */
+    fun polyline(gridNums: List<Int>, width: Float, height: Float): List<Pt> {
+        if (gridNums.size < 4 || gridNums.size % 2 != 0 || width <= 4f || height <= 4f) return emptyList()
+        val raw = ArrayList<Pt>(gridNums.size / 2)
+        var i = 0
+        while (i + 1 < gridNums.size) {
+            val px = (gridNums[i].coerceIn(0, 1000) / 1000f) * width
+            val py = (gridNums[i + 1].coerceIn(0, 1000) / 1000f) * height
+            val p = clampPt(px, py, width, height)
+            if (raw.isEmpty() || dist(raw.last(), p) >= 1.5f) {
+                raw += p
+            }
+            i += 2
+        }
+        if (raw.isEmpty()) return emptyList()
+        if (raw.size == 1) return listOf(raw[0], clampPt(raw[0].x + 2f, raw[0].y, width, height))
+        if (raw.size == 2) return raw
+
+        // Split into smooth sub-chains whenever a vertex bends sharply (>= ~81 deg, e.g. cat ear tips).
+        val chains = ArrayList<List<Pt>>()
+        var start = 0
+        for (idx in 1 until raw.lastIndex) {
+            if (isSharpCorner(raw[idx - 1], raw[idx], raw[idx + 1])) {
+                chains += raw.subList(start, idx + 1)
+                start = idx
+            }
+        }
+        chains += raw.subList(start, raw.size)
+
+        val dense = ArrayList<Pt>()
+        for (chain in chains) {
+            val smoothed = smoothChain(chain, width, height)
+            for (pt in smoothed) {
+                if (dense.isEmpty() || dist(dense.last(), pt) >= 1.0f) dense += pt
+            }
+        }
+        return capPoints(dense, MAX_POINTS)
+    }
+
+    /**
+     * Generates a closed circle or ellipse path in screen pixels.
+     * - 3-arg (`ry == null`): true round geometric circle using `min(width, height)` for both axes.
+     * - 4-arg (`ry != null`): exact `0..1000` grid ellipse so attached strokes align cleanly.
+     */
+    fun circle(cx: Int, cy: Int, rx: Int, ry: Int?, width: Float, height: Float): List<Pt> {
+        if (width <= 4f || height <= 4f || rx <= 0 || (ry != null && ry <= 0)) return emptyList()
+        val cpx = (cx.coerceIn(10, 990) / 1000f) * width
+        val cpy = (cy.coerceIn(40, 960) / 1000f) * height
+        val rxPx: Float
+        val ryPx: Float
+        if (ry == null) {
+            val r = (rx.coerceIn(5, 480) / 1000f) * minOf(width, height)
+            rxPx = r
+            ryPx = r
+        } else {
+            rxPx = (rx.coerceIn(5, 480) / 1000f) * width
+            ryPx = (ry.coerceIn(5, 480) / 1000f) * height
+        }
+        val circPx = (Math.PI * (3.0 * (rxPx + ryPx) - kotlin.math.sqrt(((3.0 * rxPx + ryPx) * (rxPx + 3.0 * ryPx)).coerceAtLeast(1.0)))).toFloat()
+        val steps = (circPx / 18f).toInt().coerceIn(20, 40)
+        // Slight +10 degree overlap past 360 so Pencil/canvas ink closes cleanly with zero gap.
+        val totalAngle = (2.0 * Math.PI) + Math.toRadians(10.0)
+        val out = ArrayList<Pt>(steps + 1)
+        for (i in 0..steps) {
+            val a = -Math.PI / 2.0 + (totalAngle * i / steps)
+            val x = cpx + (rxPx * kotlin.math.cos(a)).toFloat()
+            val y = cpy + (ryPx * kotlin.math.sin(a)).toFloat()
+            out += clampPt(x, y, width, height)
+        }
+        return out
+    }
+
+    /** Length-scaled stroke duration in milliseconds (110ms..600ms) for crisp, fluid live drawing. */
+    fun durationMs(points: List<Pt>): Long {
+        if (points.size < 2) return 110L
+        var len = 0f
+        for (i in 1 until points.size) len += dist(points[i - 1], points[i])
+        return (len * 0.40f).toLong().coerceIn(110L, 600L)
+    }
+
+    private fun dist(a: Pt, b: Pt): Float = kotlin.math.hypot(b.x - a.x, b.y - a.y)
+
+    private fun isSharpCorner(prev: Pt, curr: Pt, next: Pt): Boolean {
+        val ax = curr.x - prev.x; val ay = curr.y - prev.y
+        val bx = next.x - curr.x; val by = next.y - curr.y
+        val la = kotlin.math.hypot(ax, ay)
+        val lb = kotlin.math.hypot(bx, by)
+        if (la < 1e-3f || lb < 1e-3f) return false
+        val dot = (ax * bx + ay * by) / (la * lb)
+        return dot < 0.15f
+    }
+
+    private fun smoothChain(pts: List<Pt>, w: Float, h: Float): List<Pt> {
+        if (pts.size <= 2) return pts
+        val out = ArrayList<Pt>(pts.size * 4)
+        out += pts.first()
+        val subSteps = 4
+        for (i in 0 until pts.lastIndex) {
+            val p1 = pts[i]
+            val p2 = pts[i + 1]
+            val p0 = if (i > 0) pts[i - 1] else Pt(2f * p1.x - p2.x, 2f * p1.y - p2.y)
+            val p3 = if (i + 2 < pts.size) pts[i + 2] else Pt(2f * p2.x - p1.x, 2f * p2.y - p1.y)
+            for (s in 1..subSteps) {
+                val t = s.toFloat() / subSteps
+                val t2 = t * t
+                val t3 = t2 * t
+                val x = 0.5f * ((2f * p1.x) + (-p0.x + p2.x) * t +
+                    (2f * p0.x - 5f * p1.x + 4f * p2.x - p3.x) * t2 +
+                    (-p0.x + 3f * p1.x - 3f * p2.x + p3.x) * t3)
+                val y = 0.5f * ((2f * p1.y) + (-p0.y + p2.y) * t +
+                    (2f * p0.y - 5f * p1.y + 4f * p2.y - p3.y) * t2 +
+                    (-p0.y + 3f * p1.y - 3f * p2.y + p3.y) * t3)
+                out += clampPt(x, y, w, h)
+            }
+        }
+        return out
+    }
+
+    private fun capPoints(pts: List<Pt>, maxCount: Int): List<Pt> {
+        if (pts.size <= maxCount) return pts
+        val out = ArrayList<Pt>(maxCount)
+        val last = pts.lastIndex
+        for (i in 0 until maxCount) {
+            val idx = (i.toLong() * last / (maxCount - 1)).toInt().coerceIn(0, last)
+            out += pts[idx]
+        }
+        return out
+    }
 }

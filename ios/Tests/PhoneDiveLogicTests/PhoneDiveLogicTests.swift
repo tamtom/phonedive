@@ -782,3 +782,72 @@ struct UITreeTests {
         #expect(ScreenObservation.diff(before, afterApp).contains("app -> Calculator"))
     }
 }
+
+@Suite("PhoneDive Canvas Finger Drawing")
+struct CanvasDrawingTests {
+    @Test("Grammar parses stroke, circle, aliases, comma pairs and rejects malformed drawing inputs")
+    func parsesDrawingGrammar() {
+        let poly = Grammar.parse("stroke 350 400 380 280 460 350")
+        #expect(poly?.verb == "stroke")
+        #expect(poly?.nums == [350, 400, 380, 280, 460, 350])
+        #expect(poly?.mutating == true)
+        #expect(poly?.isDrawing == true)
+        #expect(poly?.screenChanging == false)
+
+        // Comma-separated pairs, call syntax, and aliases
+        #expect(Grammar.parse("stroke 200,400 500,400")?.nums == [200, 400, 500, 400])
+        #expect(Grammar.parse("sketch(200, 400, 500, 400)")?.verb == "stroke")
+        #expect(Grammar.parse("draw 200 400 500 400")?.verb == "stroke")
+
+        let circ = Grammar.parse("circle 500 420 150")
+        #expect(circ?.verb == "circle")
+        #expect(circ?.nums == [500, 420, 150])
+        #expect(circ?.mutating == true)
+        #expect(circ?.isDrawing == true)
+        #expect(circ?.screenChanging == false)
+        #expect(Grammar.parse("oval 500 420 160 80")?.nums == [500, 420, 160, 80])
+        #expect(Grammar.parse("ellipse(500, 420, 160, 80)")?.verb == "circle")
+
+        // Reject malformed commands
+        #expect(Grammar.parse("stroke 200 400 500") == nil)
+        #expect(Grammar.parse("stroke 200 400") == nil)
+        #expect(Grammar.parse("stroke 200 400 500 600 please") == nil)
+        #expect(Grammar.parse("circle 500 420 0") == nil)
+        #expect(Grammar.parse("circle 500 420 150 -10") == nil)
+        #expect(Grammar.parse("circle 500 420") == nil)
+    }
+
+    @Test("StrokeTrajectory builds round geometric circles, grid ellipses, crisp ears, and smooth tails")
+    func buildsCleanDrawingTrajectories() {
+        let w = 1179.0
+        let h = 2556.0
+
+        // 3-arg circle is geometrically round in pixels on a tall portrait iPhone
+        let roundPlan = StrokeTrajectory.buildCircle(cx: 500, cy: 500, rx: 150, ry: nil, width: w, height: h)
+        #expect(roundPlan != nil)
+        let roundPts = roundPlan!.points
+        #expect(roundPts.count >= 21 && roundPts.count <= 45)
+        let dxRoundPx = (roundPts.map(\.nx).max()! - roundPts.map(\.nx).min()!) * w
+        let dyRoundPx = (roundPts.map(\.ny).max()! - roundPts.map(\.ny).min()!) * h
+        #expect(abs(dxRoundPx - dyRoundPx) < 8.0)
+        #expect(roundPlan!.stepDelayMs >= 8 && roundPlan!.stepDelayMs <= 16)
+
+        // 4-arg ellipse maps directly to 0...1000 grid spans so ears & whiskers attach cleanly
+        let ovalPlan = StrokeTrajectory.buildCircle(cx: 500, cy: 500, rx: 160, ry: 80, width: w, height: h)!
+        let dxOvalPx = (ovalPlan.points.map(\.nx).max()! - ovalPlan.points.map(\.nx).min()!) * w
+        let dyOvalPx = (ovalPlan.points.map(\.ny).max()! - ovalPlan.points.map(\.ny).min()!) * h
+        #expect(abs(dxOvalPx - (0.32 * w)) < 10.0)
+        #expect(abs(dyOvalPx - (0.16 * h)) < 12.0)
+
+        // Sharp triangular cat ear preserves the ear tip vertex and stays below Dynamic Island
+        let earPlan = StrokeTrajectory.buildPolyline(gridNums: [370, 360, 390, 240, 460, 340], width: w, height: h)!
+        #expect(earPlan.points.count >= 5)
+        let tipY = earPlan.points.map(\.ny).min()!
+        #expect(abs(tipY - 0.24) < 0.01)
+        #expect(earPlan.points.allSatisfy { $0.ny >= 0.055 && $0.ny <= 0.965 })
+
+        // Curved cat tail smoothly subdivides into intermediate points
+        let tailPlan = StrokeTrajectory.buildPolyline(gridNums: [640, 660, 740, 640, 800, 580, 820, 500], width: w, height: h)!
+        #expect(tailPlan.points.count >= 10 && tailPlan.points.count <= 48)
+    }
+}

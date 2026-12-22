@@ -86,16 +86,16 @@ enum ScrollTrajectory {
                 ))
             }
             if slowY != toY {
-                for j in 1...6 {
-                    let frac = Double(j) / 6.0
+                for j in 1...4 {
+                    let frac = Double(j) / 4.0
                     out.append(Waypoint(
                         x: toX,
                         y: slowY + (toY - slowY) * frac,
-                        delayMs: 32
+                        delayMs: 16
                     ))
                 }
             }
-            out.append(Waypoint(x: toX, y: toY, delayMs: max(50, holdEndMs)))
+            out.append(Waypoint(x: toX, y: toY, delayMs: max(35, holdEndMs)))
         } else {
             for i in 1...steps {
                 let t = Double(i) / Double(steps)
@@ -186,7 +186,11 @@ final class PhoneController {
     @ObservationIgnored private var lastMutationAxMs: UInt64 = 0
     @ObservationIgnored private var lastAxVisualHash: UInt64 = 0
     @ObservationIgnored private var lastAxSnapshot: UITreeSnapshot?
+    @ObservationIgnored private var lastAxSeqSeen: UInt64 = 0
     @ObservationIgnored private var lastLoggedAxMode = ""
+    @ObservationIgnored private var cachedObservation: (revision: Int, includeImage: Bool, som: Bool, maxDim: CGFloat, quality: CGFloat, obs: ScreenObservation)?
+    private(set) var screenRevision = 0
+    private(set) var nativePNGPaused = false
 
     var tunnelConnected: Bool { usingSharedVPN || tunnelStatus == .connected }
     var tunnelText: String {
@@ -262,7 +266,80 @@ final class PhoneController {
     }
 
     var hasSession: Bool { session != nil }
-    var isReady: Bool { hasSession && inputReady && latestFrame != nil }
+    var isReady: Bool {
+        guard hasSession, inputReady, let frame = latestFrame else { return false }
+        // An idle shared display or externally paused PNG loop (e.g. ScreenCaptureKit) delivers no PNG frames.
+        return sharingDisplay || nativePNGPaused || Date().timeIntervalSince(frame.metadata.receivedAt) < 3
+    }
+
+    private(set) var sharingDisplay = false
+    @ObservationIgnored private var sharingEnded: (() -> Void)?
+    #if !targetEnvironment(simulator)
+    @ObservationIgnored private var display: SharedDisplay?
+    #endif
+
+    func beginDisplaySharing(onEnd: @escaping () -> Void) async -> Bool {
+        #if targetEnvironment(simulator)
+        return false
+        #else
+        guard isReady, let source = latestFrame, source.metadata.orientation == .portrait else { return false }
+        let metadata = source.metadata
+        let session = SharedDisplay(receive: { [weak self] image in
+            guard let self, self.sharingDisplay else { return }
+            guard let image else { self.latestFrame = nil; return }
+            let info = ScreenshotMetadata(generation: metadata.generation, receivedAt: Date(),
+                pixelSize: metadata.pixelSize, orientation: metadata.orientation)
+            self.publishFrame(RemoteDisplayFrame(metadata: .screenshot(info), image: image))
+        }, ended: onEnd)
+        display = session
+        sharingEnded = onEnd
+        sharingDisplay = true
+        latestFrame = nil
+        lastAxSnapshot = nil
+        cachedObservation = nil
+        guard await session.begin(), isReady else { endDisplaySharing(); return false }
+        // Disable native PNG polling completely while ScreenCaptureKit delivers display frames (Action #31).
+        setNativePNGPaused(true)
+        return true
+        #endif
+    }
+
+    func endDisplaySharing() {
+        setNativePNGPaused(false)
+        guard sharingDisplay else { return }
+        #if !targetEnvironment(simulator)
+        display?.stop()
+        display = nil
+        #endif
+        latestFrame = nil
+        lastAxSnapshot = nil
+        cachedObservation = nil
+        sharingDisplay = false
+        sharingEnded = nil
+    }
+
+    private func publishFrame(_ frame: RemoteDisplayFrame) {
+        latestFrame = frame
+        receivedFrames += 1
+        screenRevision += 1
+        cachedObservation = nil
+        // Non-blocking background AX tree sync: absorb new AX trees as they arrive without delaying HID or frames (Action #21).
+        if uiTreeEnabled && uiTree.isAvailable {
+            let seq = uiTree.currentSeq
+            if seq > lastAxSeqSeen, let snap = uiTree.latestSnapshot() {
+                lastAxSeqSeen = seq
+                lastAxSnapshot = snap
+                if !snap.frontApp.isEmpty { activeAppHint = snap.frontApp }
+            }
+        }
+        for waiter in frameWaiters.values { waiter(frame) }
+        onNewFrame?(frame)
+    }
+
+    /// Immediately cancels any in-flight native Rust typing or gesture path (e.g. on user speech interruption).
+    func cancelInFlightInput() {
+        phonedive_cancel_fast_op(0)
+    }
     var reachableDevice: DeviceSummary? {
         if let saved = UserDefaults.standard.string(forKey: lastDeviceIDKey),
            let match = devices.first(where: { $0.id.rawValue == saved && $0.reachability == .reachable }) {
@@ -642,7 +719,16 @@ final class PhoneController {
     }
 
     func connect(to device: DeviceSummary? = nil) async -> Bool {
-        if hasSession { return true }
+        if connecting {
+            let deadline = ContinuousClock.now.advanced(by: .seconds(8))
+            while connecting && !Task.isCancelled && ContinuousClock.now < deadline {
+                try? await Task.sleep(for: .milliseconds(80))
+            }
+            return isReady && !Task.isCancelled
+        }
+        if isReady { return true }
+        guard !sharingDisplay else { return false }
+        if hasSession && !connecting { await disconnect() }
         guard initialized, let client else {
             lastError = L10n.t("ctrl.not_initialized")
             return false
@@ -803,18 +889,14 @@ final class PhoneController {
     private func attachSession(_ newSession: DeviceSession, name: String) async -> Bool {
         session = newSession
         UserDefaults.standard.set(newSession.device.id.rawValue, forKey: lastDeviceIDKey)
-        connecting = false
+        inputReady = false
+        latestFrame = nil
         statusMessage = L10n.f("ctrl.connected_to", name)
 
         framesTask = Task { [weak self] in
             for await frame in newSession.frames {
                 guard let self, !Task.isCancelled else { break }
-                self.latestFrame = frame
-                self.receivedFrames += 1
-                for waiter in self.frameWaiters.values {
-                    waiter(frame)
-                }
-                self.onNewFrame?(frame)
+                if !self.sharingDisplay { self.publishFrame(frame) }
             }
         }
 
@@ -823,6 +905,7 @@ final class PhoneController {
                 for try await update in newSession.events {
                     guard let self, !Task.isCancelled else { break }
                     self.handleSessionUpdate(update)
+                    if case .ended = update.event { await self.disconnect(); return }
                 }
             } catch {
                 guard let self, !Task.isCancelled else { return }
@@ -834,8 +917,15 @@ final class PhoneController {
 
         // Wait up to 4 seconds for first frame + inputReady
         let deadline = ContinuousClock.now.advanced(by: .seconds(4))
-        while ContinuousClock.now < deadline && (!inputReady || latestFrame == nil) {
+        while !Task.isCancelled && hasSession && ContinuousClock.now < deadline && !isReady {
             try? await Task.sleep(for: .milliseconds(100))
+        }
+        connecting = false
+        guard isReady, !Task.isCancelled else {
+            lastError = lastError ?? L10n.t("ctrl.disconnected")
+            statusMessage = lastError!
+            await disconnect()
+            return false
         }
         return true
     }
@@ -878,20 +968,26 @@ final class PhoneController {
     }
 
     func disconnect() async {
+        sharingEnded?()
+        endDisplaySharing()
         launcher.cancel()
         eventsTask?.cancel(); eventsTask = nil
         framesTask?.cancel(); framesTask = nil
-        if let s = session {
-            session = nil
-            await s.disconnect()
-        }
+        let previous = session
+        session = nil
+        latestFrame = nil
         inputReady = false
         connecting = false
         lastMutationAxMs = 0
         lastAxVisualHash = 0
         lastAxSnapshot = nil
+        lastAxSeqSeen = 0
+        cachedObservation = nil
         lastLoggedAxMode = ""
+        setNativePNGPaused(false)
+        phonedive_cancel_fast_op(0)
         endBackgroundLease()
+        await previous?.disconnect()
     }
 
     // MARK: - Observation (Native iOS UI Tree + Apple Vision OCR Hybrid)
@@ -904,9 +1000,8 @@ final class PhoneController {
         _ = uiTree.requestRefresh(force: false)
     }
 
-    private func fetchUITreeSnapshot(for frame: RemoteDisplayFrame, maxWaitMs: Int) async -> UITreeSnapshot? {
+    private func fetchUITreeSnapshot(for frame: RemoteDisplayFrame, visualHash: UInt64, maxWaitMs: Int) async -> UITreeSnapshot? {
         guard uiTreeEnabled, uiTree.isAvailable else { return nil }
-        let visualHash = ViewportSample.from(frame.image)?.visualHash ?? 0
         let postMutationMin: UInt64 = lastMutationAxMs > 0 ? (lastMutationAxMs + 150) : 0
 
         // Fast 0 ms path: exact same visual frame and already newer than our last mutation.
@@ -917,6 +1012,11 @@ final class PhoneController {
             return cached
         }
 
+        // If the native AX worker is not connected yet or caller asked for non-blocking capture, never stall (Action #22).
+        let status = uiTree.statusSummary.lowercased()
+        let workerHealthy = status.contains("ready") || status.contains("connected") || status.contains("ok") || uiTree.latestArrivedMs > 0
+        let effectiveWait = workerHealthy ? max(0, maxWaitMs) : 0
+
         // Visual frame changed (e.g. manual user tap/scroll) or post-mutation: require a newer dump.
         let visualChanged = (visualHash != 0 && lastAxVisualHash != 0 && visualHash != lastAxVisualHash)
         let prevArrived = lastAxSnapshot?.arrivedMs ?? 0
@@ -926,11 +1026,12 @@ final class PhoneController {
 
         let snap = await uiTree.captureFresh(
             minArrivedMs: minArrived,
-            maxWaitMs: maxWaitMs,
+            maxWaitMs: effectiveWait,
             forceRequest: false
         )
         if let snap {
             lastAxSnapshot = snap
+            lastAxSeqSeen = max(lastAxSeqSeen, snap.seq)
             if visualHash != 0 { lastAxVisualHash = visualHash }
             if !snap.frontApp.isEmpty { activeAppHint = snap.frontApp }
             let tag = "ax_tree:\(snap.elements.count)"
@@ -966,18 +1067,30 @@ final class PhoneController {
         maxDim: CGFloat = 960,
         quality: CGFloat = 0.78,
         annotateSoM: Bool = false,
-        uiTreeWaitMs: Int = 1400
+        uiTreeWaitMs: Int = 120
     ) async -> ScreenObservation {
-        let axSnap = await fetchUITreeSnapshot(for: frame, maxWaitMs: uiTreeWaitMs)
-        return await VisionEngine.analyze(
+        let rev = screenRevision
+        // Reuse cached observation for the exact same frame revision to eliminate duplicate OCR/encoding (Action #23).
+        if let cached = cachedObservation,
+           cached.revision == rev,
+           (!includeImage || (cached.includeImage && cached.som == annotateSoM && cached.maxDim == maxDim && cached.quality == quality)) {
+            return cached.obs
+        }
+        let hash = ViewportSample.from(frame.image)?.visualHash ?? 0
+        let axSnap = await fetchUITreeSnapshot(for: frame, visualHash: hash, maxWaitMs: uiTreeWaitMs)
+        let obs = await VisionEngine.analyze(
             cgImage: frame.image,
             appHint: activeAppHint,
             uiTree: axSnap,
             includeImage: includeImage,
             maxDim: maxDim,
             quality: quality,
-            annotateSoM: annotateSoM
+            annotateSoM: annotateSoM,
+            screenRevision: rev,
+            visualHash: hash
         )
+        cachedObservation = (rev, includeImage, annotateSoM, maxDim, quality, obs)
+        return obs
     }
 
     /// Ultra-fast (<1 ms) downsampled grayscale viewport snapshot excluding the Dynamic Island / Home Indicator.
@@ -1001,7 +1114,7 @@ final class PhoneController {
         var settledFrame = currentFrame
 
         // If the screen already began changing during the HID gesture or app launch, ingest it immediately.
-        if let initialSample = ViewportSample.from(currentFrame.image) {
+        if before != nil, let initialSample = ViewportSample.from(currentFrame.image) {
             let initialDiff = ViewportDiff.between(beforeSample, initialSample)
             if initialDiff.hasMeaningfulChange {
                 tracker.ingest(initialSample, at: ProcessInfo.processInfo.systemUptime)
@@ -1067,16 +1180,30 @@ final class PhoneController {
         )
     }
 
-    func waitForFreshFrame(timeoutMs: Int = 1100) async {
-        let startCount = receivedFrames
-        let deadline = ContinuousClock.now.advanced(by: .milliseconds(timeoutMs))
-        while ContinuousClock.now < deadline {
-            if receivedFrames > startCount {
-                try? await Task.sleep(for: .milliseconds(160))
-                return
-            }
-            try? await Task.sleep(for: .milliseconds(50))
+    /// Verifies whether the next command in a multi-step batch can execute immediately without a model round-trip (Action #20).
+    func nextBatchObservation(after cmd: Cmd, next: Cmd, on obs: ScreenObservation) async -> ScreenObservation? {
+        if cmd.isDrawing && next.isDrawing {
+            return obs
         }
+        if obs.calculatorKey(cmd) != nil && obs.calculatorKey(next) != nil {
+            let revision = receivedFrames
+            let deadline = ContinuousClock.now.advanced(by: .milliseconds(320))
+            while receivedFrames == revision && ContinuousClock.now < deadline && !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(15))
+            }
+            guard isReady, !Task.isCancelled, receivedFrames > revision, let frame = latestFrame else { return nil }
+            let fresh = await observe(frame: frame, uiTreeWaitMs: 120)
+            return BatchPolicy.canContinue(after: cmd, next: next, before: obs, fresh: fresh) ? fresh : nil
+        }
+        // Predictable form/search/typing chains (`tap field -> type`, `type -> enter/key`, `type -> tap next field`).
+        let isPredictableTextChain =
+            (cmd.verb == "tap" && ["type", "replace", "type_enter"].contains(next.verb))
+            || (["type", "replace"].contains(cmd.verb) && ["enter", "key", "hide_keyboard", "tap"].contains(next.verb))
+        guard isPredictableTextChain else { return nil }
+        try? await Task.sleep(for: .milliseconds(cmd.verb == "tap" ? 160 : 60))
+        guard isReady, !Task.isCancelled, let frame = latestFrame else { return nil }
+        let fresh = await observe(frame: frame, uiTreeWaitMs: 100)
+        return BatchPolicy.canContinue(after: cmd, next: next, before: obs, fresh: fresh) ? fresh : nil
     }
 
     // MARK: - Command Execution (Strict Serial HID Queue + AppService + Teleport)
@@ -1100,7 +1227,23 @@ final class PhoneController {
     }
 
     func execute(_ cmd: Cmd, observation: ScreenObservation?) async -> ActionOutcome {
-        await withHIDLock {
+        // Independent non-HID commands (app discovery, device status, clipboard, direct bundle open without tap)
+        // never block or contend with the physical touch/keyboard HID queue (Action #32).
+        if cmd.verb == "device_info" {
+            return ActionOutcome(ok: true, note: LocalTools.deviceSummary(activeApp: activeAppHint))
+        }
+        if cmd.verb == "list_apps" {
+            let q = cmd.text ?? ""
+            return ActionOutcome(ok: true, note: AppCatalog.formatListResponse(query: q, installedApps: launcher.installedApps(), limit: 25))
+        }
+        if cmd.verb == "set_clip", let txt = cmd.text {
+            UIPasteboard.general.string = txt
+            return ActionOutcome(ok: true, note: "copied \"\(txt.prefix(40))\" to clipboard")
+        }
+        return await withHIDLock {
+            guard !Task.isCancelled, self.isReady || !cmd.mutating else {
+                return ActionOutcome(ok: false, note: "control unavailable or action cancelled")
+            }
             let outcome = await self.executeUnlocked(cmd, observation: observation)
             if outcome.ok && cmd.mutating {
                 self.markScreenMutated()
@@ -1139,41 +1282,53 @@ final class PhoneController {
             guard !msg.isEmpty else {
                 return ActionOutcome(ok: true, note: "WhatsApp -> \(searchRes.note)")
             }
-            // Do not silently drop `msg`: wait for search results, open the matching contact row, and type draft without sending.
+            // Do not silently drop `msg`: wait for search results, require a UNIQUE matching contact row,
+            // and type draft without sending (never guess when multiple contacts match — Action #10).
             let resultsSettled = await waitUntilSettled(before: currentViewportSample(), action: .tapOrGesture)
             let resultsObs = resultsSettled != nil
                 ? await observe(frame: resultsSettled!.frame, includeImage: false, annotateSoM: false)
                 : await observe(includeImage: false, annotateSoM: false)
-            let normTarget = Words.norm(target)
-            if let resultsObs,
-               let row = resultsObs.elements.first(where: { el in
-                   el.gridY > 190 && el.gridY < 750 && {
-                       let l = Words.norm(el.label)
-                       return l == normTarget || l.hasPrefix(normTarget) || (normTarget.count >= 3 && l.contains(normTarget))
-                   }()
-               }) {
-                let tapOut = await executeUnlocked(Cmd(verb: "tap", nums: [row.gridX, row.gridY], raw: "tap \(row.gridX) \(row.gridY)"), observation: nil)
-                if tapOut.ok {
-                    let chatSettled = await waitUntilSettled(before: currentViewportSample(), action: .tapOrGesture)
-                    let chatObs = chatSettled != nil
-                        ? await observe(frame: chatSettled!.frame, includeImage: false, annotateSoM: false)
-                        : await observe(includeImage: false, annotateSoM: false)
-                    if let chatObs,
-                       let compose = chatObs.elements.first(where: { el in
-                           let l = Words.norm(el.label)
-                           return el.gridY > 750 && (l.contains("message") || l.contains("رساله") || l.contains("اكتب"))
-                       }),
-                       let session, let frame = latestFrame {
-                        let cw = Double(frame.image.width), ch = Double(frame.image.height)
-                        try? await session.command(.tap(TargetPixelPoint(x: Double(compose.gridX) / 1000.0 * cw, y: Double(compose.gridY) / 1000.0 * ch)))
-                        try? await Task.sleep(for: .milliseconds(250))
-                        try? await typeText(session: session, text: msg)
-                        return ActionOutcome(ok: true, note: "opened WhatsApp chat with \"\(row.label)\" and typed draft \"\(msg.prefix(40))\" (not sent yet)")
+            if let resultsObs {
+                let candidates = resultsObs.elements.filter { el in
+                    el.enabled && !el.editable && el.gridY > 190 && el.gridY < 750 && !el.label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                }
+                switch TargetResolver.resolve(
+                    query: target,
+                    in: candidates,
+                    label: \.label,
+                    enabled: \.enabled,
+                    preferInteractive: \.isInteractive,
+                    allowSubstring: true
+                ) {
+                case .unique(let row):
+                    let tapOut = await executeUnlocked(Cmd(verb: "tap", nums: [row.gridX, row.gridY], raw: "tap \(row.gridX) \(row.gridY)"), observation: nil)
+                    if tapOut.ok {
+                        let chatSettled = await waitUntilSettled(before: currentViewportSample(), action: .tapOrGesture)
+                        let chatObs = chatSettled != nil
+                            ? await observe(frame: chatSettled!.frame, includeImage: false, annotateSoM: false)
+                            : await observe(includeImage: false, annotateSoM: false)
+                        if let chatObs,
+                           let compose = chatObs.elements.first(where: { el in
+                               let l = Words.norm(el.label)
+                               return el.enabled && (el.editable || (el.gridY > 750 && (l.contains("message") || l.contains("رساله") || l.contains("اكتب"))))
+                           }),
+                           let session, let frame = latestFrame {
+                            let cw = Double(frame.image.width), ch = Double(frame.image.height)
+                            try? await session.command(.tap(TargetPixelPoint(x: Double(compose.gridX) / 1000.0 * cw, y: Double(compose.gridY) / 1000.0 * ch)))
+                            try? await Task.sleep(for: .milliseconds(250))
+                            try? await typeText(session: session, text: msg)
+                            return ActionOutcome(ok: true, note: "opened WhatsApp chat with \"\(row.label)\" and typed draft \"\(msg.prefix(40))\" (not sent yet)")
+                        }
+                        return ActionOutcome(ok: false, note: "opened WhatsApp chat with \"\(row.label)\", but could not find compose box to type \"\(msg.prefix(40))\" — tap the message input and call `type`")
                     }
-                    return ActionOutcome(ok: false, note: "opened WhatsApp chat with \"\(row.label)\", but could not find compose box to type \"\(msg.prefix(40))\" — tap the message input and call `type`")
+                case .ambiguous(let matches):
+                    let choices = matches.prefix(5).map { "#\($0.id) \"\($0.label)\"" }.joined(separator: ", ")
+                    return ActionOutcome(ok: false, note: "ambiguous WhatsApp contact \"\(target)\" — multiple matches: \(choices). Ask the user or tap the exact #N contact, then type the draft.")
+                case .notFound:
+                    break
                 }
             }
-            return ActionOutcome(ok: false, note: "searched WhatsApp for \"\(target)\", but message \"\(msg.prefix(40))\" was NOT typed yet — tap the matching contact on screen, then type the message")
+            return ActionOutcome(ok: false, note: "searched WhatsApp for \"\(target)\", but no unique matching contact appeared — tap the right contact on screen, then type the message")
         }
         if cmd.verb == "appsearch", let appName = cmd.text, let query = cmd.word {
             let before = currentViewportSample()
@@ -1215,19 +1370,15 @@ final class PhoneController {
                 } else {
                     fresh = await observe(includeImage: false, annotateSoM: false)
                 }
-                if let fresh {
-                    let normTab = Words.norm(targetTab)
-                    if let el = fresh.elements.first(where: {
-                        let nl = Words.norm($0.label)
-                        return nl == normTab || nl.contains(normTab) || (nl.count >= 3 && normTab.contains(nl))
-                    }) {
-                        let tapOut = await executeUnlocked(
-                            Cmd(verb: "tap", nums: [el.gridX, el.gridY], raw: "tap \(el.gridX) \(el.gridY)"),
-                            observation: nil
-                        )
-                        return ActionOutcome(ok: tapOut.ok, note: "\(outcome.note) -> tapped \"\(el.label)\"")
-                    }
+                guard let fresh, let el = fresh.uniqueTarget(targetTab) else {
+                    return ActionOutcome(ok: false, note: "\(outcome.note). No unique enabled tab named \(targetTab).")
                 }
+                let tap = Cmd(verb: "tap", ref: el.id, raw: "tap #\(el.id)")
+                guard isReady, !Task.isCancelled, SafetyGuard.risk(for: tap, observation: fresh) == nil else {
+                    return ActionOutcome(ok: false, note: "\(outcome.note). Inspect the screen and request the tap separately.")
+                }
+                let result = await executeUnlocked(tap, observation: fresh)
+                return ActionOutcome(ok: result.ok, note: "\(outcome.note) -> \(result.note)")
             }
             return outcome
         }
@@ -1246,13 +1397,12 @@ final class PhoneController {
             let ny = Double(gy.clamped(to: 20...980)) / 1000.0
             return mapNormalizedPoint(nx: nx, ny: ny, frame: frame)
         }
-        func resolveCoords(label: String? = cmd.text, obs: ScreenObservation?) -> (Int, Int)? {
-            if let ref = cmd.ref, let el = obs?.element(ref) { return (el.gridX, el.gridY) }
-            if cmd.nums.count >= 2 { return (cmd.nums[0], cmd.nums[1]) }
-            if let label, !label.isEmpty, let obs, let el = findElement(named: label, in: obs) {
-                return (el.gridX, el.gridY)
+        func resolveCoords(obs: ScreenObservation?) -> (Int, Int)? {
+            if cmd.ref == nil && cmd.nums.count == 2 && cmd.nums.allSatisfy({ (0...1000).contains($0) }) {
+                return (cmd.nums[0], cmd.nums[1])
             }
-            return nil
+            guard let el = obs?.target(cmd) else { return nil }
+            return (el.gridX, el.gridY)
         }
 
         func missingTargetNote(verb: String, obs: ScreenObservation?) -> String {
@@ -1260,7 +1410,7 @@ final class PhoneController {
                 let visible = (obs?.elements.prefix(8).map { "\"\($0.label)\"" } ?? []).joined(separator: ", ")
                 let hint = visible.isEmpty ? "" : " Visible elements: \(visible)."
                 let sourceNote = (obs?.hasNativeUITree == true)
-                    ? "could not find \"\(label)\" in the UI tree."
+                    ? "no unique enabled match for \"\(label)\" in the UI tree."
                     : "could not find text label \"\(label)\" via OCR (icon-only buttons may lack OCR text)."
                 return "\(sourceNote) Inspect the live screenshot and use a listed #N or `\(verb) X Y` on the 0-1000 grid.\(hint)"
             }
@@ -1340,6 +1490,35 @@ final class PhoneController {
                     durationMs: dur
                 )
                 return ActionOutcome(ok: true, note: "swiped")
+
+            case "stroke":
+                let displayed = frame.metadata.orientation.orientedSize(for: frame.metadata.pixelSize)
+                let dw = displayed.width > 0 ? Double(displayed.width) : w
+                let dh = displayed.height > 0 ? Double(displayed.height) : h
+                guard let plan = StrokeTrajectory.buildPolyline(gridNums: cmd.nums, width: dw, height: dh) else {
+                    return ActionOutcome(ok: false, note: "stroke needs at least 2 coordinate pairs")
+                }
+                try await performDrawing(plan: plan, session: session, frame: frame)
+                return ActionOutcome(ok: true, note: "stroked \(cmd.nums.count / 2) pts")
+
+            case "circle":
+                guard cmd.nums.count >= 3 else { return ActionOutcome(ok: false, note: "circle needs cx cy r [ry]") }
+                let displayed = frame.metadata.orientation.orientedSize(for: frame.metadata.pixelSize)
+                let dw = displayed.width > 0 ? Double(displayed.width) : w
+                let dh = displayed.height > 0 ? Double(displayed.height) : h
+                let ry = cmd.nums.count >= 4 ? cmd.nums[3] : nil
+                guard let plan = StrokeTrajectory.buildCircle(
+                    cx: cmd.nums[0],
+                    cy: cmd.nums[1],
+                    rx: cmd.nums[2],
+                    ry: ry,
+                    width: dw,
+                    height: dh
+                ) else {
+                    return ActionOutcome(ok: false, note: "invalid circle dimensions")
+                }
+                try await performDrawing(plan: plan, session: session, frame: frame)
+                return ActionOutcome(ok: true, note: "drew circle")
 
             case "scroll":
                 let dir = cmd.word ?? "down"
@@ -1497,36 +1676,7 @@ final class PhoneController {
     }
 
     func findElement(named query: String, in obs: ScreenObservation) -> ScreenElement? {
-        let rawQ = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !rawQ.isEmpty else { return nil }
-        // Prioritize interactive controls (buttons, switches, fields, tabs, keys) over passive static text
-        // when the UI tree contains both (e.g. header "Settings" vs button "Settings").
-        let ordered = obs.elements.filter(\.isInteractive) + obs.elements.filter { !$0.isInteractive }
-        // Raw exact match first so symbol/operator keys ("+", "=", "×", "÷", "-") are not stripped by Words.norm!
-        if let rawExact = ordered.first(where: { $0.label.trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare(rawQ) == .orderedSame }) {
-            return rawExact
-        }
-        let q = Words.norm(rawQ)
-        guard !q.isEmpty else { return nil }
-        if let exact = ordered.first(where: { Words.norm($0.label) == q }) { return exact }
-        if let starts = ordered.first(where: { Words.norm($0.label).hasPrefix(q) }) { return starts }
-        if q.count >= 2, let contains = ordered.first(where: { Words.norm($0.label).contains(q) }) { return contains }
-        // Secondary UI-tree fallback: match accessibility identifier or hint when label differs.
-        if q.count >= 2, let byMeta = ordered.first(where: {
-            (!$0.identifier.isEmpty && Words.norm($0.identifier).contains(q))
-                || (!$0.hint.isEmpty && Words.norm($0.hint).contains(q))
-        }) {
-            return byMeta
-        }
-        let pq = AppCatalog.phoneticKey(q)
-        if pq.count >= 4 {
-            let maxDist = pq.count >= 7 ? 2 : 1
-            return ordered.first(where: { el in
-                let pe = AppCatalog.phoneticKey(el.label)
-                return pe.count >= 4 && AppCatalog.editDistance(pq, pe) <= maxDist
-            })
-        }
-        return nil
+        obs.uniqueTarget(query)
     }
 
     private func performInAppSearch(query: String, observation: ScreenObservation?) async -> ActionOutcome {
@@ -1799,15 +1949,25 @@ final class PhoneController {
     }
 
     private func typeText(session: DeviceSession, text: String) async throws {
-        let isPureASCII = text.unicodeScalars.allSatisfy { $0.isASCII && $0.value >= 32 && $0.value <= 126 }
+        let isPureASCII = text.unicodeScalars.allSatisfy { $0.isASCII && ($0.value >= 32 && $0.value <= 126 || $0.value == 10 || $0.value == 9) }
         if isPureASCII {
+            // Single native Rust FFI call for the entire ASCII string (8ms hold / 8ms gap, zero per-char FFI overhead — Action #18).
+            if phonedive_fast_input_available(), await NativeFastInput.typeASCII(text, interKeyMs: 8) {
+                return
+            }
             for ch in text {
+                try Task.checkCancellation()
+                guard isReady else { throw CancellationError() }
                 if ch == " " {
                     try await session.command(.keyTap(.space, modifiers: []))
+                } else if ch == "\n" {
+                    try await session.command(.keyTap(.return, modifiers: []))
+                } else if ch == "\t" {
+                    try await session.command(.keyTap(.tab, modifiers: []))
                 } else {
                     try await session.command(.keyTap(.character(ch), modifiers: []))
                 }
-                try? await Task.sleep(for: .milliseconds(22))
+                try await Task.sleep(for: .milliseconds(10))
             }
         } else {
             // Arabic / Emoji / Unicode: snapshot user's clipboard, paste via Cmd+V, and restore asynchronously!
@@ -1917,6 +2077,93 @@ final class PhoneController {
         }
     }
 
+    /// Pauses or resumes the native PNG screenshot loop (used during ScreenCaptureKit sharing).
+    func setNativePNGPaused(_ paused: Bool) {
+        nativePNGPaused = paused
+        if phonedive_fast_input_available() {
+            phonedive_set_png_paused(paused)
+        }
+    }
+
+    /// Executes a normalized gesture translated from OpenAI Skydive's desktop command stream.
+    func performSkydiveGesture(_ gesture: SkydiveGesture) async -> Bool {
+        if case .open(let appName) = gesture {
+            let outcome = await openApp(named: appName)
+            return outcome.ok
+        }
+        return await withHIDLock {
+            guard let session = self.session else { return false }
+            let frame = self.latestFrame
+            let fallbackBounds: CGRect = (UIApplication.shared.connectedScenes.first as? UIWindowScene)?.screen.nativeBounds
+                ?? CGRect(x: 0, y: 0, width: 1179, height: 2556)
+            @MainActor func mapped(_ nx: Double, _ ny: Double) -> TargetPixelPoint {
+                if let frame {
+                    return self.mapNormalizedPoint(nx: nx, ny: ny, frame: frame)
+                }
+                return TargetPixelPoint(x: nx * Double(fallbackBounds.width), y: ny * Double(fallbackBounds.height))
+            }
+            do {
+                switch gesture {
+                case let .tap(x, y):
+                    try await session.command(.tap(mapped(x, y)))
+                    self.markScreenMutated()
+                    return true
+                case let .drag(x1, y1, x2, y2, dur):
+                    let ms = max(120, min(650, Int((dur * 1000).rounded())))
+                    try await self.performSwipe(
+                        session: session,
+                        from: mapped(x1, y1),
+                        to: mapped(x2, y2),
+                        durationMs: ms,
+                        holdEndMs: 64
+                    )
+                    self.markScreenMutated()
+                    return true
+                case .text(let s):
+                    try await self.typeText(session: session, text: s)
+                    self.markScreenMutated()
+                    return true
+                case .enter:
+                    try await session.command(.keyTap(.return, modifiers: []))
+                    self.markScreenMutated()
+                    return true
+                case .erase:
+                    try await session.command(.keyTap(.delete, modifiers: []))
+                    self.markScreenMutated()
+                    return true
+                case .home:
+                    try await session.command(.buttonTap(.home))
+                    self.activeAppHint = "Home Screen"
+                    self.markScreenMutated()
+                    return true
+                case .spotlight:
+                    try await self.performSwipe(
+                        session: session,
+                        from: mapped(0.5, 0.35),
+                        to: mapped(0.5, 0.68),
+                        durationMs: 220
+                    )
+                    self.markScreenMutated()
+                    return true
+                case .switcher:
+                    try await self.performSwipe(
+                        session: session,
+                        from: mapped(0.5, 0.98),
+                        to: mapped(0.5, 0.58),
+                        durationMs: 360,
+                        holdEndMs: 220
+                    )
+                    self.markScreenMutated()
+                    return true
+                case .open:
+                    return false
+                }
+            } catch {
+                return false
+            }
+        }
+    }
+
     private func performPinch(
         session: DeviceSession,
         frame: RemoteDisplayFrame,
@@ -1964,6 +2211,20 @@ final class PhoneController {
             durationMs: durationMs,
             holdEndMs: holdEndMs
         )
+        // Execute the complete swipe/drag gesture in a single native Rust FFI call (Action #19).
+        if phonedive_fast_input_available() {
+            var xs = [from.x]
+            var ys = [from.y]
+            var ds: [UInt32] = [0]
+            for wp in waypoints {
+                xs.append(wp.x)
+                ys.append(wp.y)
+                ds.append(UInt32(max(0, wp.delayMs)))
+            }
+            if await NativeFastInput.performTouchPath(xs: xs, ys: ys, delaysMs: ds, holdStartMs: UInt32(max(0, holdStartMs))) {
+                return
+            }
+        }
         do {
             try await session.command(.touch(TouchCommand(contactID: 0, point: from, phase: .began)))
             if holdStartMs > 0 { try await Task.sleep(for: .milliseconds(holdStartMs)) }
@@ -1985,6 +2246,55 @@ final class PhoneController {
         }
     }
 
+    /// Streams a smooth continuous finger-drawing stroke over HID touch events
+    /// with clean pen-down settle and pen-up lift gap so PencilKit / Freeform / Notes strokes never bridge.
+    private func performDrawing(
+        plan: StrokeTrajectory.Plan,
+        session: DeviceSession,
+        frame: RemoteDisplayFrame
+    ) async throws {
+        guard let first = plan.points.first, let last = plan.points.last else { return }
+        let startPt = mapNormalizedPoint(nx: first.nx, ny: first.ny, frame: frame)
+        let endPt = mapNormalizedPoint(nx: last.nx, ny: last.ny, frame: frame)
+        if phonedive_fast_input_available() {
+            var xs: [Double] = []
+            var ys: [Double] = []
+            var ds: [UInt32] = []
+            xs.reserveCapacity(plan.points.count)
+            ys.reserveCapacity(plan.points.count)
+            ds.reserveCapacity(plan.points.count)
+            for (idx, p) in plan.points.enumerated() {
+                let mapped = mapNormalizedPoint(nx: p.nx, ny: p.ny, frame: frame)
+                xs.append(mapped.x)
+                ys.append(mapped.y)
+                let delayMs = idx == 0 ? 0 : (idx == plan.points.count - 1 ? 14 : plan.stepDelayMs)
+                ds.append(UInt32(max(0, delayMs)))
+            }
+            if await NativeFastInput.performTouchPath(xs: xs, ys: ys, delaysMs: ds, holdStartMs: 22) {
+                try? await Task.sleep(for: .milliseconds(40))
+                return
+            }
+        }
+        do {
+            try await session.command(.touch(TouchCommand(contactID: 0, point: startPt, phase: .began)))
+            try await Task.sleep(for: .milliseconds(22))
+            for idx in 1..<plan.points.count {
+                let p = plan.points[idx]
+                let mapped = mapNormalizedPoint(nx: p.nx, ny: p.ny, frame: frame)
+                try await session.command(.touch(TouchCommand(contactID: 0, point: mapped, phase: .moved)))
+                let delayMs = idx == plan.points.count - 1 ? 14 : plan.stepDelayMs
+                if delayMs > 0 {
+                    try await Task.sleep(for: .milliseconds(delayMs))
+                }
+            }
+            try await session.command(.touch(TouchCommand(contactID: 0, point: endPt, phase: .ended)))
+            try await Task.sleep(for: .milliseconds(40))
+        } catch {
+            try? await session.command(.releaseAllInput)
+            throw error
+        }
+    }
+
     private func beginBackgroundLease() {
         guard bgTaskID == .invalid else { return }
         bgTaskID = UIApplication.shared.beginBackgroundTask(withName: "PhoneDiveSession") { [weak self] in
@@ -1996,5 +2306,66 @@ final class PhoneController {
         guard bgTaskID != .invalid else { return }
         UIApplication.shared.endBackgroundTask(bgTaskID)
         bgTaskID = .invalid
+    }
+}
+
+/// Async Swift bridge for single-call native Rust typing & touch-path execution (`fast-input.rs`).
+private enum NativeFastInput {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var continuations: [UInt64: CheckedContinuation<Bool, Never>] = [:]
+
+    private static let cCallback: PhoneDiveFastCallback = { id, ok in
+        lock.lock()
+        let cont = continuations.removeValue(forKey: id)
+        lock.unlock()
+        cont?.resume(returning: ok)
+    }
+
+    static func typeASCII(_ text: String, interKeyMs: UInt32 = 8) async -> Bool {
+        await runCancellable {
+            text.withCString { ptr in
+                phonedive_type_ascii(ptr, interKeyMs, cCallback)
+            }
+        }
+    }
+
+    static func performTouchPath(xs: [Double], ys: [Double], delaysMs: [UInt32], holdStartMs: UInt32) async -> Bool {
+        guard xs.count == ys.count, xs.count == delaysMs.count, xs.count >= 2 else { return false }
+        return await runCancellable {
+            xs.withUnsafeBufferPointer { xb in
+                ys.withUnsafeBufferPointer { yb in
+                    delaysMs.withUnsafeBufferPointer { db in
+                        guard let xp = xb.baseAddress, let yp = yb.baseAddress, let dp = db.baseAddress else { return 0 }
+                        return phonedive_perform_touch_path(xp, yp, dp, xs.count, holdStartMs, cCallback)
+                    }
+                }
+            }
+        }
+    }
+
+    private static func runCancellable(_ enqueue: @escaping @Sendable () -> UInt64) async -> Bool {
+        final class Box: @unchecked Sendable {
+            var opID: UInt64 = 0
+        }
+        let box = Box()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { cont in
+                lock.lock()
+                let id = enqueue()
+                if id == 0 {
+                    lock.unlock()
+                    cont.resume(returning: false)
+                    return
+                }
+                box.opID = id
+                continuations[id] = cont
+                lock.unlock()
+            }
+        } onCancel: {
+            lock.lock()
+            let id = box.opID
+            lock.unlock()
+            if id != 0 { phonedive_cancel_fast_op(id) }
+        }
     }
 }

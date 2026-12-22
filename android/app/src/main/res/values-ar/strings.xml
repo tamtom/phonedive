@@ -129,8 +129,8 @@
     <string name="quick_status_idle">جاهز للاستماع.</string>
     <string name="toast_saved">تم الحفظ</string>
     <string name="btn_sign_out">تسجيل الخروج</string>
-    <string name="gemini_live_model_1_desc">أحدث نموذج Live · مجاناً: 20 اتصالاً يومياً</string>
-    <string name="gemini_live_model_4_desc">مجاني: بدون حد يومي محدد</string>
+    <string name="gemini_live_model_1_desc">حدود الاستخدام تعتمد على مشروع Google AI Studio.</string>
+    <string name="gemini_live_model_4_desc">تحقّق من التسعير والحصة المتاحة لمشروعك قبل الاستخدام.</string>
     <string name="gemini_live_model_custom_desc">نموذج Live مخصص</string>
     <string name="hint_claude_model">النموذج (sonnet)</string>
     <string name="hint_claude_effort">الجهد (low)</string>
@@ -199,7 +199,7 @@
     <string name="link_offline_voice">تنزيل محرك صوت محلي (Sherpa-ONNX) ↗</string>
     <string name="switch_volume_ptt">الضغط للتحدث بزر خفض الصوت</string>
     <string name="switch_quiet_after_actions">هدوء بعد تنفيذ الأوامر</string>
-    <string name="hint_quiet_after_actions">مفعّل: يتحدث Live فقط عند طرح سؤال. معطّل: قد يقول جملة قصيرة بعد التنفيذ.</string>
+    <string name="hint_quiet_after_actions">يسكت Gemini أثناء التنفيذ ويقدر يسألك إذا احتاج توضيح.</string>
 
     <!-- Permissions, Capabilities, Routines & Notes -->
     <string name="perm_accessibility">تحكم إمكانية الوصول</string>
@@ -287,6 +287,7 @@
     <string name="step_scroll">تمرير</string>
     <string name="step_wait">انتظار</string>
     <string name="step_swipe">سحب</string>
+    <string name="step_draw">رسم</string>
     <string name="step_open">فتح</string>
     <string name="step_maps">خرائط</string>
     <string name="step_youtube">يوتيوب</string>
@@ -331,4 +332,18 @@
     <string name="busy_queue_hint">الطلبات الجديدة تنتظر حتى تنتهي المهمة الحالية. قل «لا، …» لتعديل المهمة الحالية. نماذج الصوت المباشر تقرر بنفسها.</string>
     <string name="busy_queued">التالي (%1$d): %2$s</string>
     <string name="busy_cleared">توقفت المهمة، وأُفرغت قائمة الانتظار.</string>
+    <string name="live_reasoning">التفكير في Gemini Live</string>
+    <string name="live_minimal">سريع</string>
+    <string name="live_low">خفيف</string>
+    <string name="live_medium">متوسط</string>
+    <string name="skydive_desktop">دليل Skydive لأجهزة Mac وWindows ↗</string>
+    <string name="provider_tag_skydive_webrtc">ChatGPT WebRTC</string>
+    <string name="link_use_skydive">تسجيل الدخول إلى Skydive (ChatGPT WebRTC)</string>
+    <string name="skydive_sign_in">ربط ChatGPT لـ Skydive</string>
+    <string name="skydive_reconnect">إعادة ربط Skydive</string>
+    <string name="skydive_opening">جاري فتح تسجيل دخول ChatGPT لـ Skydive…</string>
+    <string name="skydive_signed_in">تم الاتصال بـ Skydive</string>
+    <string name="skydive_sign_in_required">اربط حساب ChatGPT ضمن خيار Skydive في الإعدادات أولاً.</string>
+    <string name="skydive_note">يتصل مباشرة بـ OpenAI Skydive عبر WebRTC (نفس بروتوكول Mobile Dive). يتطلب حساب ChatGPT يدعم Skydive (Pro أو Business Premium أو تجربة Plus).</string>
+    <string name="skydive_status_connecting">جاري الاتصال بـ Skydive…</string>
 </resources>

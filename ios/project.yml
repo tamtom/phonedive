@@ -111,6 +111,9 @@ targets:
         embed: false
       - framework: .build/devicehub/Rust/Artifacts/DeviceHubFFI.xcframework
         embed: false
+      - framework: .build/sdk/WebRTC.xcframework
+        embed: true
+        codeSign: true
       - package: CellUseNative
         product: PhoneProbeCore
       - package: CellUseNative

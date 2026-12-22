@@ -15,16 +15,33 @@ insert = """    let mut next_capture = tokio::time::Instant::now();
     tokio::pin!(launches);
     let ax_trees = ax_tree::serve(adapter.clone(), handshake.clone());
     tokio::pin!(ax_trees);
+    let _fast_input_owner = fast_input::Owner::register();
     let result = 'probe: loop {"""
+capture_anchor = """        let capture = async {
+            tokio::time::sleep_until(capture_at).await;"""
+capture_insert = """        let capture = async {
+            fast_input::wait_png_resume().await;
+            tokio::time::sleep_until(capture_at).await;
+            fast_input::wait_png_resume().await;"""
 select = "                _ = cancellation.changed() => break 'probe Ok(()),"
-if text.count(anchor) != 1 or text.count(select) != 1:
+if text.count(anchor) != 1 or text.count(select) != 1 or text.count(capture_anchor) != 1:
     raise SystemExit('Unexpected screenshot loop')
-text = text.replace(anchor, insert).replace(select, select + """
+text = (
+    text.replace(anchor, insert)
+    .replace(capture_anchor, capture_insert)
+    .replace(select, select + """
+                op = fast_input::next_op() => {
+                    if let Err(failure) = fast_input::execute(op, &mut universal_hid, keyboard_service_id, &mut cleanup).await {
+                        break 'probe Err(failure);
+                    }
+                }
                 _ = &mut launches => unreachable!("launch worker never completes"),
                 _ = &mut ax_trees => unreachable!("ax tree worker never completes"),""")
+)
 (src / 'quick_launch.rs').write_bytes((patches / 'quick-launch.rs').read_bytes())
 (src / 'ax_tree.rs').write_bytes((patches / 'ax-tree.rs').read_bytes())
-protocol.write_text(text + '\ninclude!("quick_launch.rs");\ninclude!("ax_tree.rs");\n')
+(src / 'fast_input.rs').write_bytes((patches / 'fast-input.rs').read_bytes())
+protocol.write_text(text + '\ninclude!("quick_launch.rs");\ninclude!("ax_tree.rs");\ninclude!("fast_input.rs");\n')
 
 # Attach deterministic key-release completion callbacks to queued keyboard taps.
 (src / 'key_completion.rs').write_bytes((patches / 'key-completion.rs').read_bytes())

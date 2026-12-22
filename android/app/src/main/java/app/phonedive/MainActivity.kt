@@ -46,6 +46,7 @@ class MainActivity : Activity() {
     private lateinit var prefs: Prefs
     private lateinit var memory: Memory
     private lateinit var chatGptAuth: ChatGptAuth
+    private lateinit var skydiveAuth: SkydiveAuth
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     private lateinit var statusDot: View
@@ -115,6 +116,7 @@ class MainActivity : Activity() {
         prefs = Prefs(this)
         memory = Memory(this)
         chatGptAuth = ChatGptAuth(prefs)
+        skydiveAuth = SkydiveAuth(prefs)
         showingSettings = savedInstanceState?.getBoolean(STATE_SHOWING_SETTINGS, false) ?: false
 
         val isRtl = Strings.isRtl(prefs.appLanguage)
@@ -565,6 +567,7 @@ class MainActivity : Activity() {
         })
 
         val providerTitle = when (prefs.provider) {
+            "skydive" -> "Skydive"
             "gemini_live" -> "Gemini Live"
             "openai_realtime" -> "OpenAI Realtime"
             "openrouter" -> "OpenRouter"
@@ -730,7 +733,15 @@ class MainActivity : Activity() {
                         startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://aistudio.google.com/apikey")))
                     }, lp(top = 6))
                 } else {
-                    addView(setupLink(getString(R.string.link_use_free_gemini_key)) { showKeyEntry = true; refresh() }, lp(top = 6))
+                    addView(setupLink(getString(R.string.link_use_skydive)) {
+                        scope.launch {
+                            Toast.makeText(this@MainActivity, getString(R.string.skydive_opening), Toast.LENGTH_SHORT).show()
+                            runCatching { skydiveAuth.signIn(this@MainActivity) }
+                                .onSuccess { prefs.provider = "skydive"; refresh() }
+                                .onFailure { Toast.makeText(this@MainActivity, it.message, Toast.LENGTH_LONG).show() }
+                        }
+                    }, lp(top = 6))
+                    addView(setupLink(getString(R.string.link_use_free_gemini_key)) { showKeyEntry = true; refresh() }, lp(top = 4))
                 }
             }
             SetupStep.ACCESS -> {
@@ -850,6 +861,7 @@ class MainActivity : Activity() {
     private fun renderQuickModelStrip() {
         quickModelStrip.removeAllViews()
         val items = listOf(
+            "skydive" to "Skydive",
             "gemini_live" to "Gemini Live",
             "openai_realtime" to "OpenAI Realtime",
             "openrouter" to "OpenRouter",
@@ -869,7 +881,7 @@ class MainActivity : Activity() {
                 background = rounded(if (active) accentBlue else bgCard, 20f, if (active) accentBlue else strokeSubtle)
                 setOnClickListener {
                     prefs.provider = id
-                    if ((id == "gemini_live" || id == "openai_realtime") && prefs.micMode == "smart") {
+                    if ((id == "skydive" || id == "gemini_live" || id == "openai_realtime") && prefs.micMode == "smart") {
                         prefs.micMode = "live"
                     }
                     AgentService.instance?.applySettings()
@@ -884,6 +896,7 @@ class MainActivity : Activity() {
     private fun renderProviders() {
         providerChips.removeAllViews()
         val items = listOf(
+            Triple("skydive", "Skydive", getString(if (prefs.skydiveSignedIn) R.string.provider_tag_connected else R.string.provider_tag_skydive_webrtc)),
             Triple("gemini_live", "Gemini Live", getString(R.string.provider_tag_free_voice_vision)),
             Triple("openai_realtime", "OpenAI Realtime", getString(if (prefs.openaiKey != null) R.string.provider_tag_voice_vision else R.string.provider_tag_api_key)),
             Triple("openrouter", "OpenRouter", getString(if (prefs.openrouterKey != null) R.string.provider_tag_ready else R.string.provider_tag_100_models)),
@@ -935,6 +948,34 @@ class MainActivity : Activity() {
         providerConfig.removeAllViews()
         providerConfig.addView(divider(), lp(bottom = 10))
         when (prefs.provider) {
+            "skydive" -> {
+                val btnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                val signBtn = pillButton(
+                    getString(if (prefs.skydiveSignedIn) R.string.skydive_reconnect else R.string.skydive_sign_in),
+                    accentGreen,
+                ) {
+                    scope.launch {
+                        Toast.makeText(this@MainActivity, getString(R.string.skydive_opening), Toast.LENGTH_SHORT).show()
+                        runCatching { skydiveAuth.signIn(this@MainActivity) }
+                            .onSuccess {
+                                Toast.makeText(this@MainActivity, getString(R.string.skydive_signed_in), Toast.LENGTH_SHORT).show()
+                                AgentService.instance?.applySettings()
+                                refresh()
+                            }
+                            .onFailure { Toast.makeText(this@MainActivity, it.message, Toast.LENGTH_LONG).show() }
+                    }
+                }
+                btnRow.addView(signBtn, LinearLayout.LayoutParams(0, -2, 1f))
+                if (prefs.skydiveSignedIn) {
+                    btnRow.addView(pillButton(getString(R.string.btn_sign_out), accentRed) {
+                        skydiveAuth.signOut()
+                        AgentService.instance?.applySettings()
+                        refresh()
+                    }, LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(8f) })
+                }
+                providerConfig.addView(btnRow, lp(bottom = 8))
+                providerConfig.addView(mutedText(getString(R.string.skydive_note)))
+            }
             "openai_realtime" -> {
                 val models = listOf("gpt-realtime-2.1", "gpt-realtime-2.1-mini", "gpt-realtime-2")
                 val bar = segmentedContainer()
@@ -1021,6 +1062,11 @@ class MainActivity : Activity() {
                 providerConfig.addView(btn, lp(bottom = 8))
                 addChatGptModelPickers()
                 addThinkingPicker()
+                providerConfig.addView(mutedText(getString(R.string.skydive_desktop)).apply {
+                    setOnClickListener {
+                        startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://help.openai.com/en/articles/20001745-using-skydive-on-mac-and-windows")))
+                    }
+                })
             }
             "gemini_live", "gemini_flash" -> {
                 if (prefs.provider == "gemini_live") {
@@ -1034,6 +1080,16 @@ class MainActivity : Activity() {
                         })
                     }
                     providerConfig.addView(bar, lp(bottom = 6))
+                    providerConfig.addView(mutedText(getString(R.string.live_reasoning)))
+                    val reasoning = segmentedContainer()
+                    listOf("MINIMAL" to R.string.live_minimal, "LOW" to R.string.live_low, "MEDIUM" to R.string.live_medium).forEach { (level, label) ->
+                        reasoning.addView(segmentBtn(getString(label), prefs.geminiLiveReasoning == level) {
+                            prefs.geminiLiveReasoning = level
+                            AgentService.instance?.applySettings()
+                            renderProviders()
+                        })
+                    }
+                    providerConfig.addView(reasoning, lp(bottom = 6))
                     providerConfig.addView(mutedText(getString(when (prefs.geminiLiveModel) {
                         "gemini-live-1" -> R.string.gemini_live_model_1_desc
                         "gemini-4-live" -> R.string.gemini_live_model_4_desc
@@ -1074,7 +1130,7 @@ class MainActivity : Activity() {
             }
         }
         // Global Automatic Backup Failover selector (for all turn-based providers)
-        if (prefs.provider != "gemini_live" && prefs.provider != "openai_realtime") {
+        if (prefs.provider != "skydive" && prefs.provider != "gemini_live" && prefs.provider != "openai_realtime") {
             addBackupProviderPicker()
         }
     }

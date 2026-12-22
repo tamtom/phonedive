@@ -24,6 +24,7 @@ export RUSTUP_TOOLCHAIN=1.95.0
 rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
 rustup target add --toolchain "$RUSTUP_TOOLCHAIN" aarch64-apple-ios aarch64-apple-ios-sim
 bash Scripts/build-native.sh
+bash Scripts/prepare-webrtc.sh
 xcodegen generate --spec project.yml
 open PhoneDive.xcodeproj
 ```

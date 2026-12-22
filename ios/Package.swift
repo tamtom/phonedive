@@ -25,12 +25,14 @@ let package = Package(
                 "PairingSheet.swift", "PhoneController.swift", "PhoneDiveAgent.swift",
                 "PhoneDiveApp.swift", "PhoneDiveBridge.h", "PhoneDivePrefs.swift",
                 "Planners.swift", "Prompt.swift", "ReplyInbox.swift",
+                "SharedDisplay.swift", "SkydiveAuth.swift", "SkydiveCapture.swift", "SkydiveClient.swift",
+                "SkydiveSoloAudio.h", "SkydiveSoloAudio.m",
                 "VisionEngine.swift", "VoiceIO.swift"
             ],
             sources: [
                 "Commands.swift", "Words.swift", "AppCatalog.swift", "ModelPrompts.swift", "ConversationMemory.swift",
                 "OpenRouter.swift", "Failover.swift", "LoopbackDiscovery.swift", "DiagnosticsReport.swift",
-                "UITree.swift"
+                "UITree.swift", "SessionNotices.swift", "SkydiveProtocol.swift"
             ]
         ),
         .testTarget(name: "CellUseTests", dependencies: ["CellUse"]),

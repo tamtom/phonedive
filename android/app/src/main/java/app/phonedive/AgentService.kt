@@ -44,9 +44,30 @@ class AgentService : AccessibilityService(), Voice.Listener {
 
     @Volatile var lastEventAt = 0L
     @Volatile var windowSerial = 0
+    @Volatile var contentSerial = 0
     @Volatile var ownTouchUntil = 0L
+    @Volatile var micHealthy = true
+    @Volatile var voiceSessionActive = false
+    private var treeRefreshJob: kotlinx.coroutines.Job? = null
     var sessionOn = false
         private set
+
+    fun checkExecutionHealth(voiceRequired: Boolean = voiceSessionActive): ExecutionHealthVerdict =
+        ExecutionHealthGate.check(
+            screenReady = instance != null && rootInActiveWindow != null,
+            inputReady = instance != null && sessionOn,
+            voiceRequired = voiceRequired,
+            micHealthy = micHealthy,
+        )
+
+    private fun scheduleBackgroundTreeRefresh() {
+        if (!sessionOn || !::screen.isInitialized) return
+        treeRefreshJob?.cancel()
+        treeRefreshJob = scope.launch(Dispatchers.Default) {
+            delay(90)
+            screen.refreshCacheInBackground()
+        }
+    }
 
     // Volume-Down Walkie-Talkie PTT & Double-Tap Emergency Stop state.
     private var volDownAt = 0L
@@ -137,7 +158,12 @@ class AgentService : AccessibilityService(), Voice.Listener {
             AccessibilityEvent.TYPE_TOUCH_INTERACTION_START -> agent.userTouched()
             AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> {
                 windowSerial++
-                if (sessionOn) agent.onScreenMutated()
+                contentSerial++
+                if (::screen.isInitialized) screen.invalidateCache()
+                if (sessionOn) {
+                    agent.onScreenMutated()
+                    scheduleBackgroundTreeRefresh()
+                }
                 if (memory.isRecording && pkg.isNotEmpty()) {
                     val label = runCatching {
                         packageManager.getApplicationLabel(packageManager.getApplicationInfo(pkg, 0)).toString()
@@ -146,7 +172,11 @@ class AgentService : AccessibilityService(), Voice.Listener {
                 }
             }
             AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> {
-                if (sessionOn) agent.onScreenMutated()
+                contentSerial++
+                if (sessionOn) {
+                    agent.onScreenMutated()
+                    scheduleBackgroundTreeRefresh()
+                }
             }
             AccessibilityEvent.TYPE_VIEW_CLICKED -> {
                 if (memory.isRecording) {
@@ -208,7 +238,8 @@ class AgentService : AccessibilityService(), Voice.Listener {
             TileService.requestListeningState(this, ComponentName(this, StartTile::class.java))
             L.i(TAG, "session started (provider=${prefs.provider}, micMode=${prefs.micMode})")
         }
-        if ((prefs.provider == "gemini_live" && !prefs.geminiKey.isNullOrBlank()) ||
+        if ((prefs.provider == "skydive" && prefs.skydiveSignedIn) ||
+            (prefs.provider == "gemini_live" && !prefs.geminiKey.isNullOrBlank()) ||
             (prefs.provider == "openai_realtime" && !prefs.openaiKey.isNullOrBlank())) {
             if (agent.startLiveIfSelected()) {
                 if (listenNow) agent.liveClient?.setMicActive(true)

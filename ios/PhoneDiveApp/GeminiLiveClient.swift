@@ -32,6 +32,7 @@ final class GeminiLiveClient: LiveSessionClient {
 
     private var ws: URLSessionWebSocketTask?
     private var sockID = 0
+    private var intentRevision = 0
     private var setupReady = false
     private var closed = false
     private var pendingMessages: [String] = []
@@ -55,6 +56,7 @@ final class GeminiLiveClient: LiveSessionClient {
     private var toolsRunning = 0
     private var lastActivityAt = Date()
     private var lastKeepAliveAt = Date()
+    private var trailingFrame: Task<Void, Never>?
     private var lastFrameAt = Date.distantPast
     private var lastViewportHash: UInt64 = 0
 
@@ -69,6 +71,9 @@ final class GeminiLiveClient: LiveSessionClient {
     private var agentTurn = ""
     private var turnEnded = true
     private var actionMode = false
+    private var quietAudio = Data()
+    private var micHealthy = true
+    private var queuedFollowUps: [String] = []
     private var freshUtterance = false
     private var awaitingConfirm = false
     private var confirmShownAt = Date.distantPast
@@ -110,10 +115,12 @@ final class GeminiLiveClient: LiveSessionClient {
                 let granted = await AVAudioApplication.requestRecordPermission()
                 guard granted else {
                     self.micStreaming = false
+                    self.micHealthy = false
                     self.onError?(L10n.t("error.mic_denied"))
                     return
                 }
                 guard self.micStreaming, !self.closed else { return }
+                self.micHealthy = true
                 self.startAudioEngine()
             }
         } else {
@@ -126,12 +133,29 @@ final class GeminiLiveClient: LiveSessionClient {
     }
 
     func sendText(_ text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if toolsRunning > 0 || modelBusy {
+            let routed = BusyRequest.route(trimmed, queueByDefault: prefs.busyMode == .queue)
+            if routed.queue {
+                queuedFollowUps.append(routed.text)
+                onLog?("live: queued follow-up (\(queuedFollowUps.count)): \"\(routed.text.prefix(120))\"")
+                return
+            }
+            controller.cancelInFlightInput()
+        }
+        sendTextImmediate(trimmed)
+    }
+
+    private func sendTextImmediate(_ text: String) {
+        intentRevision &+= 1
         onLog?("live: typed: \"\(text.prefix(200))\"")
         recorder.begin()
         recorder.heard(text)
         loopGuard.reset()
         queuedToolCalls.removeAll()
         lastSettledObservation = nil
+        quietAudio.removeAll()
         stopPlayback()
         ensureConnected()
         lastActivityAt = Date()
@@ -179,11 +203,6 @@ final class GeminiLiveClient: LiveSessionClient {
         onLog?("live: user said: \"\(said)\"")
     }
 
-    /// Text elements in the content area: not the status bar, the search bar or the tab bar.
-    private static func contentCount(_ obs: ScreenObservation) -> Int {
-        obs.elements.filter { $0.gridY > 150 && $0.gridY < 900 }.count
-    }
-
     /// Splits a batch into commands at new lines, and at `|` or `;` outside quotes.
     /// Models often write `back | tap 951 525` on one line.
     static func splitCommands(_ raw: String) -> [String] {
@@ -210,8 +229,20 @@ final class GeminiLiveClient: LiveSessionClient {
         guard toolsRunning == 0 && !isProcessingToolQueue else { return }
         guard force || micStreaming || modelBusy else { return }
         let now = Date()
-        if !force && now.timeIntervalSince(lastFrameAt) < 1.0 { return }
-        guard let frame = controller.latestFrame else { return }
+        let remaining = 1.0 - now.timeIntervalSince(lastFrameAt)
+        if !force && remaining > 0 {
+            // A shared display can go idle immediately after the last change in a burst.
+            if controller.sharingDisplay && trailingFrame == nil {
+                trailingFrame = Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .seconds(remaining))
+                    guard let self, !Task.isCancelled else { return }
+                    self.trailingFrame = nil
+                    self.pushScreenIfChanged(force: false)
+                }
+            }
+            return
+        }
+        guard controller.isReady, let frame = controller.latestFrame else { return }
         lastFrameAt = now
         let cgImage = frame.image
         let prevHash = lastViewportHash
@@ -221,7 +252,7 @@ final class GeminiLiveClient: LiveSessionClient {
             guard let encoded = VisionEngine.encodeLiveFrame(cgImage: cgImage, maxDim: 768, quality: 0.75) else { return }
             await MainActor.run {
                 guard let self, self.setupReady, !self.closed else { return }
-                guard self.toolsRunning == 0 && !self.isProcessingToolQueue else { return }
+                guard self.controller.isReady, self.lastFrameAt == now, self.toolsRunning == 0 && !self.isProcessingToolQueue else { return }
                 if sampleHash != 0 { self.lastViewportHash = sampleHash }
                 DiagnosticsLog.shared.traceFrame(base64: encoded.base64, tag: "idle")
                 self.sendJSON([
@@ -235,11 +266,13 @@ final class GeminiLiveClient: LiveSessionClient {
 
     /// Strictly causal frame delivery: encodes 768px Q75 masked JPEG and awaits WebSocket send completion
     /// BEFORE returning, guaranteeing `t_ws_frame_sent < t_tool_resp_sent`.
-    private func pushScreenNow(cgImage: CGImage, visualHash: UInt64?) async -> (encodeMs: Int, wsMs: Int, bytes: Int) {
+    private func pushScreenNow(cgImage: CGImage, visualHash: UInt64?, observation: ScreenObservation? = nil) async -> (encodeMs: Int, wsMs: Int, bytes: Int) {
+        let socket = sockID
+        let marks = prefs.setOfMarks ? Array((observation?.elements ?? []).prefix(75)) : []
         let encoded = await Task.detached(priority: .userInitiated) {
-            VisionEngine.encodeLiveFrame(cgImage: cgImage, maxDim: 768, quality: 0.75)
+            VisionEngine.encodeLiveFrame(cgImage: cgImage, maxDim: marks.isEmpty ? 768 : 960, marks: marks)
         }.value
-        guard let encoded else { return (0, 0, 0) }
+        guard let encoded, socket == sockID, !closed, controller.isReady else { return (0, 0, 0) }
         lastFrameAt = Date()
         if let visualHash, visualHash != 0 {
             lastViewportHash = visualHash
@@ -320,12 +353,17 @@ final class GeminiLiveClient: LiveSessionClient {
 
     private func disconnect() {
         sockID += 1
+        trailingFrame?.cancel()
+        trailingFrame = nil
+        lastViewportHash = 0
+        lastFrameAt = .distantPast
         setupReady = false
         userSpeaking = false
         modelBusy = false
         pendingMessages.removeAll()
         queuedToolCalls.removeAll()
         lastSettledObservation = nil
+        quietAudio.removeAll()
         cancelledToolCallIDs.removeAll()
         activeToolCallID = nil
         receiveTask?.cancel(); receiveTask = nil
@@ -339,7 +377,7 @@ final class GeminiLiveClient: LiveSessionClient {
         let box = TimeoutBox<T>()
         let task = Task { @MainActor in box.value = await work() }
         let deadline = ContinuousClock.now.advanced(by: .seconds(seconds))
-        while box.value == nil && ContinuousClock.now < deadline {
+        while box.value == nil && !Task.isCancelled && ContinuousClock.now < deadline {
             try? await Task.sleep(for: .milliseconds(50))
         }
         if let value = box.value { return value }
@@ -392,7 +430,11 @@ final class GeminiLiveClient: LiveSessionClient {
         }
     }
 
+    private var reasoning = "MINIMAL"
+
     private func buildSetupFrame() -> String {
+        reasoning = LiveReasoning.level(model: prefs.geminiLiveModel, preference: prefs.geminiLiveReasoning)
+        let behavior = reasoning == "MINIMAL" ? "BLOCKING" : "NON_BLOCKING"
         let memory = conversationContext?() ?? ""
         let sys = LivePrompt.systemInstruction(for: .geminiLive, quietAfterActions: prefs.quietAfterActions, languageMode: prefs.languageMode)
             + (memory.isEmpty ? "" : "\n\n" + memory)
@@ -402,13 +444,13 @@ final class GeminiLiveClient: LiveSessionClient {
                 [
                     "name": "read_screen",
                     "description": LivePrompt.readScreenDescription,
-                    "behavior": "BLOCKING",
+                    "behavior": behavior,
                     "parameters": ["type": "OBJECT", "properties": [:]]
                 ],
                 [
                     "name": "list_apps",
                     "description": LivePrompt.listAppsDescription,
-                    "behavior": "BLOCKING",
+                    "behavior": behavior,
                     "parameters": [
                         "type": "OBJECT",
                         "properties": [
@@ -419,13 +461,13 @@ final class GeminiLiveClient: LiveSessionClient {
                 [
                     "name": "device_info",
                     "description": LivePrompt.deviceInfoDescription,
-                    "behavior": "BLOCKING",
+                    "behavior": behavior,
                     "parameters": ["type": "OBJECT", "properties": [:]]
                 ],
                 [
                     "name": "run_commands",
                     "description": LivePrompt.runCommandsDescription,
-                    "behavior": "BLOCKING",
+                    "behavior": behavior,
                     "parameters": [
                         "type": "OBJECT",
                         "properties": [
@@ -437,7 +479,7 @@ final class GeminiLiveClient: LiveSessionClient {
                 [
                     "name": "phone_brain",
                     "description": LivePrompt.phoneBrainDescription,
-                    "behavior": "BLOCKING",
+                    "behavior": behavior,
                     "parameters": [
                         "type": "OBJECT",
                         "properties": [
@@ -459,6 +501,7 @@ final class GeminiLiveClient: LiveSessionClient {
                 "model": "models/\(prefs.geminiLiveModel)",
                 "generationConfig": [
                     "responseModalities": ["AUDIO"],
+                    "thinkingConfig": ["thinkingLevel": reasoning],
                     "speechConfig": [
                         "voiceConfig": [
                             "prebuiltVoiceConfig": ["voiceName": prefs.geminiVoice]
@@ -472,7 +515,7 @@ final class GeminiLiveClient: LiveSessionClient {
                         "disabled": false,
                         "endOfSpeechSensitivity": "END_SENSITIVITY_LOW",
                         "prefixPaddingMs": 300,
-                        "silenceDurationMs": max(800, min(1800, prefs.pauseMs))
+                        "silenceDurationMs": max(400, min(1800, prefs.pauseMs))
                     ],
                     "activityHandling": "START_OF_ACTIVITY_INTERRUPTS"
                 ],
@@ -573,6 +616,12 @@ final class GeminiLiveClient: LiveSessionClient {
                 userSpeaking = true
                 userSpeakingSince = now
                 freshUtterance = !awaitingConfirm
+                if !awaitingConfirm && (toolsRunning > 0 || !queuedToolCalls.isEmpty) {
+                    intentRevision &+= 1
+                    queuedToolCalls.removeAll()
+                    controller.cancelInFlightInput()
+                    stopPlayback()
+                }
                 if awaitingConfirm && now.timeIntervalSince(confirmShownAt) > 0.5 {
                     confirmHeardStart = true
                     userTurn = ""
@@ -621,12 +670,21 @@ final class GeminiLiveClient: LiveSessionClient {
         }
 
         guard let sc = msg["serverContent"] as? [String: Any] else { return }
-        if (sc["interrupted"] as? Bool) == true { stopPlayback() }
+        if (sc["interrupted"] as? Bool) == true {
+            stopPlayback()
+            quietAudio.removeAll()
+            if !awaitingConfirm {
+                intentRevision &+= 1
+                queuedToolCalls.removeAll()
+                controller.cancelInFlightInput()
+                agentTurn = ""
+            }
+        }
 
         if let inp = sc["inputTranscription"] as? [String: Any],
            let piece = inp["text"] as? String, !piece.isEmpty {
             lastActivityAt = now
-            if freshUtterance { freshUtterance = false; actionMode = false }
+            if freshUtterance { freshUtterance = false; actionMode = false; quietAudio.removeAll() }
             if turnEnded || userTurn.isEmpty {
                 userTurn = ""
                 userTurnLogged = false
@@ -655,8 +713,7 @@ final class GeminiLiveClient: LiveSessionClient {
             }
         }
 
-        if !actionMode,
-           let modelTurn = sc["modelTurn"] as? [String: Any],
+        if let modelTurn = sc["modelTurn"] as? [String: Any],
            let parts = modelTurn["parts"] as? [[String: Any]] {
             modelBusy = true
             lastActivityAt = now
@@ -665,29 +722,44 @@ final class GeminiLiveClient: LiveSessionClient {
                    let mime = inline["mimeType"] as? String, mime.hasPrefix("audio/pcm"),
                    let b64 = inline["data"] as? String,
                    let pcm = Data(base64Encoded: b64) {
-                    playPCM24k(pcm)
+                    if !actionMode { playPCM24k(pcm) }
+                    else if quietAudio.count + pcm.count <= 480_000 { quietAudio.append(pcm) }
                 }
             }
         }
 
-        if (sc["turnComplete"] as? Bool) == true {
+        let status = sc["interactionStatus"] as? String
+        let utteranceEnded = sc["turnComplete"] as? Bool == true
+        if status == "IN_PROGRESS" { modelBusy = true; lastActivityAt = now }
+        let finished = LiveReasoning.finished(level: reasoning, status: status, turnComplete: utteranceEnded)
+        if utteranceEnded || finished {
             logUserTurnOnce()
-            modelBusy = false
             lastActivityAt = now
-            turnEnded = true
             let said = agentTurn.trimmingCharacters(in: .whitespacesAndNewlines)
             if !said.isEmpty {
-                let isQuestion = actionMode && (said.hasSuffix("?") || said.hasSuffix("؟"))
-                let tag = !actionMode ? "spoken" : (isQuestion ? "muted, question" : "muted after action")
+                let isQuestion = actionMode && LiveQuestionDetector.isClarifyingQuestion(said)
+                let tag = !actionMode ? "spoken" : (isQuestion ? "clarification" : "muted after action")
                 onLog?("live: model (\(tag)): \"\(said.prefix(200))\"")
-                if isQuestion { onAgentTranscript?(said) }
+                if isQuestion {
+                    onAgentTranscript?(said)
+                    if !quietAudio.isEmpty { playPCM24k(quietAudio) }
+                }
                 if !actionMode || isQuestion { recorder.answered(said) }
             }
+            quietAudio.removeAll()
+            agentTurn = ""
+            guard finished else { return }
+            turnEnded = true
+            modelBusy = false
             recordTurn()
             if lastPromptTokens > 0 { onLog?("live: input tokens of this turn: \(lastPromptTokens)") }
-            agentTurn = ""
             if toolsRunning == 0 && !awaitingConfirm {
-                onPhase?(micStreaming ? .listening : .idle, micStreaming ? L10n.t("status.listening") : L10n.t("status.ready"))
+                if !queuedFollowUps.isEmpty {
+                    let nextReq = queuedFollowUps.removeFirst()
+                    sendTextImmediate(nextReq)
+                } else {
+                    onPhase?(micStreaming ? .listening : .idle, micStreaming ? L10n.t("status.listening") : L10n.t("status.ready"))
+                }
             }
         }
     }
@@ -723,8 +795,8 @@ final class GeminiLiveClient: LiveSessionClient {
         guard let calls = tc["functionCalls"] as? [[String: Any]] else { return false }
         for c in calls where (c["name"] as? String) == "run_commands" {
             let cmds = (c["args"] as? [String: Any])?["commands"] as? String ?? ""
-            for line in cmds.split(separator: "\n") {
-                if let parsed = Grammar.parse(String(line)), !Self.markVerbs.contains(parsed.verb) {
+            for line in Self.splitCommands(cmds) {
+                if let parsed = Grammar.parse(line), !Self.markVerbs.contains(parsed.verb) {
                     return true
                 }
             }
@@ -759,7 +831,9 @@ final class GeminiLiveClient: LiveSessionClient {
                   let calls = item.tc["functionCalls"] as? [[String: Any]] else { continue }
             toolsRunning += 1
             var responses: [[String: Any]] = []
+            let revision = intentRevision
             for c in calls {
+                guard revision == intentRevision, item.sock == sockID, !closed else { break }
                 let id = c["id"] as? String ?? ""
                 let name = c["name"] as? String ?? ""
                 let args = c["args"] as? [String: Any] ?? [:]
@@ -784,7 +858,7 @@ final class GeminiLiveClient: LiveSessionClient {
                             await self.controller.observe(frame: frame, includeImage: false, annotateSoM: false)
                         })
                         let ocrMs = Int(round((CFAbsoluteTimeGetCurrent() - tOcr) * 1000.0))
-                        let push = await pushScreenNow(cgImage: frame.image, visualHash: hash)
+                        let push = await pushScreenNow(cgImage: frame.image, visualHash: hash, observation: obs)
                         if let obs {
                             screenSeq += 1
                             lastSettledObservation = (hash ?? 0, obs, screenSeq)
@@ -810,7 +884,6 @@ final class GeminiLiveClient: LiveSessionClient {
                     resultText = await Self.withTimeout(45, "Timed out: the phone did not finish this command in 45 s. Read the screen and decide the next step.") {
                         await self.runLiveCommands(args["commands"] as? String ?? "", callID: id)
                     }
-                    recorder.did(args["commands"] as? String ?? "")
                     recordTurn()
                 default:
                     resultText = "Unknown tool \(name)"
@@ -829,7 +902,7 @@ final class GeminiLiveClient: LiveSessionClient {
             }
             toolsRunning -= 1
             lastActivityAt = Date()
-            if item.sock == sockID && !responses.isEmpty {
+            if revision == intentRevision && item.sock == sockID && !responses.isEmpty {
                 _ = await sendJSONAwait(["toolResponse": ["functionResponses": responses]])
             }
         }
@@ -855,24 +928,34 @@ final class GeminiLiveClient: LiveSessionClient {
     }
 
     private func staleRefReason(for cmd: Cmd, liveObs: ScreenObservation?, liveHash: UInt64) -> String? {
+        if ["tap","long","double","swipe","drag"].contains(cmd.verb), !cmd.nums.isEmpty,
+           (lastViewportHash == 0 || liveHash != lastViewportHash) {
+            return "the displayed image changed before the gesture"
+        }
         let refs = [cmd.ref, cmd.ref2].compactMap { $0 }
         guard !refs.isEmpty else { return nil }
-        guard let cached = lastSettledObservation else {
-            return "no screen element table was read yet (refused #\(refs[0]))"
+        guard let cached = lastSettledObservation, let liveObs,
+              refs.allSatisfy({ liveObs.sameTarget($0, as: cached.obs) }) else {
+            return "missing or changed target #\(refs[0])"
         }
-        if liveHash != 0 && cached.hash == liveHash { return nil }
-        if let liveObs {
-            let allStillMatch = refs.allSatisfy { r in
-                guard let a = cached.obs.element(r), let b = liveObs.element(r) else { return false }
-                return Words.norm(a.label) == Words.norm(b.label)
-                    && hypot(Double(a.gridX - b.gridX), Double(a.gridY - b.gridY)) <= 45.0
-            }
-            if allStillMatch { return nil }
-        }
-        return "screen changed since Screen #\(cached.screenID); element #\(refs[0]) is stale"
+        return nil
     }
 
     private func runLiveCommands(_ raw: String, callID: String = "") async -> String {
+        let revision = intentRevision
+        let socket = sockID
+        func interrupted() -> Bool {
+            Task.isCancelled || closed || revision != intentRevision || socket != sockID || cancelledToolCallIDs.contains(callID)
+        }
+        let initialHealth = ExecutionHealthGate.check(
+            screenReady: controller.isReady,
+            inputReady: controller.inputReady,
+            voiceRequired: micStreaming,
+            micHealthy: micHealthy
+        )
+        if case .paused(let reason) = initialHealth {
+            return "Actions paused (\(reason)). No commands ran."
+        }
         let tTotal0 = CFAbsoluteTimeGetCurrent()
         let lines = Self.splitCommands(raw)
         var parsedCmds: [Cmd] = []
@@ -884,7 +967,7 @@ final class GeminiLiveClient: LiveSessionClient {
                 parseErrors.append("\(line) -> NOT RUN: this is not a valid command.")
             }
         }
-        guard !parsedCmds.isEmpty else {
+        guard !parsedCmds.isEmpty, parseErrors.isEmpty else {
             return "Nothing ran: no valid command.\n\(parseErrors.joined(separator: "\n"))\n"
                 + "Use the command grammar, for example: open \"YouTube\", tap #3, type \"lofi\", back, home."
         }
@@ -910,7 +993,7 @@ final class GeminiLiveClient: LiveSessionClient {
                 let ocrMs = Int(round((CFAbsoluteTimeGetCurrent() - tOcr) * 1000.0))
                 let totalMs = Int(round((CFAbsoluteTimeGetCurrent() - tTotal0) * 1000.0))
                 onLog?("BENCH: cmd=\"\(shortCmd)\" hid_ms=0 settle_ms=0 first_delta_ms=- reason=noVisualChange frames=0 ocr_ms=\(ocrMs) enc_ms=\(pushStats.encodeMs) ws_ms=\(pushStats.wsMs) total_ms=\(totalMs) kb=\(String(format: "%.1f", Double(pushStats.bytes) / 1024.0)) changed=false guard=stagnant_pre(\(repeats))")
-                return "NO-OP BLOCKED: This exact command already ran \(repeats) times on this unchanged screen with no visual effect. Do NOT repeat it. Look at the live screen below and try a different element, coordinate, or stop if done.\n\(liveObs?.describe().prefix(2200) ?? "")"
+                return "NO-OP BLOCKED: This exact command already ran \(repeats) times on this unchanged screen with no visual effect. Do NOT repeat it. Look at the live screen below and try a different element, coordinate, or stop if done.\n\(liveObs?.describe() ?? "")"
             }
         }
 
@@ -930,7 +1013,7 @@ final class GeminiLiveClient: LiveSessionClient {
         }
 
         // Reject stale `#N` actions when the screen changed since the last OCR table sent to the model.
-        if let first = parsedCmds.first, let reason = staleRefReason(for: first, liveObs: beforeObs, liveHash: beforeHash) {
+        if let reason = parsedCmds.lazy.compactMap({ self.staleRefReason(for: $0, liveObs: beforeObs, liveHash: beforeHash) }).first {
             if let frame = beforeFrame {
                 _ = await pushScreenNow(cgImage: frame.image, visualHash: beforeHash)
             }
@@ -938,7 +1021,7 @@ final class GeminiLiveClient: LiveSessionClient {
                 screenSeq += 1
                 lastSettledObservation = (beforeHash, beforeObs, screenSeq)
             }
-            return "STALE SCREEN: \(reason). Nothing ran. Use the fresh [Screen #\(screenSeq)] table below:\n\(beforeObs?.describe().prefix(2200) ?? "")"
+            return "STALE SCREEN: \(reason). Nothing ran. Use the fresh [Screen #\(screenSeq)] table below:\n\(beforeObs?.describe() ?? "")"
         }
 
         var logs = parseErrors
@@ -948,8 +1031,15 @@ final class GeminiLiveClient: LiveSessionClient {
         var currentObs = beforeObs
 
         for (idx, cmd) in parsedCmds.enumerated() {
-            if !callID.isEmpty && cancelledToolCallIDs.contains(callID) {
-                logs.append("stopped: cancelled by user interruption")
+            guard !interrupted() else { logs.append("stopped: interrupted"); break }
+            let stepHealth = ExecutionHealthGate.check(
+                screenReady: controller.isReady,
+                inputReady: controller.inputReady,
+                voiceRequired: micStreaming,
+                micHealthy: micHealthy
+            )
+            if case .paused(let reason) = stepHealth {
+                logs.append("paused before \(cmd.raw): \(reason)")
                 break
             }
             if let risk = SafetyGuard.risk(for: cmd, observation: currentObs) {
@@ -959,32 +1049,33 @@ final class GeminiLiveClient: LiveSessionClient {
                     break
                 }
             }
+            guard !interrupted() else { logs.append("stopped: interrupted"); break }
+            if idx == 0, ["tap","long","double","swipe","drag"].contains(cmd.verb),
+               controller.currentViewportSample()?.visualHash != beforeHash {
+                logs.append("STALE SCREEN: the target changed before dispatch. Nothing ran.")
+                break
+            }
             onStep?(cmd.raw)
-            let stepBeforeSample = idx > 0 ? controller.currentViewportSample() : beforeSample
             let out = await controller.execute(cmd, observation: currentObs)
             logs.append("\(cmd.raw) -> \(out.note)")
+            guard out.ok, !interrupted() else { break }
+            recorder.did(cmd.raw)
             if cmd.mutating {
                 changedScreen = true
                 dominantAction = Self.mergeActionKind(dominantAction, Self.actionKind(for: cmd))
             }
-            // Multi-line batch pacing: after any screen-changing step, wait for visual settle and refresh OCR;
-            // stop the batch immediately if the next command relies on stale `#N` element IDs!
-            if idx + 1 < parsedCmds.count && out.ok {
-                let nextCmd = parsedCmds[idx + 1]
-                if cmd.screenChanging {
-                    let midSettle = await controller.waitUntilSettled(before: stepBeforeSample, action: Self.actionKind(for: cmd))
-                    if let midSettle {
-                        currentObs = await controller.observe(frame: midSettle.frame, includeImage: false, annotateSoM: false)
-                        if midSettle.didChange && (nextCmd.ref != nil || nextCmd.ref2 != nil) {
-                            logs.append("stopped batch before \(nextCmd.raw): screen changed after \(cmd.raw), so old #N IDs are stale")
-                            break
-                        }
-                    }
-                } else if cmd.verb == "tap" && nextCmd.verb == "tap" {
-                    try? await Task.sleep(for: .milliseconds(80))
+            if idx + 1 < parsedCmds.count && (cmd.screenChanging || cmd.isDrawing) {
+                let next = parsedCmds[idx + 1]
+                if let obs = currentObs, let checked = await controller.nextBatchObservation(after: cmd, next: next, on: obs) {
+                    currentObs = checked
+                    continue
                 }
+                // Navigation invalidates all remaining references and visual coordinates.
+                logs.append("stopped before \(next.raw): inspect the updated screen and continue")
+                break
             }
         }
+        if interrupted() { return "Interrupted. Check the current screen before continuing." }
         let hidMs = Int(round((CFAbsoluteTimeGetCurrent() - tHid0) * 1000.0))
 
         // Event-driven pixel settle (zero hardcoded delays, zero OCR polling loop).
@@ -995,7 +1086,8 @@ final class GeminiLiveClient: LiveSessionClient {
             settleResult = nil
         }
 
-        var finalFrame = settleResult?.frame ?? controller.latestFrame
+        guard !interrupted(), controller.isReady else { return "Control interrupted. Read the screen again." }
+        let finalFrame = settleResult?.frame ?? controller.latestFrame
         let afterSample = settleResult?.sample ?? finalFrame.flatMap { ViewportSample.from($0.image) }
         let afterHash = afterSample?.visualHash ?? beforeHash
         let didChange = settleResult?.didChange ?? (afterHash != beforeHash)
@@ -1008,29 +1100,31 @@ final class GeminiLiveClient: LiveSessionClient {
         } else {
             afterObs = nil
         }
-        // A screen that loads from the network (App Store results, a web page) is still empty when the
-        // pixels settle. Wait for its content, so the model does not act on a blank screen.
-        if didChange, let obs = afterObs, Self.contentCount(obs) < 3 {
-            let deadline = ContinuousClock.now.advanced(by: .seconds(4))
-            var waitedMs = 0
-            while ContinuousClock.now < deadline {
-                try? await Task.sleep(for: .milliseconds(250))
-                waitedMs += 250
-                guard let frame = controller.latestFrame else { continue }
-                let next = await controller.observe(frame: frame, includeImage: false, annotateSoM: false)
-                if Self.contentCount(next) >= 3 {
-                    finalFrame = frame
-                    afterObs = next
-                    break
+        // Outcome verification & 1-shot safe missed-tap recovery (Action #14).
+        if parsedCmds.count == 1, let singleCmd = parsedCmds.first, singleCmd.verb == "tap",
+           !didChange, !interrupted(), SafetyGuard.risk(for: singleCmd, observation: beforeObs) == nil {
+            switch ActionOutcomeVerifier.verify(cmd: singleCmd, before: beforeObs, after: afterObs, visuallyChanged: didChange, allowRetry: true) {
+            case .retryTarget(let freshTarget):
+                let retryCmd = Cmd(verb: "tap", ref: freshTarget.id, raw: "tap #\(freshTarget.id)")
+                let retryOut = await controller.execute(retryCmd, observation: afterObs)
+                if retryOut.ok {
+                    logs.append("auto-retry \(retryCmd.raw) -> \(retryOut.note)")
+                    if let retrySettle = await controller.waitUntilSettled(before: afterSample, action: .tapOrGesture) {
+                        afterObs = await controller.observe(frame: retrySettle.frame, includeImage: false, annotateSoM: false)
+                    }
                 }
+            case .unverified(let reason):
+                logs.append("verify: \(reason)")
+            case .verified:
+                break
             }
-            onLog?("content wait: \(waitedMs) ms, content elements \(afterObs.map(Self.contentCount) ?? 0)")
         }
         let ocrMs = Int(round((CFAbsoluteTimeGetCurrent() - tOcr0) * 1000.0))
 
+        guard !interrupted(), controller.isReady else { return "Control interrupted. Read the screen again." }
         var pushStats = (encodeMs: 0, wsMs: 0, bytes: 0)
         if let frame = finalFrame {
-            pushStats = await pushScreenNow(cgImage: frame.image, visualHash: afterHash)
+            pushStats = await pushScreenNow(cgImage: frame.image, visualHash: afterHash, observation: afterObs)
         }
         if let afterObs {
             screenSeq += 1
@@ -1072,7 +1166,7 @@ final class GeminiLiveClient: LiveSessionClient {
         } else {
             diff = didChange ? "screen updated" : "no visual change"
         }
-        return "[Screen #\(screenSeq)] Executed:\n\(logs.joined(separator: "\n"))\nVisual: \(didChange ? "changed" : "unchanged") (\(reasonStr), \(settleMs)ms) | Text diff: \(diff)\(guardNote)\n\(afterObs?.describe().prefix(2200) ?? "")"
+        return "[Screen #\(screenSeq)] Executed:\n\(logs.joined(separator: "\n"))\nVisual: \(didChange ? "changed" : "unchanged") (\(reasonStr), \(settleMs)ms) | Text diff: \(diff)\(guardNote)\n\(afterObs?.describe() ?? "")"
     }
 
     private func requestConfirmation(risk: String) async -> Bool {

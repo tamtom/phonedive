@@ -215,9 +215,14 @@ class Voice(private val context: Context, private val prefs: Prefs, private val 
         putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
         putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, onDevice)
         putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, context.packageName)
-        // Only enable multi-language switching in Auto mode; locked languages stay strictly on their selected locale.
-        if (mode == VoiceLanguages.AUTO_CODE) {
-            val langs = ArrayList(prefs.languageList)
+        // Enable natural Arabic-English mixed speech detection in both Auto and Arabic modes
+        // so code-switched commands ("افتح YouTube وابحث عن Lo-fi") preserve English app/tech terms cleanly (Action #2).
+        if (mode == VoiceLanguages.AUTO_CODE || iso == "ar") {
+            val langs = ArrayList<String>().apply {
+                add(primaryLang)
+                for (l in prefs.languageList) if (none { it.equals(l, ignoreCase = true) }) add(l)
+                if (none { it.startsWith("en", ignoreCase = true) }) add("en-US")
+            }
             putExtra("android.speech.extra.EXTRA_ADDITIONAL_LANGUAGES", langs.drop(1).toTypedArray())
             if (Build.VERSION.SDK_INT >= 34 && langs.size > 1) {
                 putExtra(RecognizerIntent.EXTRA_ENABLE_LANGUAGE_DETECTION, true)

@@ -14,6 +14,8 @@ struct ContentView: View {
     @State private var showLogs = false
     @State private var authBusy = false
     @State private var authStatus = ""
+    @State private var skydiveAuthBusy = false
+    @State private var skydiveAuthStatus = ""
     @State private var refreshingModels = false
     @State private var customModel = ""
     @State private var newNoteApp = ""
@@ -97,7 +99,10 @@ struct ContentView: View {
         }
         .onAppear { refreshMicState() }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .active { refreshMicState() }
+            if phase == .active {
+                refreshMicState()
+                Task { await agent.resumePhoneControl() }
+            }
         }
         .sheet(isPresented: $showPairingSheet, onDismiss: { refreshMicState() }) {
             PairingSheet(agent: agent)
@@ -259,6 +264,20 @@ struct ContentView: View {
                         }
                     }
                 } else {
+                    setupLinkButton(t("setup.use_skydive")) {
+                        Task {
+                            skydiveAuthBusy = true
+                            authStatus = ""
+                            do {
+                                try await agent.skydiveAuth.signIn(newAccount: false)
+                                agent.prefs.provider = .skydive
+                            } catch {
+                                authStatus = error.localizedDescription
+                            }
+                            skydiveAuthBusy = false
+                        }
+                    }
+                    .disabled(skydiveAuthBusy)
                     setupLinkButton(t("setup.use_gemini")) {
                         withAnimation(.snappy) { showKeyEntry = true }
                     }
@@ -1008,12 +1027,62 @@ struct ContentView: View {
     @ViewBuilder
     private var providerFields: some View {
         switch agent.prefs.provider {
+        case .skydive:
+            HStack(spacing: 10) {
+                Button {
+                    Task {
+                        skydiveAuthBusy = true
+                        skydiveAuthStatus = t("skydive.opening")
+                        do {
+                            try await agent.skydiveAuth.signIn(newAccount: false)
+                            skydiveAuthStatus = t("skydive.signed_in")
+                        } catch {
+                            skydiveAuthStatus = error.localizedDescription
+                        }
+                        skydiveAuthBusy = false
+                    }
+                } label: {
+                    Text(agent.prefs.skydiveSignedIn ? t("skydive.reconnect") : t("skydive.sign_in"))
+                        .font(.caption.weight(.bold))
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 9)
+                        .background(accentGreen, in: RoundedRectangle(cornerRadius: 10))
+                        .foregroundStyle(.white)
+                }
+                .disabled(skydiveAuthBusy)
+
+                if agent.prefs.skydiveSignedIn {
+                    Button(t("chatgpt.sign_out")) {
+                        agent.skydiveAuth.signOut()
+                        skydiveAuthStatus = t("chatgpt.signed_out")
+                    }
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(accentRed)
+                }
+            }
+            if !skydiveAuthStatus.isEmpty {
+                Text(skydiveAuthStatus).font(.caption2).foregroundStyle(textMuted)
+            }
+            Text(t("skydive.note"))
+                .font(.caption2)
+                .foregroundStyle(textMuted)
+
         case .geminiLive:
             secureField(t("field.gemini_key"), text: $agent.prefs.geminiKey)
             HStack(spacing: 8) {
                 ForEach(["gemini-4-live", "gemini-live-1"], id: \.self) { m in
                     chipButton(m, selected: agent.prefs.geminiLiveModel == m) {
                         agent.prefs.geminiLiveModel = m
+                        agent.applySettingsIfActive()
+                    }
+                }
+            }
+            Text(t("live.reasoning")).font(.caption).foregroundStyle(textMuted)
+            HStack(spacing: 8) {
+                ForEach(["MINIMAL", "LOW", "MEDIUM"], id: \.self) { level in
+                    chipButton(t("live." + level), selected: agent.prefs.geminiLiveReasoning == level) {
+                        agent.prefs.geminiLiveReasoning = level
+                        agent.applySettingsIfActive()
                     }
                 }
             }
@@ -1092,6 +1161,8 @@ struct ContentView: View {
             }
             chatGptPickers
             thinkingPicker
+            Link(t("skydive.desktop"), destination: URL(string: "https://help.openai.com/en/articles/20001745-using-skydive-on-mac-and-windows")!)
+                .font(.caption)
 
         case .deepseek:
             secureField(t("field.deepseek_key"), text: $agent.prefs.deepseekKey)
@@ -1222,6 +1293,11 @@ struct ContentView: View {
                 VStack(alignment: .leading, spacing: 14) {
                     // Toggles
                     VStack(spacing: 10) {
+                        #if !targetEnvironment(simulator)
+                        Toggle(t("adv.share_display"), isOn: $agent.prefs.shareDisplay)
+                            .disabled(agent.sessionActive || agent.starting)
+                        Text(t("adv.share_hint")).font(.caption2).foregroundStyle(textMuted)
+                        #endif
                         Toggle(t("adv.ui_tree"), isOn: $agent.prefs.uiTreeEnabled)
                             .onChange(of: agent.prefs.uiTreeEnabled) { _, on in
                                 agent.controller.uiTreeEnabled = on

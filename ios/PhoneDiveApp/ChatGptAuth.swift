@@ -19,7 +19,7 @@ struct ChatGptModelInfo: Identifiable, Sendable, Codable, Hashable {
     static let defaultModel = "gpt-6.1-terra"
 }
 
-/// Official policy-compliant OpenAI Sign in with ChatGPT (SIWC) PKCE OAuth for iOS.
+/// OpenAI Sign in with ChatGPT (SIWC) PKCE OAuth for iOS.
 /// Uses `chatgpt.tokens.use.direct` against the public Responses API (`POST /v1/responses`), `store: false`.
 @MainActor
 final class ChatGptAuth: NSObject, ASWebAuthenticationPresentationContextProviding {

@@ -89,6 +89,7 @@ class GeminiLiveClient(
     private var playThread: Thread? = null
     @Volatile private var playbackEndsAt = 0L
 
+    private var trailingFrame: Job? = null
     private var lastFrameAt = 0L
     private var lastFrameFingerprint = 0
     private var screenSeq = 0
@@ -155,7 +156,10 @@ class GeminiLiveClient(
     }
 
     /** Sends a typed message into the live session. */
+    private val intentRevision = java.util.concurrent.atomic.AtomicLong()
+
     override fun sendText(text: String) {
+        intentRevision.incrementAndGet()
         recorder.begin()
         recorder.heard(text)
         stopPlayback()
@@ -177,9 +181,19 @@ class GeminiLiveClient(
     /** Sends a screen frame when the screen changed. Only while a conversation is active (maximum 1 frame a second). */
     override fun pushScreenIfChanged(force: Boolean) {
         if (!setupReady || closed) return
-        if (!force && !micStreaming && !modelBusy && toolsRunning == 0) return
+        if (!force && ((!micStreaming && !modelBusy) || toolsRunning != 0)) return
         val now = SystemClock.uptimeMillis()
-        if (!force && now - lastFrameAt < 1100) return
+        val remaining = 1100L - (now - lastFrameAt)
+        if (!force && remaining > 0) {
+            if (trailingFrame?.isActive != true) {
+                trailingFrame = scope.launch(Dispatchers.Main) {
+                    delay(remaining)
+                    trailingFrame = null
+                    pushScreenIfChanged(false)
+                }
+            }
+            return
+        }
         lastFrameAt = now
         // The capture hides the overlay for a moment, so it must run on the main thread.
         scope.launch(Dispatchers.Main) { pushScreenNow(force) }
@@ -190,14 +204,15 @@ class GeminiLiveClient(
      * frame of the new screen: when the frame came later, the model read the old screen and retried.
      * 768 px at quality 75 gave the best tap accuracy in the iPhone vision test.
      */
-    private suspend fun pushScreenNow(force: Boolean): Int = withContext(Dispatchers.Main) {
+    private suspend fun pushScreenNow(force: Boolean, snapshot: Observation? = null): Int = withContext(Dispatchers.Main) {
         if (!setupReady || closed) return@withContext 0
-        val obs = svc.screen.tree()
+        val sourceSocket = sockId
+        val obs = snapshot ?: svc.screen.tree()
         if (!force && obs.fingerprint == lastFrameFingerprint) return@withContext 0
-        lastFrameFingerprint = obs.fingerprint
         lastFrameAt = SystemClock.uptimeMillis()
-        val b64 = svc.screen.captureClean(maxDim = 768, quality = 75, somFor = if (obs.labelled < 6) obs else null)
-        if (b64 != null) {
+        val b64 = svc.screen.captureClean(maxDim = 768, quality = 75, somFor = if (svc.prefs.setOfMarks && snapshot != null) obs else null)
+        if (b64 != null && !closed && sourceSocket == sockId && svc.windowSerial == obs.windowSerial && (force || toolsRunning == 0)) {
+            lastFrameFingerprint = obs.fingerprint
             send("{\"realtimeInput\":{\"video\":{\"mimeType\":\"image/jpeg\",\"data\":\"$b64\"}}}")
             b64.length * 3 / 4
         } else 0
@@ -256,11 +271,15 @@ class GeminiLiveClient(
     }
 
     private fun disconnect() {
+        trailingFrame?.cancel()
+        trailingFrame = null
+        lastFrameFingerprint = 0
         sockId++ // Events of the old socket are ignored from now.
         setupReady = false
         userSpeaking = false
         modelBusy = false
         lastObservedTree = null
+        quietAudio.reset()
         cancelledToolCallIds.clear()
         activeToolCallId = null
         synchronized(pending) { pending.clear() }
@@ -305,7 +324,11 @@ class GeminiLiveClient(
         }
     }
 
+    private val reasoning = LiveReasoning.level(model, svc.prefs.geminiLiveReasoning)
+    private val quietAudio = java.io.ByteArrayOutputStream()
+
     private fun buildSetupFrame(): String {
+        val behavior = if (reasoning == "MINIMAL") "BLOCKING" else "NON_BLOCKING"
         val sys = LivePrompt.systemInstruction(ModelPromptProfile.GEMINI_LIVE, svc.prefs.quietAfterActions, svc.prefs.languageMode) +
             conversationContext().let { if (it.isEmpty()) "" else "\n\n$it" }
 
@@ -313,12 +336,12 @@ class GeminiLiveClient(
             .put(JSONObject()
                 .put("name", "read_screen")
                 .put("description", LivePrompt.READ_SCREEN_DESC)
-                .put("behavior", "BLOCKING")
+                .put("behavior", behavior)
                 .put("parameters", JSONObject().put("type", "OBJECT").put("properties", JSONObject())))
             .put(JSONObject()
                 .put("name", "list_apps")
                 .put("description", LivePrompt.LIST_APPS_DESC)
-                .put("behavior", "BLOCKING")
+                .put("behavior", behavior)
                 .put("parameters", JSONObject()
                     .put("type", "OBJECT")
                     .put("properties", JSONObject()
@@ -326,12 +349,12 @@ class GeminiLiveClient(
             .put(JSONObject()
                 .put("name", "device_info")
                 .put("description", LivePrompt.DEVICE_INFO_DESC)
-                .put("behavior", "BLOCKING")
+                .put("behavior", behavior)
                 .put("parameters", JSONObject().put("type", "OBJECT").put("properties", JSONObject())))
             .put(JSONObject()
                 .put("name", "run_commands")
                 .put("description", LivePrompt.RUN_COMMANDS_DESC)
-                .put("behavior", "BLOCKING")
+                .put("behavior", behavior)
                 .put("parameters", JSONObject()
                     .put("type", "OBJECT")
                     .put("properties", JSONObject()
@@ -340,7 +363,7 @@ class GeminiLiveClient(
             .put(JSONObject()
                 .put("name", "phone_brain")
                 .put("description", LivePrompt.PHONE_BRAIN_DESC)
-                .put("behavior", "BLOCKING")
+                .put("behavior", behavior)
                 .put("parameters", JSONObject()
                     .put("type", "OBJECT")
                     .put("properties", JSONObject()
@@ -348,7 +371,7 @@ class GeminiLiveClient(
                     .put("required", JSONArray().put("source"))))
         ))
 
-        val silenceMs = svc.prefs.pauseMs.coerceIn(800, 1800)
+        val silenceMs = svc.prefs.pauseMs.coerceIn(400, 1800)
         val vad = JSONObject()
             .put("disabled", false)
             .put("endOfSpeechSensitivity", "END_SENSITIVITY_LOW")
@@ -359,6 +382,7 @@ class GeminiLiveClient(
         val setup = JSONObject()
             .put("model", "models/$model")
             .put("generationConfig", JSONObject()
+                .put("thinkingConfig", JSONObject().put("thinkingLevel", reasoning))
                 .put("responseModalities", JSONArray().put("AUDIO"))
                 .put("speechConfig", JSONObject()
                     .put("voiceConfig", JSONObject()
@@ -472,10 +496,14 @@ class GeminiLiveClient(
                 handleToolCalls(tc)
             }
             val sc = msg.optJSONObject("serverContent") ?: return
-            if (sc.optBoolean("interrupted", false)) stopPlayback()
+            if (sc.optBoolean("interrupted", false)) {
+                quietAudio.reset()
+                stopPlayback()
+                if (confirmBox == null) { intentRevision.incrementAndGet(); agentTurn.setLength(0) }
+            }
             sc.optJSONObject("inputTranscription")?.optStringOrNull("text")?.takeIf { it.isNotEmpty() }?.let { piece ->
                 lastActivityAt = now
-                if (freshUtterance) { freshUtterance = false; actionMode = false }
+                if (freshUtterance) { freshUtterance = false; actionMode = false; quietAudio.reset() }
                 if (turnEnded) {
                     userTurn.setLength(0)
                     turnEnded = false
@@ -496,20 +524,24 @@ class GeminiLiveClient(
                 if (text.isNotEmpty() && !actionMode) onAgentTranscript(text)
             }
             val parts = sc.optJSONObject("modelTurn")?.optJSONArray("parts")
-            if (parts != null && !actionMode) {
+            if (parts != null) {
                 modelBusy = true
                 lastActivityAt = now
                 for (i in 0 until parts.length()) {
                     val inline = parts.getJSONObject(i).optJSONObject("inlineData") ?: continue
                     if (inline.optString("mimeType").startsWith("audio/pcm")) {
-                        playPcm(Base64.decode(inline.getString("data"), Base64.DEFAULT))
+                        val pcm = Base64.decode(inline.getString("data"), Base64.DEFAULT)
+                        if (!actionMode) playPcm(pcm)
+                        else if (quietAudio.size() + pcm.size <= 480_000) quietAudio.write(pcm)
                     }
                 }
             }
-            if (sc.optBoolean("turnComplete", false)) {
-                modelBusy = false
+            val status = sc.optString("interactionStatus")
+            val utteranceEnded = sc.optBoolean("turnComplete", false)
+            if (status == "IN_PROGRESS") { modelBusy = true; lastActivityAt = now }
+            val finished = LiveReasoning.finished(reasoning, status, utteranceEnded)
+            if (utteranceEnded || finished) {
                 lastActivityAt = now
-                turnEnded = true
                 val heard = userTurn.toString().trim()
                 if (heard.isNotEmpty() && heard != userLogged) {
                     userLogged = heard
@@ -517,16 +549,22 @@ class GeminiLiveClient(
                 }
                 val said = agentTurn.toString().trim()
                 if (said.isNotEmpty()) {
-                    // The model needs an answer from the user. The app shows the question but does not speak it.
-                    val question = actionMode && (said.endsWith("?") || said.endsWith("؟"))
-                    val how = if (!actionMode) "spoken" else if (question) "muted, shown as a question" else "muted after an action"
+                    val question = actionMode && LiveQuestionDetector.isClarifyingQuestion(said)
+                    val how = if (!actionMode) "spoken" else if (question) "clarification" else "muted after an action"
                     L.i(TAG, "live: model said ($how): \"${said.take(300)}\"")
-                    if (question) { lastActivityAt = now; onAgentTranscript(said) }
+                    if (question) {
+                        onAgentTranscript(said)
+                        if (quietAudio.size() > 0) playPcm(quietAudio.toByteArray())
+                    }
                     if (!actionMode || question) recorder.answered(said)
                 }
+                quietAudio.reset()
+                agentTurn.setLength(0)
+                if (!finished) return
+                modelBusy = false
+                turnEnded = true
                 recordTurn()
                 if (lastPromptTokens > 0) L.i(TAG, "live: input tokens of this turn: $lastPromptTokens")
-                agentTurn.setLength(0)
                 if (toolsRunning == 0 && confirmBox == null) {
                     onState(if (micStreaming) AgentState.LISTENING else AgentState.IDLE, null)
                 }
@@ -587,13 +625,16 @@ class GeminiLiveClient(
     private fun handleToolCalls(tc: JSONObject) {
         val calls = tc.optJSONArray("functionCalls") ?: return
         val sock = sockId
+        val revision = intentRevision.get()
         tools.incrementAndGet()
         scope.launch(Dispatchers.Main) {
             // One tool call at a time: two calls that ran together sent colliding gestures.
             try { toolLock.lock() } catch (e: kotlinx.coroutines.CancellationException) { tools.decrementAndGet(); throw e }
             try {
+                if (revision != intentRevision.get() || sock != sockId || closed) return@launch
                 val responses = JSONArray()
                 for (i in 0 until calls.length()) {
+                    if (revision != intentRevision.get() || sock != sockId || closed) break
                     val c = calls.getJSONObject(i)
                     val id = c.optString("id")
                     val name = c.optString("name")
@@ -609,7 +650,7 @@ class GeminiLiveClient(
                         when (name) {
                             "read_screen" -> {
                                 val obs = svc.screen.tree()
-                                pushScreenNow(force = true)
+                                pushScreenNow(force = true, snapshot = obs)
                                 val sid = stampScreen(obs)
                                 "[Screen #$sid] App: ${obs.app} (${obs.pkg}), keyboard=${obs.keyboard}\n${obs.describe()}"
                             }
@@ -621,7 +662,6 @@ class GeminiLiveClient(
                                 else -> PhoneBrain.formatNotifications(12)
                             }
                             "run_commands" -> runCommands(args.optString("commands"), callId = id).also {
-                                recorder.did(args.optString("commands"))
                                 recordTurn()
                             }
                             else -> "Unknown tool $name"
@@ -639,7 +679,7 @@ class GeminiLiveClient(
                         .put("name", name)
                         .put("response", JSONObject().put("result", resultText)))
                 }
-                if (sock == sockId && responses.length() > 0) {
+                if (revision == intentRevision.get() && sock == sockId && responses.length() > 0) {
                     send(JSONObject().put("toolResponse", JSONObject().put("functionResponses", responses)).toString())
                 }
             } finally {
@@ -661,26 +701,19 @@ class GeminiLiveClient(
 
     /** Rejects `#N` actions when the screen already changed since the last element table sent to the model. */
     private fun staleRefReason(cmd: Cmd, live: Observation): String? {
+        if (cmd.verb in setOf("tap", "double", "long", "swipe", "drag") && cmd.nums.isNotEmpty() &&
+            lastFrameFingerprint != live.fingerprint) return "the displayed image changed before the gesture"
         val refs = listOfNotNull(cmd.ref, cmd.ref2)
         if (refs.isEmpty()) return null
-        val prev = lastObservedTree
-            ?: return "no screen element table was read yet (refused #${refs.first()})"
-        if (live.windowSerial == prev.windowSerial && live.fingerprint == prev.fingerprint) return null
-        if (live.pkg == prev.pkg) {
-            val allStillMatch = refs.all { r ->
-                val a = prev.element(r) ?: return@all false
-                val b = live.element(r) ?: return@all false
-                Words.norm(a.label) == Words.norm(b.label) &&
-                    kotlin.math.abs(a.bounds.centerX() - b.bounds.centerX()) <= 45 &&
-                    kotlin.math.abs(a.bounds.centerY() - b.bounds.centerY()) <= 45
-            }
-            if (allStillMatch) return null
-        }
-        return "screen changed since Screen #$screenSeq (${prev.app} -> ${live.app}); element #${refs.first()} is stale"
+        val old = lastObservedTree ?: return "read the screen before using element IDs"
+        return if (refs.all { live.sameTarget(it, old) }) null else "missing or changed target"
     }
 
     private suspend fun runCommands(raw: String, callId: String = ""): String {
         val t0 = SystemClock.uptimeMillis()
+        val revision = intentRevision.get()
+        val socket = sockId
+        fun interrupted() = revision != intentRevision.get() || socket != sockId || closed || (callId.isNotBlank() && callId in cancelledToolCallIds)
         val parsed = ArrayList<Cmd>()
         val log = ArrayList<String>()
         for (line in Grammar.splitCommands(raw)) {
@@ -693,29 +726,33 @@ class GeminiLiveClient(
                 parsed += cmd
             }
         }
-        if (parsed.isEmpty()) {
+        if (parsed.isEmpty() || log.isNotEmpty()) {
             return "Nothing ran (invalid command syntax):\n${log.joinToString("\n")}"
         }
 
+        val health = svc.checkExecutionHealth(voiceRequired = micStreaming)
+        if (health is ExecutionHealthVerdict.Paused) {
+            return "Actions paused (${health.reason}). No commands ran."
+        }
         val initialObs = svc.screen.tree()
-        // Reject stale `#N` actions before mutating if the screen changed since the last table we delivered.
-        val firstCmd = parsed.first()
-        staleRefReason(firstCmd, initialObs)?.let { reason ->
-            pushScreenNow(force = true)
+        parsed.firstNotNullOfOrNull { staleRefReason(it, initialObs) }?.let { reason ->
+            pushScreenNow(force = true, snapshot = initialObs)
             val sid = stampScreen(initialObs)
             return "STALE SCREEN: $reason. Nothing ran. Use the fresh [Screen #$sid] table below:\n" +
-                "Current app: ${initialObs.app}\n${initialObs.describe().take(2400)}"
+                "Current app: ${initialObs.app}\n${initialObs.describe()}"
         }
 
         var currentObs = initialObs
         for ((idx, cmd) in parsed.withIndex()) {
-            if (callId.isNotBlank() && callId in cancelledToolCallIds) {
-                log += "stopped: cancelled by user interruption"
+            if (interrupted() || (cmd.verb !in Cmd.DRAWING && svc.windowSerial != currentObs.windowSerial)) {
+                log += "stopped: interrupted or window changed"
                 break
             }
-            val stepSerial = currentObs.windowSerial
-            val stepFp = currentObs.fingerprint
-            var stepOk = true
+            val stepHealth = svc.checkExecutionHealth(voiceRequired = micStreaming)
+            if (stepHealth is ExecutionHealthVerdict.Paused) {
+                log += "paused before ${cmd.raw}: ${stepHealth.reason}"
+                break
+            }
             when (cmd.verb) {
                 "point" -> {
                     svc.executor.target(cmd, currentObs)?.let { (x, y) -> svc.overlay.mark(x, y, cmd.text) }
@@ -738,33 +775,55 @@ class GeminiLiveClient(
                         log += "${cmd.raw} -> THE USER DECLINED. Do not try this action again."
                         break
                     }
+                    if (interrupted()) break
                     val out = svc.executor.run(cmd, currentObs)
-                    stepOk = out.ok
+                    if (out.ok && !interrupted()) recorder.did(cmd.raw)
                     log += "${cmd.raw} -> ${out.note}"
+                    if (!out.ok || interrupted()) break
                 }
             }
-            // Refresh UI tree mid-batch after any screen-changing action; stop if the next command relies on stale `#N` IDs!
-            if (idx + 1 < parsed.size && stepOk && cmd.verb in Cmd.SCREEN_CHANGING) {
-                svc.awaitIdle(quietMs = 180, maxMs = 1000)
-                currentObs = svc.screen.tree()
-                val nextCmd = parsed[idx + 1]
-                val mutated = currentObs.windowSerial != stepSerial || currentObs.fingerprint != stepFp
-                if (mutated && (nextCmd.ref != null || nextCmd.ref2 != null)) {
-                    log += "stopped batch before ${nextCmd.raw}: screen changed after ${cmd.raw}, so old #N IDs are stale"
-                    break
+            if (idx + 1 < parsed.size && (cmd.verb in Cmd.SCREEN_CHANGING || cmd.verb in Cmd.DRAWING)) {
+                val next = parsed[idx + 1]
+                val fresh = if (cmd.verb in Cmd.DRAWING && next.verb in Cmd.DRAWING) currentObs else svc.screen.tree(forceFresh = true)
+                if (BatchPolicy.canContinue(cmd, next, currentObs, fresh)) {
+                    currentObs = fresh
+                    continue
                 }
+                log += "stopped before ${next.raw}: inspect the updated screen and continue"
+                break
             }
         }
+        if (interrupted()) return "Interrupted. Check the current screen before continuing."
         val tAct = SystemClock.uptimeMillis()
         svc.awaitIdle(quietMs = 200, maxMs = 1100)
         val tSettle = SystemClock.uptimeMillis()
-        val after = svc.screen.tree()
-        val bytes = pushScreenNow(force = true)
+        var after = svc.screen.tree(forceFresh = true)
+        // 1-shot safe missed-tap verification & recovery (Action #14).
+        if (parsed.size == 1 && parsed[0].verb == "tap" &&
+            after.pkg == initialObs.pkg && after.fingerprint == initialObs.fingerprint &&
+            after.windowSerial == initialObs.windowSerial &&
+            Safety.risk(parsed[0], initialObs, svc) == null
+        ) {
+            val orig = parsed[0].ref?.let { initialObs.element(it) } ?: parsed[0].text?.let { initialObs.findByLabel(it) }
+            val freshEl = orig?.let { o -> after.element(o.id)?.takeIf { it.label == o.label && "disabled" !in it.flags } ?: after.findByLabel(o.label) }
+            if (freshEl != null && !interrupted()) {
+                val retryCmd = Cmd("tap", ref = freshEl.id, raw = "tap #${freshEl.id}")
+                val retryOut = svc.executor.run(retryCmd, after)
+                if (retryOut.ok) {
+                    log += "auto-retry ${retryCmd.raw} -> ${retryOut.note}"
+                    svc.awaitIdle(quietMs = 180, maxMs = 900)
+                    after = svc.screen.tree(forceFresh = true)
+                }
+            } else {
+                log += "verify: no visible or state change after tap"
+            }
+        }
+        val bytes = pushScreenNow(force = true, snapshot = after)
         val sid = stampScreen(after)
         val tEnd = SystemClock.uptimeMillis()
         L.i(TAG, "BENCH[gemini-live]: cmd=\"${raw.replace('\n', ';').take(80)}\" act_ms=${tAct - t0} settle_ms=${tSettle - tAct} frame_ms=${tEnd - tSettle} total_ms=${tEnd - t0} kb=${"%.1f".format(bytes / 1024.0)}")
         return "[Screen #$sid] Executed:\n${log.joinToString("\n")}\nScreen diff: ${Observation.diff(initialObs, after)}\n" +
-            "Current app: ${after.app}\n${after.describe().take(2400)}"
+            "Current app: ${after.app}\n${after.describe()}"
     }
 
     /**
@@ -867,7 +926,7 @@ class GeminiLiveClient(
                 delay(150)
             }
             if (rec == null) {
-                main.post { onError("Could not open microphone for Live mode") }
+                main.post { setMicActive(false, false); onError("Could not open microphone for Live mode") }
                 return@launch
             }
             val aec = if (comm && AcousticEchoCanceler.isAvailable()) AcousticEchoCanceler.create(rec.audioSessionId)?.apply { enabled = true } else null

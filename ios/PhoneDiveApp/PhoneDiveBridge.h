@@ -34,4 +34,17 @@ uint64_t phonedive_ax_tree_arrived_ms(void);
 int32_t phonedive_ax_tree_copy_json(uint8_t *out, size_t cap);
 int32_t phonedive_ax_tree_status_copy(uint8_t *out, size_t cap);
 
+// Native single-call batch ASCII typing, touch-path gestures, and ScreenCaptureKit PNG pause (fast-input.rs)
+typedef void (*PhoneDiveFastCallback)(uint64_t id, bool success);
+bool phonedive_fast_input_available(void);
+void phonedive_set_png_paused(bool paused);
+uint64_t phonedive_type_ascii(const char *utf8, uint32_t inter_key_ms, PhoneDiveFastCallback callback);
+uint64_t phonedive_perform_touch_path(const double *xs, const double *ys, const uint32_t *delays_ms, size_t count, uint32_t hold_start_ms, PhoneDiveFastCallback callback);
+void phonedive_cancel_fast_op(uint64_t id);
+
+// Custom WebRTC RTCAudioDevice for Skydive ScreenCaptureKit mic streaming (SkydiveSoloAudio.m)
+#ifdef __OBJC__
+#import "SkydiveSoloAudio.h"
+#endif
+
 #endif

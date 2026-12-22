@@ -14,6 +14,10 @@ if [[ ! -d .build/devicehub/Rust/Artifacts/DeviceHubFFI.xcframework ]]; then
   bash Scripts/build-native.sh
 fi
 
+if [[ ! -d .build/sdk/WebRTC.xcframework ]]; then
+  bash Scripts/prepare-webrtc.sh
+fi
+
 xcodegen generate --spec project.yml
 
 UDID="${1:-$(xcrun devicectl list devices 2>/dev/null | awk '/physical/ && /available|connected/ { for (i=1;i<=NF;i++) if ($i ~ /^[0-9A-F]{8}-[0-9A-F]{16}$/) { print $i; exit } }')}"

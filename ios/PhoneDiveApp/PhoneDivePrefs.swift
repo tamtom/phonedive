@@ -3,6 +3,7 @@ import Observation
 import Security
 
 public enum AIProvider: String, CaseIterable, Identifiable, Codable, Sendable {
+    case skydive = "skydive"
     case geminiLive = "gemini_live"
     case openaiRealtime = "openai_realtime"
     case chatgpt = "chatgpt"
@@ -14,11 +15,12 @@ public enum AIProvider: String, CaseIterable, Identifiable, Codable, Sendable {
     public var id: String { rawValue }
 
     public var isLive: Bool {
-        self == .geminiLive || self == .openaiRealtime
+        self == .skydive || self == .geminiLive || self == .openaiRealtime
     }
 
     public var displayName: String {
         switch self {
+        case .skydive: return "Skydive"
         case .geminiLive: return "Gemini Live"
         case .openaiRealtime: return "OpenAI Realtime"
         case .chatgpt: return "ChatGPT"
@@ -98,6 +100,12 @@ final class PhoneDivePrefs {
 
     var provider: AIProvider {
         didSet { defaults.set(provider.rawValue, forKey: "provider") }
+    }
+    var shareDisplay: Bool {
+        didSet { defaults.set(shareDisplay, forKey: "share_display") }
+    }
+    var geminiLiveReasoning: String {
+        didSet { defaults.set(geminiLiveReasoning, forKey: "gemini_live_reasoning") }
     }
     var geminiLiveModel: String {
         didSet { defaults.set(geminiLiveModel, forKey: "gemini_live_model") }
@@ -285,6 +293,14 @@ final class PhoneDivePrefs {
         didSet { defaults.set(chatGptExpiresAt, forKey: "cg_exp") }
     }
 
+    // Skydive (ChatGPT Realtime WebRTC) metadata
+    var skydiveAccountId: String? {
+        didSet { defaults.set(skydiveAccountId, forKey: "sd_acct") }
+    }
+    var skydiveExpiresAt: TimeInterval {
+        didSet { defaults.set(skydiveExpiresAt, forKey: "sd_exp") }
+    }
+
     // Keychain-backed secrets
     var geminiKey: String {
         didSet { setSecret("gmk", value: geminiKey) }
@@ -304,13 +320,24 @@ final class PhoneDivePrefs {
     var chatGptRefreshToken: String? {
         didSet { setSecret("cg_rt", value: chatGptRefreshToken ?? "") }
     }
+    var skydiveAccessToken: String? {
+        didSet { setSecret("sd_at", value: skydiveAccessToken ?? "") }
+    }
+    var skydiveRefreshToken: String? {
+        didSet { setSecret("sd_rt", value: skydiveRefreshToken ?? "") }
+    }
 
     var chatGptSignedIn: Bool {
         !(chatGptAccessToken ?? "").isEmpty && !(chatGptClientId ?? "").isEmpty
     }
 
+    var skydiveSignedIn: Bool {
+        !(skydiveAccessToken ?? "").isEmpty
+    }
+
     var hasActiveCredentials: Bool {
         switch provider {
+        case .skydive: return skydiveSignedIn
         case .geminiLive, .geminiFlash: return !geminiKey.isEmpty
         case .openaiRealtime: return !openaiKey.isEmpty
         case .chatgpt: return chatGptSignedIn
@@ -323,7 +350,7 @@ final class PhoneDivePrefs {
     /// True when a turn-based provider has the credentials that it needs.
     func hasCredentials(for provider: AIProvider) -> Bool {
         switch provider {
-        case .geminiLive, .openaiRealtime: return false
+        case .skydive, .geminiLive, .openaiRealtime: return false
         case .geminiFlash: return !geminiKey.isEmpty
         case .chatgpt: return chatGptSignedIn
         case .deepseek: return !deepseekKey.isEmpty
@@ -340,6 +367,8 @@ final class PhoneDivePrefs {
     init() {
         let d = UserDefaults.standard
         self.provider = AIProvider(rawValue: d.string(forKey: "provider") ?? "gemini_live") ?? .geminiLive
+        self.shareDisplay = d.bool(forKey: "share_display")
+        self.geminiLiveReasoning = d.string(forKey: "gemini_live_reasoning") ?? "MINIMAL"
         self.geminiLiveModel = d.string(forKey: "gemini_live_model") ?? "gemini-4-live"
         self.geminiFlashModel = d.string(forKey: "gemini_flash_model") ?? "gemini-3.8-flash"
         self.geminiTtsModel = d.string(forKey: "gemini_tts_model") ?? "gemini-3.8-flash-tts"
@@ -382,7 +411,7 @@ final class PhoneDivePrefs {
         self.languageMode = VoiceLanguages.normalize(d.string(forKey: "language_mode"))
         self.sttEngine = SttEngine(rawValue: d.string(forKey: "stt_engine") ?? "gemini") ?? .gemini
         self.sttModel = d.string(forKey: "stt_model") ?? "gemini-transcribe-live-1"
-        self.pauseMs = d.object(forKey: "pause_ms") as? Int ?? 1200
+        self.pauseMs = d.object(forKey: "pause_ms") as? Int ?? 800
         self.ttsMode = TtsMode(rawValue: d.string(forKey: "tts_mode") ?? "off") ?? .off
         self.liveIdleDisconnectSeconds = d.object(forKey: "live_idle_sec") as? Int ?? 600
         self.quietAfterActions = d.object(forKey: "quiet_after_actions") as? Bool ?? true
@@ -409,6 +438,8 @@ final class PhoneDivePrefs {
         self.chatGptPendingClient = d.string(forKey: "cg_pending_client")
         self.chatGptSubjectHash = d.string(forKey: "cg_subject")
         self.chatGptExpiresAt = d.double(forKey: "cg_exp")
+        self.skydiveAccountId = d.string(forKey: "sd_acct")
+        self.skydiveExpiresAt = d.double(forKey: "sd_exp")
 
         let savedGem = Self.readKeychain(service: "app.phonedive.secrets", account: "gmk") ?? ""
         let seedGem = (Bundle.main.object(forInfoDictionaryKey: "PhoneDiveSeedGeminiKey") as? String ?? "")
@@ -424,6 +455,8 @@ final class PhoneDivePrefs {
 
         self.chatGptAccessToken = Self.readKeychain(service: "app.phonedive.secrets", account: "cg_at")
         self.chatGptRefreshToken = Self.readKeychain(service: "app.phonedive.secrets", account: "cg_rt")
+        self.skydiveAccessToken = Self.readKeychain(service: "app.phonedive.secrets", account: "sd_at")
+        self.skydiveRefreshToken = Self.readKeychain(service: "app.phonedive.secrets", account: "sd_rt")
 
         if savedGem.isEmpty && !seedGem.isEmpty { setSecret("gmk", value: seedGem) }
         if savedDsk.isEmpty && !seedDsk.isEmpty { setSecret("dsk", value: seedDsk) }
@@ -433,6 +466,13 @@ final class PhoneDivePrefs {
         chatGptAccessToken = nil
         chatGptRefreshToken = nil
         chatGptExpiresAt = 0
+    }
+
+    func clearSkydiveTokens() {
+        skydiveAccessToken = nil
+        skydiveRefreshToken = nil
+        skydiveAccountId = nil
+        skydiveExpiresAt = 0
     }
 
     private func setSecret(_ account: String, value: String) {

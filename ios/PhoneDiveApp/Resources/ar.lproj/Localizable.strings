@@ -252,6 +252,7 @@
 "provider.subtitle.gemini_live" = "صوت وشاشة مباشران في الوقت الفعلي بالاتجاهين (Gemini)";
 "provider.subtitle.openai_realtime" = "صوت وشاشة مباشران في الوقت الفعلي بالاتجاهين (OpenAI API)";
 "provider.subtitle.openrouter" = "مفتاح واحد لمئات النماذج مع إعدادات رؤية سريعة جاهزة";
+"provider.subtitle.skydive" = "اتصال مباشر بـ OpenAI Skydive عبر WebRTC (شاشة وصوت مباشر من ChatGPT)";
 "quick.nothing_running" = "لا يوجد شيء قيد التنفيذ";
 "quick.nothing_to_resume" = "لا يوجد شيء لاستئنافه";
 "quick.quiet_on" = "وضع الهدوء مفعّل";
@@ -261,7 +262,7 @@
 "quick.status_none" = "لم أنفّذ أي شيء بعد.";
 "quick.status_working" = "أعمل الآن على «%@». آخر الخطوات: %@.";
 "quick.talk_on" = "الردود الصوتية مفعّلة";
-"quiet.hint" = "مفعّل: يتكلم Live فقط عندما تسأل. متوقف: قد يقول جملة قصيرة بعد التنفيذ.";
+"quiet.hint" = "يسكت Gemini أثناء التنفيذ ويقدر يسألك إذا احتاج توضيح.";
 "quiet.title" = "هدوء بعد الإجراءات";
 "section.app_language" = "لغة التطبيق";
 "section.model" = "النموذج (%d مزوّدين)";
@@ -285,6 +286,7 @@
 "setup.title" = "إعداد PhoneDive";
 "setup.type_instead" = "اكتب الأوامر بدلًا من ذلك";
 "setup.use_gemini" = "استخدم مفتاح Gemini مجانيًا بدلًا من ذلك";
+"setup.use_skydive" = "تسجيل الدخول إلى Skydive (ChatGPT WebRTC)";
 "starter.battery" = "كم البطارية؟";
 "starter.settings" = "افتح الإعدادات";
 "starter.title" = "جرّب أن تقول أو اضغط";
@@ -443,3 +445,28 @@
 "busy.added" = "أُضيف إلى المهمة الحالية";
 "busy.queued" = "التالي (%d): %@";
 "busy.cleared" = "توقفت المهمة، وأُفرغت قائمة الانتظار.";
+
+"live.reasoning" = "التفكير في Gemini Live";
+"live.MINIMAL" = "سريع";
+"live.LOW" = "خفيف";
+"live.MEDIUM" = "متوسط";
+"skydive.desktop" = "دليل Skydive لأجهزة Mac وWindows ↗";
+"adv.share_display" = "مشاركة الشاشة من النظام (تجريبي)";
+"adv.share_hint" = "شارك كامل الشاشة بالوضع العمودي مع المزوّد المختار. إيقاف المشاركة ينهي الجلسة. اترك الخيار مغلقًا للتصوير العادي.";
+"adv.share_failed" = "مشاركة الشاشة غير متاحة أو أُلغيت. ابدأ مجددًا بالوضع العمودي.";
+"notif.title.reply" = "PhoneDive";
+"notif.title.asks" = "PhoneDive يسأل";
+"notif.title.confirm" = "السماح بهذه الخطوة؟";
+"notif.action.reply" = "رد";
+"notif.action.send" = "إرسال";
+"notif.reply_placeholder" = "أجب على PhoneDive";
+"notif.action.allow" = "سماح";
+"notif.action.deny" = "عدم السماح";
+"skydive.sign_in" = "ربط ChatGPT لـ Skydive";
+"skydive.reconnect" = "إعادة ربط Skydive";
+"skydive.opening" = "جاري فتح تسجيل دخول ChatGPT لـ Skydive…";
+"skydive.signed_in" = "تم الاتصال بـ Skydive";
+"skydive.sign_in_required" = "اربط حساب ChatGPT ضمن خيار Skydive في الإعدادات أولاً.";
+"skydive.note" = "يتصل مباشرة بـ OpenAI Skydive عبر WebRTC (نفس آلية Mobile Dive). يتطلب حساب ChatGPT يدعم Skydive (Pro أو Business Premium أو تجربة Plus). عند البدء اختر مشاركة كامل الشاشة وفعّل الميكروفون.";
+"skydive.status.share" = "شارك الشاشة والميكروفون لبدء Skydive…";
+"skydive.status.connecting" = "جاري الاتصال بـ Skydive…";

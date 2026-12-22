@@ -129,8 +129,8 @@
     <string name="quick_status_idle">Ready and listening.</string>
     <string name="toast_saved">Saved</string>
     <string name="btn_sign_out">Sign out</string>
-    <string name="gemini_live_model_1_desc">Newest Live model · free: 20 connections each day</string>
-    <string name="gemini_live_model_4_desc">Free: no daily limit set</string>
+    <string name="gemini_live_model_1_desc">Usage limits depend on your Google AI Studio project.</string>
+    <string name="gemini_live_model_4_desc">Check pricing and quotas for your project before use.</string>
     <string name="gemini_live_model_custom_desc">Custom Live model</string>
     <string name="hint_claude_model">Model (sonnet)</string>
     <string name="hint_claude_effort">Effort (low)</string>
@@ -199,7 +199,7 @@
     <string name="link_offline_voice">Get offline voice engine (Sherpa-ONNX) ↗</string>
     <string name="switch_volume_ptt">Volume Down push-to-talk</string>
     <string name="switch_quiet_after_actions">Quiet after actions</string>
-    <string name="hint_quiet_after_actions">On: Live speaks only when you ask a question. Off: it can say a short sentence after it acts.</string>
+    <string name="hint_quiet_after_actions">Gemini stays quiet during actions and can ask for clarification.</string>
 
     <!-- Permissions, Capabilities, Routines & Notes -->
     <string name="perm_accessibility">Accessibility Controls</string>
@@ -287,6 +287,7 @@
     <string name="step_scroll">Scroll</string>
     <string name="step_wait">Wait</string>
     <string name="step_swipe">Swipe</string>
+    <string name="step_draw">Draw</string>
     <string name="step_open">Open</string>
     <string name="step_maps">Maps</string>
     <string name="step_youtube">YouTube</string>
@@ -331,4 +332,18 @@
     <string name="busy_queue_hint">New requests wait until the active task is done. Say \"no, …\" to change the active task. Live voice models decide for themselves.</string>
     <string name="busy_queued">Next (%1$d): %2$s</string>
     <string name="busy_cleared">Task stopped. The queue is empty now.</string>
+    <string name="live_reasoning">Gemini Live reasoning</string>
+    <string name="live_minimal">Fast</string>
+    <string name="live_low">Low</string>
+    <string name="live_medium">Medium</string>
+    <string name="skydive_desktop">Skydive setup for Mac and Windows ↗</string>
+    <string name="provider_tag_skydive_webrtc">ChatGPT WebRTC</string>
+    <string name="link_use_skydive">Sign in with Skydive (ChatGPT WebRTC)</string>
+    <string name="skydive_sign_in">Connect ChatGPT for Skydive</string>
+    <string name="skydive_reconnect">Reconnect Skydive</string>
+    <string name="skydive_opening">Opening ChatGPT sign-in for Skydive…</string>
+    <string name="skydive_signed_in">Connected to Skydive</string>
+    <string name="skydive_sign_in_required">Connect your ChatGPT account under Skydive in Settings first.</string>
+    <string name="skydive_note">Connects directly to OpenAI Skydive over WebRTC (same protocol as Mobile Dive). Requires a ChatGPT account with Skydive access (Pro, Business Premium, or Plus trial).</string>
+    <string name="skydive_status_connecting">Connecting to Skydive…</string>
 </resources>

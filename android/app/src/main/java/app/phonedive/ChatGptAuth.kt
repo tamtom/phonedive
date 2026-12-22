@@ -58,7 +58,7 @@ data class ChatGptModelInfo(
 }
 
 /**
- * Official policy-compliant OpenAI Sign in with ChatGPT (SIWC) PKCE OAuth.
+ * OpenAI Sign in with ChatGPT (SIWC) PKCE OAuth.
  * Uses `chatgpt.tokens.use.direct` against the public Responses API (`POST /v1/responses`),
  * drawing from the user's own ChatGPT Plus/Pro/Business unified token pool with `store: false`.
  */

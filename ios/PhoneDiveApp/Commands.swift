@@ -33,9 +33,12 @@ struct Cmd: Equatable, Sendable {
 
     var mutating: Bool { Self.mutatingVerbs.contains(verb) }
     var screenChanging: Bool { Self.screenChangingVerbs.contains(verb) }
+    var isDrawing: Bool { Self.drawingVerbs.contains(verb) }
+
+    static let drawingVerbs: Set<String> = ["stroke", "circle"]
 
     static let mutatingVerbs: Set<String> = [
-        "tap", "long", "double", "drag", "swipe", "scroll", "scroll_until", "pinch",
+        "tap", "long", "double", "drag", "swipe", "stroke", "circle", "scroll", "scroll_until", "pinch",
         "type", "replace", "type_enter", "search", "appsearch", "key", "enter", "hide_keyboard",
         "back", "home", "recents", "spotlight", "notifications", "quicksettings",
         "open", "settings", "maps", "navigate", "yt", "appstore", "playstore",
@@ -43,7 +46,7 @@ struct Cmd: Equatable, Sendable {
     ]
 
     static let screenChangingVerbs: Set<String> = [
-        "tap", "long", "double", "drag", "pinch", "scroll_until", "type_enter", "search", "appsearch",
+        "tap", "long", "double", "drag", "pinch", "scroll", "swipe", "scroll_until", "type_enter", "search", "appsearch",
         "enter", "hide_keyboard", "back", "home", "recents", "spotlight",
         "notifications", "quicksettings", "open", "settings", "maps", "navigate", "yt",
         "appstore", "playstore", "websearch", "whatsapp", "sms", "mail", "call", "shortcut", "timer", "alarm", "url"
@@ -56,6 +59,9 @@ enum Grammar {
         "longpress": "long", "long_press": "long", "hold": "long",
         "doubletap": "double", "double_tap": "double",
         "fling": "swipe", "zoom": "pinch", "write": "type", "input": "type",
+        "draw": "stroke", "sketch": "stroke", "trace": "stroke", "path": "stroke",
+        "draw_stroke": "stroke", "draw_path": "stroke", "polyline": "stroke", "curve": "stroke",
+        "oval": "circle", "ellipse": "circle",
         "submit_text": "type_enter", "type_submit": "type_enter",
         "clear_type": "replace", "rewrite": "replace",
         "scrolluntil": "scroll_until", "find": "scroll_until",
@@ -113,6 +119,22 @@ enum Grammar {
         return joined.isEmpty ? nil : joined
     }
 
+    private static func parseCoordNums(_ tokens: [Token]) -> [Int]? {
+        guard !tokens.isEmpty else { return nil }
+        var out: [Int] = []
+        out.reserveCapacity(tokens.count * 2)
+        for t in tokens {
+            guard !t.quoted else { return nil }
+            let parts = t.text.split(separator: ",", omittingEmptySubsequences: true)
+            guard !parts.isEmpty else { return nil }
+            for p in parts {
+                guard p.count <= 6, let n = Int(p) else { return nil }
+                out.append(n)
+            }
+        }
+        return out
+    }
+
     static func parse(_ input: String) -> Cmd? {
         var s = input.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "`")).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !s.isEmpty, !s.hasPrefix("```") else { return nil }
@@ -153,6 +175,8 @@ enum Grammar {
         let quoted = quotes.first
         let words = rest.filter { !$0.quoted && !$0.text.hasPrefix("#") && Int($0.text) == nil }
 
+        if ["tap", "long", "double", "drag", "swipe"].contains(verb),
+           nums.prefix(verb == "drag" || verb == "swipe" ? 4 : 2).contains(where: { !(0...1000).contains($0) }) { return nil }
         switch verb {
         case "tap", "long", "point", "box":
             if let ref {
@@ -197,6 +221,17 @@ enum Grammar {
         case "swipe":
             guard words.isEmpty && quotes.isEmpty && (nums.count == 4 || nums.count == 5) else { return nil }
             return Cmd(verb: verb, nums: Array(nums.prefix(5)), raw: s)
+        case "stroke":
+            guard let coords = parseCoordNums(rest), coords.count >= 4, coords.count <= 64, coords.count % 2 == 0 else {
+                return nil
+            }
+            return Cmd(verb: "stroke", nums: coords, raw: s)
+        case "circle":
+            guard let coords = parseCoordNums(rest), coords.count == 3 || coords.count == 4,
+                  coords[2] > 0, (coords.count < 4 || coords[3] > 0) else {
+                return nil
+            }
+            return Cmd(verb: "circle", nums: coords, raw: s)
         case "scroll":
             guard quotes.isEmpty && nums.isEmpty && words.count <= 1 else { return nil }
             let dir = words.first?.text.lowercased() ?? "down"
@@ -517,5 +552,225 @@ struct BusyRequest: Equatable, Sendable {
         let norm = Words.norm(raw)
         let steers = steerStarts.contains { norm == $0 || norm.hasPrefix($0 + " ") }
         return BusyRequest(queue: queueByDefault && !steers, text: raw)
+    }
+}
+
+// MARK: - Smooth Canvas Finger Drawing Trajectory (Pure / Testable)
+
+/// Pure, UIKit-free touch trajectory generator for multi-stroke finger drawing
+/// on any iOS drawing app (Apple Notes Markup, Freeform, Excalidraw, Sketchbook, etc.).
+public enum StrokeTrajectory {
+    public struct Point: Equatable, Sendable {
+        public let nx: Double
+        public let ny: Double
+
+        public init(nx: Double, ny: Double) {
+            self.nx = nx
+            self.ny = ny
+        }
+    }
+
+    public struct Plan: Equatable, Sendable {
+        public let points: [Point]
+        public let stepDelayMs: Int
+
+        public init(points: [Point], stepDelayMs: Int) {
+            self.points = points
+            self.stepDelayMs = stepDelayMs
+        }
+    }
+
+    private struct Px {
+        let x: Double
+        let y: Double
+    }
+
+    private static let minXFrac = 0.015
+    private static let maxXFrac = 0.985
+    private static let minYFrac = 0.055 // stay clear of Dynamic Island / status bar
+    private static let maxYFrac = 0.965 // stay clear of iOS Home indicator
+    private static let maxPoints = 48
+
+    private static func clampPx(_ x: Double, _ y: Double, w: Double, h: Double) -> Px {
+        Px(
+            x: min(max(x, w * minXFrac), w * maxXFrac),
+            y: min(max(y, h * minYFrac), h * maxYFrac)
+        )
+    }
+
+    /// Converts 0...1000 grid coordinate pairs into a smooth HID stroke plan with sharp-corner preservation.
+    public static func buildPolyline(gridNums: [Int], width: Double, height: Double) -> Plan? {
+        guard gridNums.count >= 4, gridNums.count % 2 == 0, width > 4, height > 4 else { return nil }
+        var raw: [Px] = []
+        raw.reserveCapacity(gridNums.count / 2)
+        var i = 0
+        while i + 1 < gridNums.count {
+            let gx = Double(min(max(gridNums[i], 0), 1000)) / 1000.0
+            let gy = Double(min(max(gridNums[i + 1], 0), 1000)) / 1000.0
+            let p = clampPx(gx * width, gy * height, w: width, h: height)
+            if let last = raw.last {
+                if hypot(p.x - last.x, p.y - last.y) >= 1.5 { raw.append(p) }
+            } else {
+                raw.append(p)
+            }
+            i += 2
+        }
+        guard !raw.isEmpty else { return nil }
+        if raw.count == 1 {
+            let p0 = raw[0]
+            let p1 = clampPx(p0.x + 2.0, p0.y, w: width, h: height)
+            return makePlan(from: [p0, p1], width: width, height: height)
+        }
+        if raw.count == 2 {
+            let seg = subdivideSegment(raw[0], raw[1], spacingPx: 16.0, minSteps: 4, maxSteps: 28)
+            return makePlan(from: seg, width: width, height: height)
+        }
+
+        // Split into smooth sub-chains at sharp bends (>= ~81 deg, e.g. triangular cat ears).
+        var chains: [[Px]] = []
+        var start = 0
+        for idx in 1..<(raw.count - 1) {
+            if isSharpCorner(raw[idx - 1], raw[idx], raw[idx + 1]) {
+                chains.append(Array(raw[start...idx]))
+                start = idx
+            }
+        }
+        chains.append(Array(raw[start...]))
+
+        var dense: [Px] = []
+        for chain in chains {
+            let smoothed = smoothChain(chain, w: width, h: height)
+            for pt in smoothed {
+                if let last = dense.last {
+                    if hypot(pt.x - last.x, pt.y - last.y) >= 1.0 { dense.append(pt) }
+                } else {
+                    dense.append(pt)
+                }
+            }
+        }
+        let sampled = resamplePreservingEnds(dense, spacingPx: 16.0, maxCount: maxPoints)
+        return makePlan(from: sampled, width: width, height: height)
+    }
+
+    /// Builds a closed geometric circle (3-arg: `ry == nil`) or exact 0...1000 grid ellipse (4-arg: `ry != nil`).
+    public static func buildCircle(
+        cx: Int,
+        cy: Int,
+        rx: Int,
+        ry: Int?,
+        width: Double,
+        height: Double
+    ) -> Plan? {
+        guard width > 4, height > 4, rx > 0, (ry ?? 1) > 0 else { return nil }
+        let cpx = Double(min(max(cx, 10), 990)) / 1000.0 * width
+        let cpy = Double(min(max(cy, 55), 960)) / 1000.0 * height
+        let rxPx: Double
+        let ryPx: Double
+        if let ry {
+            rxPx = Double(min(max(rx, 5), 480)) / 1000.0 * width
+            ryPx = Double(min(max(ry, 5), 480)) / 1000.0 * height
+        } else {
+            let r = Double(min(max(rx, 5), 480)) / 1000.0 * min(width, height)
+            rxPx = r
+            ryPx = r
+        }
+        let circPx = Double.pi * (3.0 * (rxPx + ryPx) - sqrt(max(1.0, (3.0 * rxPx + ryPx) * (rxPx + 3.0 * ryPx))))
+        let steps = min(max(Int(round(circPx / 18.0)), 20), 40)
+        // Slight +10 degree overlap past 360 so PencilKit / Freeform closes the loop cleanly.
+        let totalAngle = (2.0 * Double.pi) + (10.0 * Double.pi / 180.0)
+        var pts: [Px] = []
+        pts.reserveCapacity(steps + 1)
+        for i in 0...steps {
+            let a = (-Double.pi / 2.0) + (totalAngle * Double(i) / Double(steps))
+            let x = cpx + rxPx * cos(a)
+            let y = cpy + ryPx * sin(a)
+            pts.append(clampPx(x, y, w: width, h: height))
+        }
+        return makePlan(from: pts, width: width, height: height)
+    }
+
+    private static func makePlan(from pts: [Px], width: Double, height: Double) -> Plan? {
+        guard pts.count >= 2 else { return nil }
+        var totalLen = 0.0
+        for i in 1..<pts.count {
+            totalLen += hypot(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y)
+        }
+        let targetMs = min(max(totalLen * 0.42, 95.0), 520.0)
+        let steps = max(1, pts.count - 1)
+        let delayMs = min(max(Int(round(targetMs / Double(steps))), 8), 16)
+        let normalized = pts.map { Point(nx: $0.x / width, ny: $0.y / height) }
+        return Plan(points: normalized, stepDelayMs: delayMs)
+    }
+
+    private static func isSharpCorner(_ prev: Px, _ curr: Px, _ next: Px) -> Bool {
+        let ax = curr.x - prev.x, ay = curr.y - prev.y
+        let bx = next.x - curr.x, by = next.y - curr.y
+        let la = hypot(ax, ay), lb = hypot(bx, by)
+        guard la > 1e-3, lb > 1e-3 else { return false }
+        let dot = (ax * bx + ay * by) / (la * lb)
+        return dot < 0.15
+    }
+
+    private static func subdivideSegment(_ a: Px, _ b: Px, spacingPx: Double, minSteps: Int, maxSteps: Int) -> [Px] {
+        let len = hypot(b.x - a.x, b.y - a.y)
+        let steps = min(max(Int(round(len / spacingPx)), minSteps), maxSteps)
+        return (0...steps).map { i in
+            let t = Double(i) / Double(steps)
+            return Px(x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t)
+        }
+    }
+
+    private static func smoothChain(_ pts: [Px], w: Double, h: Double) -> [Px] {
+        if pts.count == 2 {
+            return subdivideSegment(pts[0], pts[1], spacingPx: 16.0, minSteps: 3, maxSteps: 18)
+        }
+        guard pts.count >= 3 else { return pts }
+        var out: [Px] = [pts[0]]
+        let subSteps = 4
+        for i in 0..<(pts.count - 1) {
+            let p1 = pts[i]
+            let p2 = pts[i + 1]
+            let p0 = i > 0 ? pts[i - 1] : Px(x: 2.0 * p1.x - p2.x, y: 2.0 * p1.y - p2.y)
+            let p3 = i + 2 < pts.count ? pts[i + 2] : Px(x: 2.0 * p2.x - p1.x, y: 2.0 * p2.y - p1.y)
+            for s in 1...subSteps {
+                let t = Double(s) / Double(subSteps)
+                let t2 = t * t
+                let t3 = t2 * t
+                let x = 0.5 * ((2.0 * p1.x) + (-p0.x + p2.x) * t +
+                    (2.0 * p0.x - 5.0 * p1.x + 4.0 * p2.x - p3.x) * t2 +
+                    (-p0.x + 3.0 * p1.x - 3.0 * p2.x + p3.x) * t3)
+                let y = 0.5 * ((2.0 * p1.y) + (-p0.y + p2.y) * t +
+                    (2.0 * p0.y - 5.0 * p1.y + 4.0 * p2.y - p3.y) * t2 +
+                    (-p0.y + 3.0 * p1.y - 3.0 * p2.y + p3.y) * t3)
+                out.append(clampPx(x, y, w: w, h: h))
+            }
+        }
+        return out
+    }
+
+    private static func resamplePreservingEnds(_ pts: [Px], spacingPx: Double, maxCount: Int) -> [Px] {
+        guard pts.count > 2 else { return pts }
+        var out: [Px] = [pts[0]]
+        var acc = 0.0
+        for i in 1..<(pts.count - 1) {
+            let prev = pts[i - 1]
+            let curr = pts[i]
+            acc += hypot(curr.x - prev.x, curr.y - prev.y)
+            let sharp = isSharpCorner(prev, curr, pts[i + 1])
+            if acc >= spacingPx || sharp {
+                out.append(curr)
+                acc = 0.0
+            }
+        }
+        out.append(pts[pts.count - 1])
+        if out.count <= maxCount { return out }
+        var capped: [Px] = []
+        capped.reserveCapacity(maxCount)
+        let last = out.count - 1
+        for i in 0..<maxCount {
+            let idx = min(last, max(0, Int(round(Double(i) * Double(last) / Double(maxCount - 1)))))
+            capped.append(out[idx])
+        }
+        return capped
     }
 }

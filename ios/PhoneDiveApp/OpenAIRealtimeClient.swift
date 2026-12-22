@@ -54,7 +54,7 @@ enum LivePrompt {
 }
 
 /// Full-duplex OpenAI Realtime API client (`wss://api.openai.com/v1/realtime`, 24 kHz PCM16 voice + live 768px screen + tools).
-/// 100% policy-compliant using the user's own OpenAI API key, with the same Skydive control loop as `GeminiLiveClient`.
+/// Uses the user's own OpenAI API key, with the same Skydive control loop as `GeminiLiveClient`.
 @MainActor
 final class OpenAIRealtimeClient: LiveSessionClient {
     var onPhase: ((PhoneDiveAttributes.ContentState.Phase, String) -> Void)?
@@ -79,6 +79,7 @@ final class OpenAIRealtimeClient: LiveSessionClient {
 
     private var ws: URLSessionWebSocketTask?
     private var sockID = 0
+    private var intentRevision = 0
     private var sessionReady = false
     private var closed = false
     private var pendingMessages: [String] = []
@@ -94,11 +95,15 @@ final class OpenAIRealtimeClient: LiveSessionClient {
     private var playbackEndsAt = Date.distantPast
 
     private(set) var micStreaming = false
+    private var micHealthy = true
+    private var quietAudio = Data()
+    private var queuedFollowUps: [String] = []
     private var userSpeaking = false
     private var userSpeakingSince = Date.distantPast
     private var modelBusy = false
     private var toolsRunning = 0
     private var lastActivityAt = Date()
+    private var trailingFrame: Task<Void, Never>?
     private var lastFrameAt = Date.distantPast
     private var lastViewportHash: UInt64 = 0
 
@@ -155,10 +160,12 @@ final class OpenAIRealtimeClient: LiveSessionClient {
                 let granted = await AVAudioApplication.requestRecordPermission()
                 guard granted else {
                     self.micStreaming = false
+                    self.micHealthy = false
                     self.onError?(L10n.t("error.mic_denied"))
                     return
                 }
                 guard self.micStreaming, !self.closed else { return }
+                self.micHealthy = true
                 self.startAudioEngine()
             }
         } else {
@@ -170,12 +177,29 @@ final class OpenAIRealtimeClient: LiveSessionClient {
     }
 
     func sendText(_ text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if toolsRunning > 0 || modelBusy {
+            let routed = BusyRequest.route(trimmed, queueByDefault: prefs.busyMode == .queue)
+            if routed.queue {
+                queuedFollowUps.append(routed.text)
+                onLog?("oai-rt: queued follow-up (\(queuedFollowUps.count)): \"\(routed.text.prefix(120))\"")
+                return
+            }
+            controller.cancelInFlightInput()
+        }
+        sendTextImmediate(trimmed)
+    }
+
+    private func sendTextImmediate(_ text: String) {
+        intentRevision &+= 1
         onLog?("oai-rt: typed: \"\(text.prefix(200))\"")
         recorder.begin()
         recorder.heard(text)
         loopGuard.reset()
         queuedToolCalls.removeAll()
         lastSettledObservation = nil
+        quietAudio.removeAll()
         stopPlayback()
         ensureConnected()
         lastActivityAt = Date()
@@ -215,8 +239,20 @@ final class OpenAIRealtimeClient: LiveSessionClient {
         guard toolsRunning == 0 && !isProcessingToolQueue else { return }
         guard force || micStreaming || modelBusy else { return }
         let now = Date()
-        if !force && now.timeIntervalSince(lastFrameAt) < 1.5 { return }
-        guard let frame = controller.latestFrame else { return }
+        let remaining = 1.5 - now.timeIntervalSince(lastFrameAt)
+        if !force && remaining > 0 {
+            // A shared display can go idle immediately after the last change in a burst.
+            if controller.sharingDisplay && trailingFrame == nil {
+                trailingFrame = Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .seconds(remaining))
+                    guard let self, !Task.isCancelled else { return }
+                    self.trailingFrame = nil
+                    self.pushScreenIfChanged(force: false)
+                }
+            }
+            return
+        }
+        guard controller.isReady, let frame = controller.latestFrame else { return }
         lastFrameAt = now
         let cgImage = frame.image
         let prevHash = lastViewportHash
@@ -226,7 +262,7 @@ final class OpenAIRealtimeClient: LiveSessionClient {
             guard let encoded = VisionEngine.encodeLiveFrame(cgImage: cgImage, maxDim: 768, quality: 0.75) else { return }
             await MainActor.run {
                 guard let self, self.sessionReady, !self.closed else { return }
-                guard self.toolsRunning == 0 && !self.isProcessingToolQueue else { return }
+                guard self.controller.isReady, self.lastFrameAt == now, self.toolsRunning == 0 && !self.isProcessingToolQueue else { return }
                 if sampleHash != 0 { self.lastViewportHash = sampleHash }
                 self.sendJSON([
                     "type": "conversation.item.create",
@@ -243,11 +279,13 @@ final class OpenAIRealtimeClient: LiveSessionClient {
         }
     }
 
-    private func pushScreenNow(cgImage: CGImage, visualHash: UInt64?) async -> (encodeMs: Int, wsMs: Int, bytes: Int) {
+    private func pushScreenNow(cgImage: CGImage, visualHash: UInt64?, observation: ScreenObservation? = nil) async -> (encodeMs: Int, wsMs: Int, bytes: Int) {
+        let socket = sockID
+        let marks = prefs.setOfMarks ? Array((observation?.elements ?? []).prefix(75)) : []
         let encoded = await Task.detached(priority: .userInitiated) {
-            VisionEngine.encodeLiveFrame(cgImage: cgImage, maxDim: 768, quality: 0.75)
+            VisionEngine.encodeLiveFrame(cgImage: cgImage, maxDim: marks.isEmpty ? 768 : 960, marks: marks)
         }.value
-        guard let encoded else { return (0, 0, 0) }
+        guard let encoded, socket == sockID, !closed, controller.isReady else { return (0, 0, 0) }
         lastFrameAt = Date()
         if let visualHash, visualHash != 0 {
             lastViewportHash = visualHash
@@ -336,6 +374,10 @@ final class OpenAIRealtimeClient: LiveSessionClient {
 
     private func disconnect() {
         sockID += 1
+        trailingFrame?.cancel()
+        trailingFrame = nil
+        lastViewportHash = 0
+        lastFrameAt = .distantPast
         sessionReady = false
         userSpeaking = false
         modelBusy = false
@@ -533,6 +575,12 @@ final class OpenAIRealtimeClient: LiveSessionClient {
             }
 
         case "input_audio_buffer.speech_started":
+            if !awaitingConfirm {
+                intentRevision &+= 1
+                queuedToolCalls.removeAll()
+                controller.cancelInFlightInput()
+            }
+            quietAudio.removeAll()
             lastActivityAt = now
             userSpeaking = true
             userSpeakingSince = now
@@ -585,10 +633,14 @@ final class OpenAIRealtimeClient: LiveSessionClient {
             agentTurn = ""
 
         case "response.audio.delta", "response.output_audio.delta":
-            if !actionMode, let b64 = ev["delta"] as? String, let pcm = Data(base64Encoded: b64) {
+            if let b64 = ev["delta"] as? String, let pcm = Data(base64Encoded: b64) {
                 modelBusy = true
                 lastActivityAt = now
-                playPCM24k(pcm)
+                if !actionMode {
+                    playPCM24k(pcm)
+                } else if quietAudio.count + pcm.count <= 480_000 {
+                    quietAudio.append(pcm)
+                }
             }
 
         case "response.audio_transcript.delta", "response.output_audio_transcript.delta", "response.text.delta", "response.output_text.delta":
@@ -619,16 +671,25 @@ final class OpenAIRealtimeClient: LiveSessionClient {
             lastActivityAt = now
             let said = agentTurn.trimmingCharacters(in: .whitespacesAndNewlines)
             if !said.isEmpty {
-                let isQuestion = actionMode && (said.hasSuffix("?") || said.hasSuffix("؟"))
-                let tag = !actionMode ? "spoken" : (isQuestion ? "muted, question" : "muted after action")
+                let isQuestion = actionMode && LiveQuestionDetector.isClarifyingQuestion(said)
+                let tag = !actionMode ? "spoken" : (isQuestion ? "clarification" : "muted after action")
                 onLog?("oai-rt: model (\(tag)): \"\(said.prefix(200))\"")
-                if isQuestion { onAgentTranscript?(said) }
+                if isQuestion {
+                    onAgentTranscript?(said)
+                    if !quietAudio.isEmpty { playPCM24k(quietAudio) }
+                }
                 if !actionMode || isQuestion { recorder.answered(said) }
                 recordTurn()
             }
+            quietAudio.removeAll()
             agentTurn = ""
             if toolsRunning == 0 && !isProcessingToolQueue && !awaitingConfirm {
-                onPhase?(micStreaming ? .listening : .idle, micStreaming ? L10n.t("status.listening") : L10n.t("status.ready"))
+                if !queuedFollowUps.isEmpty {
+                    let nextReq = queuedFollowUps.removeFirst()
+                    sendTextImmediate(nextReq)
+                } else {
+                    onPhase?(micStreaming ? .listening : .idle, micStreaming ? L10n.t("status.listening") : L10n.t("status.ready"))
+                }
             }
 
         case "error":
@@ -716,7 +777,7 @@ final class OpenAIRealtimeClient: LiveSessionClient {
                     let obs = await GeminiLiveClient.withTimeout(6, nil, {
                         await self.controller.observe(frame: frame, includeImage: false, annotateSoM: false)
                     })
-                    _ = await pushScreenNow(cgImage: frame.image, visualHash: hash)
+                    _ = await pushScreenNow(cgImage: frame.image, visualHash: hash, observation: obs)
                     if let obs {
                         screenSeq += 1
                         lastSettledObservation = (hash ?? 0, obs, screenSeq)
@@ -741,7 +802,6 @@ final class OpenAIRealtimeClient: LiveSessionClient {
                 resultText = await GeminiLiveClient.withTimeout(45, "Timed out: the phone did not finish this command in 45 s. Read the screen and decide the next step.") {
                     await self.runLiveCommands(args["commands"] as? String ?? "")
                 }
-                recorder.did(args["commands"] as? String ?? "")
                 recordTurn()
             default:
                 resultText = "Unknown tool \(item.name)"
@@ -788,24 +848,34 @@ final class OpenAIRealtimeClient: LiveSessionClient {
     }
 
     private func staleRefReason(for cmd: Cmd, liveObs: ScreenObservation?, liveHash: UInt64) -> String? {
+        if ["tap","long","double","swipe","drag"].contains(cmd.verb), !cmd.nums.isEmpty,
+           (lastViewportHash == 0 || liveHash != lastViewportHash) {
+            return "the displayed image changed before the gesture"
+        }
         let refs = [cmd.ref, cmd.ref2].compactMap { $0 }
         guard !refs.isEmpty else { return nil }
-        guard let cached = lastSettledObservation else {
-            return "no screen element table was read yet (refused #\(refs[0]))"
+        guard let cached = lastSettledObservation, let liveObs,
+              refs.allSatisfy({ liveObs.sameTarget($0, as: cached.obs) }) else {
+            return "missing or changed target #\(refs[0])"
         }
-        if liveHash != 0 && cached.hash == liveHash { return nil }
-        if let liveObs {
-            let allStillMatch = refs.allSatisfy { r in
-                guard let a = cached.obs.element(r), let b = liveObs.element(r) else { return false }
-                return Words.norm(a.label) == Words.norm(b.label)
-                    && hypot(Double(a.gridX - b.gridX), Double(a.gridY - b.gridY)) <= 45.0
-            }
-            if allStillMatch { return nil }
-        }
-        return "screen changed since Screen #\(cached.screenID); element #\(refs[0]) is stale"
+        return nil
     }
 
     private func runLiveCommands(_ raw: String) async -> String {
+        let revision = intentRevision
+        let socket = sockID
+        func interrupted() -> Bool {
+            Task.isCancelled || closed || revision != intentRevision || socket != sockID
+        }
+        let initialHealth = ExecutionHealthGate.check(
+            screenReady: controller.isReady,
+            inputReady: controller.inputReady,
+            voiceRequired: micStreaming,
+            micHealthy: micHealthy
+        )
+        if case .paused(let reason) = initialHealth {
+            return "Actions paused (\(reason)). No commands ran."
+        }
         let tTotal0 = CFAbsoluteTimeGetCurrent()
         let lines = GeminiLiveClient.splitCommands(raw)
         var parsedCmds: [Cmd] = []
@@ -817,7 +887,7 @@ final class OpenAIRealtimeClient: LiveSessionClient {
                 parseErrors.append("\(line) -> NOT RUN: invalid command.")
             }
         }
-        guard !parsedCmds.isEmpty else {
+        guard !parsedCmds.isEmpty, parseErrors.isEmpty else {
             return "Nothing ran: no valid command.\n\(parseErrors.joined(separator: "\n"))\nUse the command grammar, e.g. open \"YouTube\", tap #3, type \"lofi\", back, home."
         }
 
@@ -836,7 +906,7 @@ final class OpenAIRealtimeClient: LiveSessionClient {
                 } else {
                     liveObs = nil
                 }
-                return "NO-OP BLOCKED: This exact command already ran \(repeats) times on this unchanged screen with no visual effect. Try a different element, coordinate, or stop if done.\n\(liveObs?.describe().prefix(2200) ?? "")"
+                return "NO-OP BLOCKED: This exact command already ran \(repeats) times on this unchanged screen with no visual effect. Try a different element, coordinate, or stop if done.\n\(liveObs?.describe() ?? "")"
             }
         }
 
@@ -854,7 +924,7 @@ final class OpenAIRealtimeClient: LiveSessionClient {
             beforeObs = nil
         }
 
-        if let first = parsedCmds.first, let reason = staleRefReason(for: first, liveObs: beforeObs, liveHash: beforeHash) {
+        if let reason = parsedCmds.lazy.compactMap({ self.staleRefReason(for: $0, liveObs: beforeObs, liveHash: beforeHash) }).first {
             if let frame = beforeFrame {
                 _ = await pushScreenNow(cgImage: frame.image, visualHash: beforeHash)
             }
@@ -862,7 +932,7 @@ final class OpenAIRealtimeClient: LiveSessionClient {
                 screenSeq += 1
                 lastSettledObservation = (beforeHash, beforeObs, screenSeq)
             }
-            return "STALE SCREEN: \(reason). Nothing ran. Use the fresh [Screen #\(screenSeq)] table below:\n\(beforeObs?.describe().prefix(2200) ?? "")"
+            return "STALE SCREEN: \(reason). Nothing ran. Use the fresh [Screen #\(screenSeq)] table below:\n\(beforeObs?.describe() ?? "")"
         }
 
         var logs = parseErrors
@@ -872,6 +942,17 @@ final class OpenAIRealtimeClient: LiveSessionClient {
         var currentObs = beforeObs
 
         for (idx, cmd) in parsedCmds.enumerated() {
+            guard !interrupted() else { logs.append("stopped: interrupted"); break }
+            let stepHealth = ExecutionHealthGate.check(
+                screenReady: controller.isReady,
+                inputReady: controller.inputReady,
+                voiceRequired: micStreaming,
+                micHealthy: micHealthy
+            )
+            if case .paused(let reason) = stepHealth {
+                logs.append("paused before \(cmd.raw): \(reason)")
+                break
+            }
             if let risk = SafetyGuard.risk(for: cmd, observation: currentObs) {
                 let ok = await requestConfirmation(risk: risk)
                 if !ok {
@@ -879,50 +960,73 @@ final class OpenAIRealtimeClient: LiveSessionClient {
                     break
                 }
             }
+            guard !interrupted() else { logs.append("stopped: interrupted"); break }
+            if idx == 0, ["tap","long","double","swipe","drag"].contains(cmd.verb),
+               controller.currentViewportSample()?.visualHash != beforeHash {
+                logs.append("STALE SCREEN: the target changed before dispatch. Nothing ran.")
+                break
+            }
             onStep?(cmd.raw)
-            let stepBeforeSample = idx > 0 ? controller.currentViewportSample() : beforeSample
             let out = await controller.execute(cmd, observation: currentObs)
             logs.append("\(cmd.raw) -> \(out.note)")
+            guard out.ok, !interrupted() else { break }
+            recorder.did(cmd.raw)
             if cmd.mutating {
                 changedScreen = true
                 dominantAction = Self.mergeActionKind(dominantAction, Self.actionKind(for: cmd))
             }
-            if idx + 1 < parsedCmds.count && out.ok {
-                let nextCmd = parsedCmds[idx + 1]
-                if cmd.screenChanging {
-                    let midSettle = await controller.waitUntilSettled(before: stepBeforeSample, action: Self.actionKind(for: cmd))
-                    if let midSettle {
-                        currentObs = await controller.observe(frame: midSettle.frame, includeImage: false, annotateSoM: false)
-                        if midSettle.didChange && (nextCmd.ref != nil || nextCmd.ref2 != nil) {
-                            logs.append("stopped batch before \(nextCmd.raw): screen changed after \(cmd.raw), so old #N IDs are stale")
-                            break
-                        }
-                    }
-                } else if cmd.verb == "tap" && nextCmd.verb == "tap" {
-                    try? await Task.sleep(for: .milliseconds(80))
+            if idx + 1 < parsedCmds.count && (cmd.screenChanging || cmd.isDrawing) {
+                let next = parsedCmds[idx + 1]
+                if let obs = currentObs, let checked = await controller.nextBatchObservation(after: cmd, next: next, on: obs) {
+                    currentObs = checked
+                    continue
                 }
+                // Navigation invalidates all remaining references and visual coordinates.
+                logs.append("stopped before \(next.raw): inspect the updated screen and continue")
+                break
             }
         }
+        if interrupted() { return "Interrupted. Check the current screen before continuing." }
         let hidMs = Int(round((CFAbsoluteTimeGetCurrent() - tHid0) * 1000.0))
 
         let settleResult: SettleResult? = changedScreen
             ? await controller.waitUntilSettled(before: beforeSample, action: dominantAction)
             : nil
 
+        guard !interrupted(), controller.isReady else { return "Control interrupted. Read the screen again." }
         let finalFrame = settleResult?.frame ?? controller.latestFrame
         let afterSample = settleResult?.sample ?? finalFrame.flatMap { ViewportSample.from($0.image) }
         let afterHash = afterSample?.visualHash ?? beforeHash
         let didChange = settleResult?.didChange ?? (afterHash != beforeHash)
 
         let tOcr0 = CFAbsoluteTimeGetCurrent()
-        let afterObs: ScreenObservation? = if let frame = finalFrame {
+        var afterObs: ScreenObservation? = if let frame = finalFrame {
             await controller.observe(frame: frame, includeImage: false, annotateSoM: false)
         } else { nil }
+        if parsedCmds.count == 1, let singleCmd = parsedCmds.first, singleCmd.verb == "tap",
+           !didChange, !interrupted(), SafetyGuard.risk(for: singleCmd, observation: beforeObs) == nil {
+            switch ActionOutcomeVerifier.verify(cmd: singleCmd, before: beforeObs, after: afterObs, visuallyChanged: didChange, allowRetry: true) {
+            case .retryTarget(let freshTarget):
+                let retryCmd = Cmd(verb: "tap", ref: freshTarget.id, raw: "tap #\(freshTarget.id)")
+                let retryOut = await controller.execute(retryCmd, observation: afterObs)
+                if retryOut.ok {
+                    logs.append("auto-retry \(retryCmd.raw) -> \(retryOut.note)")
+                    if let retrySettle = await controller.waitUntilSettled(before: afterSample, action: .tapOrGesture) {
+                        afterObs = await controller.observe(frame: retrySettle.frame, includeImage: false, annotateSoM: false)
+                    }
+                }
+            case .unverified(let reason):
+                logs.append("verify: \(reason)")
+            case .verified:
+                break
+            }
+        }
         let ocrMs = Int(round((CFAbsoluteTimeGetCurrent() - tOcr0) * 1000.0))
 
+        guard !interrupted(), controller.isReady else { return "Control interrupted. Read the screen again." }
         var pushStats = (encodeMs: 0, wsMs: 0, bytes: 0)
         if let frame = finalFrame {
-            pushStats = await pushScreenNow(cgImage: frame.image, visualHash: afterHash)
+            pushStats = await pushScreenNow(cgImage: frame.image, visualHash: afterHash, observation: afterObs)
         }
         if let afterObs {
             screenSeq += 1
@@ -954,7 +1058,7 @@ final class OpenAIRealtimeClient: LiveSessionClient {
         } else {
             didChange ? "screen updated" : "no visual change"
         }
-        return "[Screen #\(screenSeq)] Executed:\n\(logs.joined(separator: "\n"))\nVisual: \(didChange ? "changed" : "unchanged") (\(reasonStr), \(settleMs)ms) | Text diff: \(diff)\(guardNote)\n\(afterObs?.describe().prefix(2200) ?? "")"
+        return "[Screen #\(screenSeq)] Executed:\n\(logs.joined(separator: "\n"))\nVisual: \(didChange ? "changed" : "unchanged") (\(reasonStr), \(settleMs)ms) | Text diff: \(diff)\(guardNote)\n\(afterObs?.describe() ?? "")"
     }
 
     private func requestConfirmation(risk: String) async -> Bool {

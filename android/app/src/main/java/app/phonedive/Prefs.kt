@@ -28,7 +28,7 @@ class Prefs(context: Context) {
     private fun put(name: String, value: Long) = sp.edit().putLong(name, value).apply()
 
     // ---- Active AI Provider ----
-    // "gemini_live" | "openai_realtime" | "openrouter" | "chatgpt" | "deepseek" | "gemini_flash" | "claude"
+    // "skydive" | "gemini_live" | "openai_realtime" | "openrouter" | "chatgpt" | "deepseek" | "gemini_flash" | "claude"
     var provider: String
         get() = sp.getString("provider", null) ?: if (!geminiKey.isNullOrBlank()) "gemini_live" else "deepseek"
         set(v) = put("provider", v)
@@ -39,6 +39,7 @@ class Prefs(context: Context) {
         set(v) = put("backup_provider", v)
 
     // ---- Models per provider ----
+    var geminiLiveReasoning: String get() = str("gemini_live_reasoning", "MINIMAL"); set(v) = put("gemini_live_reasoning", v)
     var geminiLiveModel: String get() = str("gemini_live_model", "gemini-live-1"); set(v) = put("gemini_live_model", v)
     var openaiRealtimeModel: String
         get() = when (val m = str("openai_realtime_model", "gpt-realtime-2.1")) {
@@ -118,7 +119,7 @@ class Prefs(context: Context) {
     var sttEngine: String get() = str("stt_engine", "gemini"); set(v) = put("stt_engine", v)
     var sttModel: String get() = str("stt_model", "gemini-transcribe-live-1"); set(v) = put("stt_model", v)
     /** Silence that ends an utterance, in milliseconds. Used by the Gemini speech-to-text. */
-    var pauseMs: Int get() = int("pause_ms", 1200); set(v) = put("pause_ms", v.coerceIn(400, 5000))
+    var pauseMs: Int get() = int("pause_ms", 800); set(v) = put("pause_ms", v.coerceIn(400, 5000))
 
     // ---- Natural Voice Output (TTS) ----
     // "off" (quiet, text card only) | "gemini_tts" (free Gemini neural Arabic+English) | "system" (Android / Sherpa-ONNX engine)
@@ -160,8 +161,14 @@ class Prefs(context: Context) {
     var chatGptExpiresAt: Long get() = long("cg_exp", 0L); set(v) = put("cg_exp", v)
     val chatGptSignedIn: Boolean get() = !chatGptAccessToken.isNullOrBlank() && !chatGptClientId.isNullOrBlank()
 
+    // ---- Skydive (ChatGPT Realtime WebRTC) Metadata ----
+    var skydiveAccountId: String? get() = sp.getString("sd_acct", null); set(v) = setOrRemove("sd_acct", v)
+    var skydiveExpiresAt: Long get() = long("sd_exp", 0L); set(v) = put("sd_exp", v)
+    val skydiveSignedIn: Boolean get() = !skydiveAccessToken.isNullOrBlank()
+
     val hasActiveCredentials: Boolean
         get() = when (provider) {
+            "skydive" -> skydiveSignedIn
             "gemini_live", "gemini_flash" -> !geminiKey.isNullOrBlank()
             "openai_realtime" -> !openaiKey.isNullOrBlank()
             "openrouter" -> !openrouterKey.isNullOrBlank()
@@ -172,6 +179,7 @@ class Prefs(context: Context) {
         }
 
     fun hasCredentialsFor(providerId: String): Boolean = when (providerId) {
+        "skydive" -> skydiveSignedIn
         "gemini_live", "gemini_flash" -> !geminiKey.isNullOrBlank()
         "openai_realtime" -> !openaiKey.isNullOrBlank()
         "openrouter" -> !openrouterKey.isNullOrBlank()
@@ -192,11 +200,20 @@ class Prefs(context: Context) {
     var openrouterKey: String? get() = getSecret("ork"); set(v) = setSecret("ork", v)
     var chatGptAccessToken: String? get() = getSecret("cg_at"); set(v) = setSecret("cg_at", v)
     var chatGptRefreshToken: String? get() = getSecret("cg_rt"); set(v) = setSecret("cg_rt", v)
+    var skydiveAccessToken: String? get() = getSecret("sd_at"); set(v) = setSecret("sd_at", v)
+    var skydiveRefreshToken: String? get() = getSecret("sd_rt"); set(v) = setSecret("sd_rt", v)
 
     fun clearChatGptTokens() {
         chatGptAccessToken = null
         chatGptRefreshToken = null
         chatGptExpiresAt = 0L
+    }
+
+    fun clearSkydiveTokens() {
+        skydiveAccessToken = null
+        skydiveRefreshToken = null
+        skydiveAccountId = null
+        skydiveExpiresAt = 0L
     }
 
     private fun setOrRemove(name: String, v: String?) {

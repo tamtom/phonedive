@@ -538,6 +538,13 @@ final class SpeechTranscriber {
 
         let request = SFSpeechAudioBufferRecognitionRequest()
         request.shouldReportPartialResults = true
+        request.taskHint = .dictation
+        // Improve mixed Arabic-English recognition by biasing common app & tech nouns (Action #2).
+        request.contextualStrings = [
+            "PhoneDive", "WhatsApp", "YouTube", "Instagram", "Spotify", "Safari", "Freeform",
+            "Notes", "Maps", "Settings", "Calculator", "App Store", "Gmail", "ChatGPT",
+            "Gemini", "Claude", "DeepSeek", "OpenRouter", "Wi-Fi", "Bluetooth", "Screenshot"
+        ]
         sfRequest = request
 
         sfTask = AudioTapBridge.startRecognitionTask(recognizer: recognizer, request: request) { [weak self] text, isFinal, errMsg in
