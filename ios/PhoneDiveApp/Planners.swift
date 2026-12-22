@@ -332,3 +332,228 @@ struct ClaudeBridgePlanner: Planner {
         _ = try? await URLSession.shared.data(for: req)
     }
 }
+
+// MARK: - 5. OpenRouter Planner (any OpenAI-compatible chat model, one key)
+
+extension OpenRouterCatalog {
+    /// Loads the live model list. The call needs no key. The presets come first, then the other models by name.
+    static func fetchModels() async throws -> [OpenRouterModelInfo] {
+        var req = URLRequest(url: URL(string: "https://openrouter.ai/api/v1/models")!)
+        req.httpMethod = "GET"
+        req.timeoutInterval = 20
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        req.setValue("https://github.com/tamtom/phonedive", forHTTPHeaderField: "HTTP-Referer")
+        req.setValue("PhoneDive", forHTTPHeaderField: "X-Title")
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200...299).contains(code) else {
+            throw PlannerError(L10n.f("planner.http", "OpenRouter", code))
+        }
+        let models = parseModels(data)
+        guard !models.isEmpty else { throw PlannerError(L10n.t("openrouter.models_empty")) }
+        return models
+    }
+}
+
+/// An HTTP failure from OpenRouter. The planner reads the code to decide on a retry.
+private struct OpenRouterHTTPError: Error {
+    let code: Int
+    let detail: String
+    var lower: String { detail.lowercased() }
+
+    var asPlannerError: PlannerError {
+        PlannerError(detail.isEmpty ? L10n.f("planner.http", "OpenRouter", code) : L10n.f("planner.http_detail", "OpenRouter", code, detail))
+    }
+
+    /// 429 and 5xx are temporary.
+    var isTransient: Bool { code == 429 || (500...599).contains(code) }
+
+    /// A text-only model answers 400, 404 or 422 with a message about image input.
+    var rejectsImage: Bool {
+        guard [400, 404, 422].contains(code), !rejectsReasoning else { return false }
+        return ["image", "vision", "multimodal", "modalit"].contains { lower.contains($0) }
+    }
+
+    /// A plain 400 with no useful message. A retry with no image can help.
+    var isGenericBadRequest: Bool { code == 400 && !rejectsReasoning && !rejectsImage }
+
+    var rejectsReasoning: Bool {
+        (code == 400 || code == 422) && lower.contains("reasoning")
+    }
+}
+
+struct OpenRouterPlanner: Planner {
+    let apiKey: String
+    let model: String
+    var name: String { "openrouter:\(model)" }
+
+    private static let retryDelays: [Double] = [0.4, 1.0]
+
+    func stream(turn: PlannerTurn, onText: @escaping @MainActor @Sendable (String) async -> Void) async throws {
+        let visionKey = "openrouter:\(model)"
+        var includeImage = turn.imageBase64 != nil && !DeepSeekVisionCache.shared.isTextOnly(visionKey)
+        var includeReasoning = true
+        var retries = 0
+        var adjustments = 0
+        while true {
+            let emitted = FailoverEmissionFlag()
+            do {
+                try await streamOnce(turn: turn, includeImage: includeImage, includeReasoning: includeReasoning, emitted: emitted, onText: onText)
+                return
+            } catch let err as OpenRouterHTTPError {
+                if Task.isCancelled { throw CancellationError() }
+                // A text-only model: drop the image once and remember it for the next turns.
+                if includeImage, err.rejectsImage, adjustments < 3 {
+                    DeepSeekVisionCache.shared.markTextOnly(visionKey)
+                    includeImage = false
+                    adjustments += 1
+                    continue
+                }
+                if includeReasoning, err.rejectsReasoning, adjustments < 3 {
+                    includeReasoning = false
+                    adjustments += 1
+                    continue
+                }
+                // An unclear 400 with an image: try once with no image, but do not remember it.
+                if includeImage, err.isGenericBadRequest, adjustments < 3 {
+                    includeImage = false
+                    adjustments += 1
+                    continue
+                }
+                if err.isTransient, retries < Self.retryDelays.count, !emitted.emitted {
+                    try await Task.sleep(for: .seconds(Self.retryDelays[retries]))
+                    retries += 1
+                    continue
+                }
+                throw err.asPlannerError
+            } catch {
+                if FailoverRunner.isCancellation(error) { throw error }
+                // A dropped connection before the first token is safe to retry.
+                if !emitted.emitted, retries < Self.retryDelays.count, error is URLError {
+                    try await Task.sleep(for: .seconds(Self.retryDelays[retries]))
+                    retries += 1
+                    continue
+                }
+                throw error
+            }
+        }
+    }
+
+    private func streamOnce(
+        turn: PlannerTurn,
+        includeImage: Bool,
+        includeReasoning: Bool,
+        emitted: FailoverEmissionFlag,
+        onText: @escaping @MainActor @Sendable (String) async -> Void
+    ) async throws {
+        let userContent: Any
+        if includeImage, let img = turn.imageBase64 {
+            userContent = [
+                ["type": "text", "text": turn.text],
+                ["type": "image_url", "image_url": ["url": "data:image/jpeg;base64,\(img)"]]
+            ]
+        } else {
+            userContent = turn.text
+        }
+        var body: [String: Any] = [
+            "model": model,
+            "stream": true,
+            "max_tokens": turn.thinking ? 2200 : 700,
+            "provider": ["sort": "latency"],
+            "messages": [
+                ["role": "system", "content": turn.system],
+                ["role": "user", "content": userContent]
+            ]
+        ]
+        if includeReasoning {
+            body["reasoning"] = ["effort": turn.thinking ? "low" : "minimal", "exclude": true]
+        }
+        if !turn.thinking { body["temperature"] = 0.15 }
+
+        var req = URLRequest(url: URL(string: "https://openrouter.ai/api/v1/chat/completions")!)
+        req.httpMethod = "POST"
+        req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        req.setValue("https://github.com/tamtom/phonedive", forHTTPHeaderField: "HTTP-Referer")
+        req.setValue("PhoneDive", forHTTPHeaderField: "X-Title")
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+        req.httpBody = try JSONSerialization.data(withJSONObject: body)
+
+        let (bytes, resp) = try await URLSession.shared.bytes(for: req)
+        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200...299).contains(code) else {
+            let detail = await readErrorDetail(from: bytes)
+            throw OpenRouterHTTPError(code: code, detail: detail)
+        }
+        for try await line in bytes.lines {
+            try Task.checkCancellation()
+            guard line.hasPrefix("data:") else { continue }
+            let payload = String(line.dropFirst(5)).trimmingCharacters(in: .whitespaces)
+            if payload == "[DONE]" { break }
+            guard let data = payload.data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
+            // A stream can fail after the 200 status. OpenRouter then sends an error object.
+            if let err = obj["error"] as? [String: Any] {
+                let msg = err["message"] as? String ?? L10n.t("planner.openrouter_error")
+                let errCode = err["code"] as? Int ?? 0
+                if !emitted.emitted, errCode != 0 { throw OpenRouterHTTPError(code: errCode, detail: msg) }
+                throw PlannerError(msg)
+            }
+            guard let choices = obj["choices"] as? [[String: Any]],
+                  let delta = choices.first?["delta"] as? [String: Any],
+                  let text = delta["content"] as? String, !text.isEmpty else { continue }
+            emitted.mark()
+            await onText(text)
+        }
+    }
+}
+
+// MARK: - 6. Failover Planner (primary + ordered backups)
+
+/// Runs a turn on the primary planner. If the primary fails before it emits any text, the same turn runs on the next backup.
+/// It never runs a backup after the primary emitted text, because that would repeat the output.
+struct FailoverPlanner: Planner {
+    /// The primary planner first, then the backups in order.
+    let candidates: [any Planner]
+    /// Called on a failover with the failed name, the next name, and the error text.
+    let onFailover: @Sendable (_ failed: String, _ next: String, _ reason: String) -> Void
+    private let sticky = FailoverStartIndex()
+
+    init(
+        primary: any Planner,
+        fallbacks: [any Planner],
+        onFailover: @escaping @Sendable (_ failed: String, _ next: String, _ reason: String) -> Void = { _, _, _ in }
+    ) {
+        self.candidates = [primary] + fallbacks
+        self.onFailover = onFailover
+    }
+
+    var name: String { candidates.map(\.name).joined(separator: " → ") }
+
+    func stream(turn: PlannerTurn, onText: @escaping @MainActor @Sendable (String) async -> Void) async throws {
+        let order = FailoverRunner.order(count: candidates.count, start: sticky.current)
+        let list = candidates
+        let notify = onFailover
+        let used = try await FailoverRunner.run(
+            order: order,
+            attempt: { index, flag in
+                try await list[index].stream(turn: turn) { chunk in
+                    if !chunk.isEmpty { flag.mark() }
+                    await onText(chunk)
+                }
+            },
+            onFailover: { failed, next, error in
+                notify(list[failed].name, list[next].name, error.localizedDescription)
+            }
+        )
+        sticky.set(used)
+    }
+
+    func warm(system: String) async {
+        if let first = candidates.first { await first.warm(system: system) }
+    }
+
+    func end(taskID: String) async {
+        for planner in candidates { await planner.end(taskID: taskID) }
+    }
+}

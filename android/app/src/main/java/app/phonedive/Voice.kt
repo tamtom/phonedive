@@ -52,6 +52,10 @@ class Voice(private val context: Context, private val prefs: Prefs, private val 
     private var geminiBlockedUntil = 0L
     private var testPcm: File? = null
     private var testDry = false
+    private var echoInput: NativeEchoInput? = null
+    private var aecFailed = false
+    private var lastSpokenText = ""
+    private var lastSpokenEndedAt = 0L
 
     val listening get() = wanted
     val isFollowUp get() = inFollowUp
@@ -124,6 +128,7 @@ class Voice(private val context: Context, private val prefs: Prefs, private val 
             pttHeld = false
             stt.stop()
             runCatching { recognizer?.cancel() }
+            closeEchoInput()
             listener.onListening(false, false)
         }
     }
@@ -137,16 +142,43 @@ class Voice(private val context: Context, private val prefs: Prefs, private val 
             wanted = false
             stt.release()
             runCatching { recognizer?.destroy() }; recognizer = null
+            closeEchoInput()
             tts.release()
         }
+    }
+
+    private fun closeEchoInput() {
+        runCatching { echoInput?.close() }
+        echoInput = null
+    }
+
+    private fun ensureEchoInput(): NativeEchoInput? {
+        if (Build.VERSION.SDK_INT < 33 || !prefs.nativeAecEnabled || aecFailed) return null
+        echoInput?.let { return it }
+        return runCatching {
+            NativeEchoInput.open(
+                onFailure = { reason ->
+                    L.w(TAG, "Native AEC failed ($reason) -> falling back to standard microphone")
+                    onMain { aecFailed = true; closeEchoInput() }
+                },
+                onRead = {
+                    L.i(TAG, "Native AEC confirmed: recognizer reading processed audio")
+                }
+            )
+        }.onFailure {
+            L.i(TAG, "Standard microphone (Native AEC unavailable: ${it.message})")
+            aecFailed = true
+        }.getOrNull().also { echoInput = it }
     }
 
     fun say(text: String, force: Boolean = false, then: (() -> Unit)? = null) {
         onMain {
             val wasListening = wanted
             val wasFollowUp = inFollowUp
+            lastSpokenText = text
             if (wasListening) { stt.stop(); runCatching { recognizer?.cancel() } }
             tts.speak(text, force = force) {
+                lastSpokenEndedAt = SystemClock.uptimeMillis()
                 if (then != null) then.invoke()
                 else if (wanted && (!singleShot || wasFollowUp) && !tts.speaking) begin()
             }
@@ -192,6 +224,13 @@ class Voice(private val context: Context, private val prefs: Prefs, private val 
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE_DETECTION_ALLOWED_LANGUAGES, langs)
                 putExtra(RecognizerIntent.EXTRA_ENABLE_LANGUAGE_SWITCH, RecognizerIntent.LANGUAGE_SWITCH_QUICK_RESPONSE)
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE_SWITCH_ALLOWED_LANGUAGES, langs)
+            }
+        }
+        ensureEchoInput()?.let { aec ->
+            runCatching { aec.attach(this) }.onFailure {
+                L.w(TAG, "Native AEC attach failed (${it.message}) -> standard microphone")
+                aecFailed = true
+                closeEchoInput()
             }
         }
     }
@@ -297,8 +336,21 @@ class Voice(private val context: Context, private val prefs: Prefs, private val 
         if (wanted) begin()
     }
 
+    private fun isSelfEcho(heard: String): Boolean {
+        if (lastSpokenText.isBlank()) return false
+        val sinceEnd = SystemClock.uptimeMillis() - lastSpokenEndedAt
+        if (tts.speaking) return EchoFilter.isEcho(heard, lastSpokenText)
+        if (sinceEnd in 0..1400L) return EchoFilter.isDelayedEcho(heard, lastSpokenText)
+        return false
+    }
+
     /** One final text from one of the two engines. */
     private fun deliver(t: String) {
+        if (t.isNotEmpty() && isSelfEcho(t)) {
+            L.i(TAG, "ignored self-speech echo: $t")
+            if (wanted && !singleShot && engine == ENGINE_ANDROID) restart()
+            return
+        }
         val near = pttHeld || singleShot || peakRms >= NEAR_FIELD_RMS
         peakRms = 0f
         L.i(TAG, "final (near=$near, oneShot=$singleShot, stt=${if (engine == ENGINE_GEMINI) "gemini" else "android"}): $t")
@@ -358,6 +410,15 @@ class Voice(private val context: Context, private val prefs: Prefs, private val 
         override fun onError(error: Int) {
             if (engine != ENGINE_ANDROID) return
             L.d(TAG, "recognizer error $error (onDevice=$onDevice, oneShot=$singleShot)")
+            // If Native AEC pipe was attached but never consumed by this ROM's recognizer, drop AEC immediately.
+            val aec = echoInput
+            if (aec != null && !aec.consumed && (error == SpeechRecognizer.ERROR_AUDIO || error == SpeechRecognizer.ERROR_CLIENT || error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY)) {
+                L.w(TAG, "Recognizer did not consume Native AEC pipe (err=$error) -> switching to standard microphone")
+                aecFailed = true
+                closeEchoInput()
+                restart(150, recreate = true)
+                return
+            }
             when (error) {
                 SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> {
                     if (singleShot && !pttHeld) stop()

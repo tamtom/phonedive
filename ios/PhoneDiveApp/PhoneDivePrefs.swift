@@ -9,6 +9,7 @@ public enum AIProvider: String, CaseIterable, Identifiable, Codable, Sendable {
     case deepseek = "deepseek"
     case geminiFlash = "gemini_flash"
     case claude = "claude"
+    case openrouter = "openrouter"
 
     public var id: String { rawValue }
 
@@ -24,6 +25,7 @@ public enum AIProvider: String, CaseIterable, Identifiable, Codable, Sendable {
         case .deepseek: return "DeepSeek"
         case .geminiFlash: return "Gemini Flash"
         case .claude: return "Claude Bridge"
+        case .openrouter: return "OpenRouter"
         }
     }
 
@@ -153,6 +155,22 @@ final class PhoneDivePrefs {
     var bridgeUrl: String {
         didSet { defaults.set(bridgeUrl, forKey: "bridge_url") }
     }
+    /// The main OpenRouter model id (`vendor/model`).
+    var openrouterModel: String {
+        didSet { defaults.set(openrouterModel, forKey: "openrouter_model") }
+    }
+    /// The optional OpenRouter model for a failover turn. An empty string means none.
+    var openrouterBackupModel: String {
+        didSet { defaults.set(openrouterBackupModel, forKey: "openrouter_backup_model") }
+    }
+    /// The model list from the last live refresh of the OpenRouter catalog.
+    var openrouterModels: [OpenRouterModelInfo] {
+        didSet { defaults.set(try? JSONEncoder().encode(openrouterModels), forKey: "openrouter_models_json") }
+    }
+    /// The provider for a failover turn: `"auto"`, `"off"`, or the raw value of a turn-based provider.
+    var backupProvider: String {
+        didSet { defaults.set(backupProvider, forKey: "backup_provider") }
+    }
 
     // Voice & Speech
     var micMode: MicMode {
@@ -258,6 +276,9 @@ final class PhoneDivePrefs {
     var openaiKey: String {
         didSet { setSecret("oak", value: openaiKey) }
     }
+    var openrouterKey: String {
+        didSet { setSecret("ork", value: openrouterKey) }
+    }
     var chatGptAccessToken: String? {
         didSet { setSecret("cg_at", value: chatGptAccessToken ?? "") }
     }
@@ -276,6 +297,19 @@ final class PhoneDivePrefs {
         case .chatgpt: return chatGptSignedIn
         case .deepseek: return !deepseekKey.isEmpty
         case .claude: return !bridgeUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        case .openrouter: return !openrouterKey.isEmpty
+        }
+    }
+
+    /// True when a turn-based provider has the credentials that it needs.
+    func hasCredentials(for provider: AIProvider) -> Bool {
+        switch provider {
+        case .geminiLive, .openaiRealtime: return false
+        case .geminiFlash: return !geminiKey.isEmpty
+        case .chatgpt: return chatGptSignedIn
+        case .deepseek: return !deepseekKey.isEmpty
+        case .claude: return !bridgeUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        case .openrouter: return !openrouterKey.isEmpty
         }
     }
 
@@ -315,6 +349,11 @@ final class PhoneDivePrefs {
         self.claudeModel = d.string(forKey: "claude_model") ?? "sonnet"
         self.claudeEffort = d.string(forKey: "claude_effort") ?? "low"
         self.bridgeUrl = d.string(forKey: "bridge_url") ?? "http://127.0.0.1:8765"
+        self.openrouterModel = d.string(forKey: "openrouter_model") ?? OpenRouterCatalog.defaultModel
+        self.openrouterBackupModel = d.string(forKey: "openrouter_backup_model") ?? ""
+        self.openrouterModels = d.data(forKey: "openrouter_models_json")
+            .flatMap { try? JSONDecoder().decode([OpenRouterModelInfo].self, from: $0) } ?? []
+        self.backupProvider = d.string(forKey: "backup_provider") ?? "auto"
 
         self.micMode = MicMode(rawValue: d.string(forKey: "mic_mode") ?? "live") ?? .live
         self.followUpSeconds = d.object(forKey: "follow_up_sec") as? Int ?? 8
@@ -360,6 +399,7 @@ final class PhoneDivePrefs {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         self.deepseekKey = savedDsk.isEmpty ? seedDsk : savedDsk
         self.openaiKey = Self.readKeychain(service: "app.phonedive.secrets", account: "oak") ?? ""
+        self.openrouterKey = Self.readKeychain(service: "app.phonedive.secrets", account: "ork") ?? ""
 
         self.chatGptAccessToken = Self.readKeychain(service: "app.phonedive.secrets", account: "cg_at")
         self.chatGptRefreshToken = Self.readKeychain(service: "app.phonedive.secrets", account: "cg_rt")

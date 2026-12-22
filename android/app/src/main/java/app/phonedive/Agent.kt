@@ -52,6 +52,8 @@ class Agent(private val svc: AgentService) {
     private var earlyOpenSince = 0L
     private var earlyOpened: String? = null
     @Volatile private var taskRunning = false
+    private var pausedTaskText: String? = null
+    private var lastTaskSummary: String = ""
 
     val busy get() = taskRunning && taskJob?.isActive == true
     val waiting get() = reply != null
@@ -175,6 +177,14 @@ class Agent(private val svc: AgentService) {
 
         val task = current
         if (busy && task != null) {
+            // 0-LLM instant pause / quiet / status commands even while a task is running!
+            when (QuickCommandMatcher.match(text)) {
+                QuickCommand.Wait -> { pauseActiveTask(); return }
+                QuickCommand.Quiet -> { setSpokenQuiet(true); return }
+                QuickCommand.Talk -> { setSpokenQuiet(false); return }
+                QuickCommand.Status -> { announceStatus(); return }
+                else -> {}
+            }
             // Anti-hijack rule: ignore distant room speech while a task is actively running!
             if (!nearField) {
                 log("ignored faint background speech during task: $text")
@@ -226,6 +236,11 @@ class Agent(private val svc: AgentService) {
         if (trimmed.isEmpty()) return
         svc.overlay.hideAnswer()
         svc.overlay.hideCommandBar()
+
+        // 0. Zero-LLM 0ms Instant Voice Control Commands (pause, resume, quiet, talk, status, close app, split screen).
+        QuickCommandMatcher.match(trimmed)?.let { qc ->
+            if (handleQuickCommand(qc)) return
+        }
 
         // If a Live session (Gemini Live / OpenAI Realtime) is running and user typed a request, route straight into it.
         if (liveClient != null && (prefs.provider == "gemini_live" || prefs.provider == "openai_realtime")) {
@@ -406,11 +421,170 @@ class Agent(private val svc: AgentService) {
         }
     }
 
-    private fun makePlanner(): Planner? = when (prefs.provider) {
+    private fun handleQuickCommand(qc: QuickCommand): Boolean {
+        when (qc) {
+            QuickCommand.Stop -> {
+                if (busy || reply != null) stopTask(spoken = true)
+                return true
+            }
+            QuickCommand.Wait -> {
+                pauseActiveTask()
+                return true
+            }
+            QuickCommand.Resume -> {
+                val resumeText = pausedTaskText ?: return false
+                pausedTaskText = null
+                log("quick resume: $resumeText")
+                startTask(resumeText, null)
+                return true
+            }
+            QuickCommand.Quiet -> {
+                setSpokenQuiet(true)
+                return true
+            }
+            QuickCommand.Talk -> {
+                setSpokenQuiet(false)
+                return true
+            }
+            QuickCommand.Status -> {
+                announceStatus()
+                return true
+            }
+            QuickCommand.Home -> { runInstant(listOf("home")); return true }
+            QuickCommand.Back -> { runInstant(listOf("back")); return true }
+            QuickCommand.ScrollDown -> { runInstant(listOf("scroll down")); return true }
+            QuickCommand.ScrollUp -> { runInstant(listOf("scroll up")); return true }
+            QuickCommand.CloseApp -> {
+                runQuickAction { svc.executor.closeCurrentApp() }
+                return true
+            }
+            QuickCommand.CloseAll -> {
+                runQuickAction(confirmQuestion = uiRes.getString(R.string.confirm_close_all_apps)) {
+                    svc.executor.closeAllApps()
+                }
+                return true
+            }
+            is QuickCommand.SplitApps -> {
+                runQuickAction { svc.executor.splitApps(qc.firstApp, qc.secondApp) }
+                return true
+            }
+        }
+    }
+
+    private fun pauseActiveTask() {
+        val active = current
+        if (active != null) {
+            pausedTaskText = active.text
+            lastTaskSummary = active.log.lastOrNull() ?: active.text
+        }
+        taskRunning = false
+        reply?.cancel(); reply = null
+        taskJob?.cancel(CancellationException("pause"))
+        liveClient?.stopPlayback()
+        svc.voice.quiet()
+        svc.overlay.hideConfirm()
+        svc.overlay.agentText(uiRes.getString(R.string.quick_paused_say_continue), 3500)
+        svc.overlay.state(restState())
+    }
+
+    private fun setSpokenQuiet(quiet: Boolean) {
+        prefs.quietAfterActions = quiet
+        if (quiet) {
+            prefs.ttsMode = "off"
+            svc.voice.quiet()
+            liveClient?.stopPlayback()
+            svc.overlay.agentText(uiRes.getString(R.string.quick_muted_replies), 2000)
+        } else {
+            prefs.ttsMode = if (!prefs.geminiKey.isNullOrBlank()) "gemini_tts" else "system"
+            val msg = uiRes.getString(R.string.quick_voice_on)
+            svc.overlay.agentText(msg, 2000)
+            svc.voice.say(msg, force = true)
+        }
+    }
+
+    private fun announceStatus() {
+        val active = current
+        val summary = when {
+            active != null -> {
+                val latest = active.log.lastOrNull()
+                if (latest != null) uiRes.getString(R.string.quick_status_working_fmt, active.text.take(40), latest.take(60))
+                else uiRes.getString(R.string.quick_status_starting_fmt, active.text.take(60))
+            }
+            pausedTaskText != null -> uiRes.getString(R.string.quick_status_paused_fmt, pausedTaskText!!.take(60))
+            lastTaskSummary.isNotBlank() -> uiRes.getString(R.string.quick_status_last_fmt, lastTaskSummary.take(80))
+            else -> uiRes.getString(R.string.quick_status_idle)
+        }
+        svc.overlay.showAnswer(summary, anchorBounds = null, onFollowUp = { sendFollowUp(it) })
+        svc.voice.say(summary)
+    }
+
+    private fun runQuickAction(confirmQuestion: String? = null, block: suspend () -> Outcome) {
+        taskJob?.cancel()
+        prefetch?.cancel(); prefetch = null
+        taskRunning = true
+        taskJob = scope.launch {
+            try {
+                if (confirmQuestion != null) {
+                    val outcome = confirmWithUser(confirmQuestion)
+                    if (outcome != ConfirmOutcome.APPROVED) {
+                        svc.overlay.agentText(Prompt.declined(svc, userArabic), 1800)
+                        return@launch
+                    }
+                }
+                svc.overlay.state(AgentState.ACTING)
+                val out = block()
+                lastTaskSummary = out.note
+                log("quick action -> ${out.note}")
+                if (!out.ok) svc.overlay.agentText(out.note, 2500)
+            } finally {
+                taskRunning = false
+            }
+            svc.overlay.state(AgentState.DONE)
+            delay(160)
+            if (!busy && reply == null) enterFollowUpIfSmart()
+        }
+    }
+
+    private fun makeSinglePlanner(providerId: String): Planner? = when (providerId) {
+        "openrouter" -> prefs.openrouterKey?.let { OpenRouterPlanner(it, prefs.openrouterModel) }
         "chatgpt" -> if (prefs.chatGptSignedIn) ChatGptPlanner(chatGptAuth, prefs.chatGptModel, prefs.chatGptEffectiveEffort(prefs.chatGptModel)) else null
         "deepseek" -> prefs.deepseekKey?.let { DeepSeekPlanner(it, prefs.deepseekModel) }
         "gemini_flash", "gemini_live" -> prefs.geminiKey?.let { GeminiFlashPlanner(it, prefs.geminiFlashModel) }
-        else -> BridgePlanner(prefs.bridgeUrl, prefs.claudeModel, prefs.claudeEffort)
+        "claude" -> prefs.bridgeUrl.takeIf { it.isNotBlank() }?.let { BridgePlanner(it, prefs.claudeModel, prefs.claudeEffort) }
+        else -> null
+    }
+
+    private fun makePlanner(): Planner? {
+        val primary = makeSinglePlanner(prefs.provider) ?: return null
+        val backups = ArrayList<Planner>()
+        // 1. OpenRouter model-level backup (instant failover to second OpenRouter model on the same key)
+        if (prefs.provider == "openrouter") {
+            val backupModel = prefs.openrouterBackupModel.trim()
+            val key = prefs.openrouterKey
+            if (!key.isNullOrBlank() && backupModel.isNotEmpty() && backupModel != prefs.openrouterModel) {
+                backups += OpenRouterPlanner(key, backupModel)
+            }
+        }
+        // 2. Cross-provider automatic failover (when configured)
+        val bp = prefs.backupProvider
+        if (bp != "off") {
+            if (bp == "auto") {
+                val order = listOf("openrouter", "gemini_flash", "deepseek", "chatgpt")
+                for (cand in order) {
+                    if (cand == prefs.provider) continue
+                    makeSinglePlanner(cand)?.let { backups += it }
+                }
+            } else if (bp != prefs.provider) {
+                makeSinglePlanner(bp)?.let { backups += it }
+            }
+        }
+        if (backups.isEmpty()) return primary
+        return FailoverPlanner(primary, backups) { from, to, reason ->
+            log("backup failover: $from failed ($reason) -> switching to $to")
+            main.post {
+                svc.overlay.detail(uiRes.getString(R.string.status_failover_fmt, to.substringBefore(':')))
+            }
+        }
     }
 
     // ---- Instant & Macro Execution ----
@@ -520,6 +694,7 @@ class Agent(private val svc: AgentService) {
             val hint = when (prefs.provider) {
                 "chatgpt" -> uiRes.getString(R.string.err_signin_chatgpt)
                 "gemini_flash", "gemini_live" -> uiRes.getString(R.string.err_add_gemini_key)
+                "openrouter" -> uiRes.getString(R.string.err_add_openrouter_key)
                 else -> uiRes.getString(R.string.err_add_deepseek_key)
             }
             svc.overlay.agentText(hint, 4500)
@@ -853,6 +1028,7 @@ class Agent(private val svc: AgentService) {
         if (cmd.verb == "scroll") lastScroll = cmd.raw
         val out = svc.executor.run(cmd, obs)
         task.log += "${cmd.raw} -> ${out.note}"
+        lastTaskSummary = "${cmd.raw} -> ${out.note}"
         if (out.ok) {
             val el = cmd.ref?.let { obs.element(it) }
             task.trace += MacroStep(

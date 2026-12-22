@@ -25,7 +25,7 @@ let package = Package(
                 "PhoneDiveBridge.h", "PhoneDivePrefs.swift", "Planners.swift", "Prompt.swift",
                 "VisionEngine.swift", "VoiceIO.swift"
             ],
-            sources: ["Commands.swift", "Words.swift", "AppCatalog.swift", "ModelPrompts.swift"]
+            sources: ["Commands.swift", "Words.swift", "AppCatalog.swift", "ModelPrompts.swift", "OpenRouter.swift", "Failover.swift"]
         ),
         .testTarget(name: "CellUseTests", dependencies: ["CellUse"]),
         .testTarget(name: "CellUseTunnelTests", dependencies: ["CellUseTunnel"]),

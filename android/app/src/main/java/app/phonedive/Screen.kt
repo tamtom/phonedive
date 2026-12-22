@@ -49,6 +49,7 @@ class Observation(
     val windowId: Int = -1,
     val sensitiveSystemDialog: Boolean = false,
     val takenAt: Long = SystemClock.uptimeMillis(),
+    val splitPanes: List<WindowBox> = emptyList(),
 ) {
     var image: String? = null
     var somAnnotated: Boolean = false
@@ -92,6 +93,9 @@ class Observation(
             if (e.label.isNotEmpty()) append(' ').append(quote(e.label))
             if (e.value.isNotEmpty()) append(" = ").append(quote(e.value))
             append(" (").append(gridX(e.bounds.centerX())).append(',').append(gridY(e.bounds.centerY())).append(')')
+            SplitState.paneTagForPoint(e.bounds.centerX(), e.bounds.centerY(), splitPanes)?.let {
+                append(" [").append(it).append(']')
+            }
             for (f in e.flags) append(" [").append(f).append(']')
             append('\n')
         }
@@ -152,6 +156,21 @@ class Screen(private val svc: AgentService) {
         var sensitive = false
 
         val windows = runCatching { svc.windows }.getOrDefault(emptyList())
+        val winBoxes = windows.mapNotNull { win ->
+            val r = Rect().also(win::getBoundsInScreen)
+            if (r.isEmpty) return@mapNotNull null
+            val kind = when (win.type) {
+                AccessibilityWindowInfo.TYPE_APPLICATION -> WindowBox.Kind.APP
+                AccessibilityWindowInfo.TYPE_SPLIT_SCREEN_DIVIDER -> WindowBox.Kind.DIVIDER
+                else -> WindowBox.Kind.OTHER
+            }
+            val rPkg = win.root?.packageName?.toString().orEmpty()
+            if (kind == WindowBox.Kind.APP && rPkg == svc.packageName) return@mapNotNull null
+            WindowBox(kind, rPkg, if (rPkg.isNotEmpty()) appLabel(rPkg) else "", r.left, r.top, r.right, r.bottom)
+        }
+        val splitPanes = SplitState.panes(winBoxes, w, h)
+        val splitPkgs = splitPanes.mapTo(HashSet()) { it.pkg }
+
         val roots = ArrayList<AccessibilityNodeInfo>()
         val activeWin = windows.firstOrNull { it.isActive && it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
         val activePkg = activeWin?.root?.packageName?.toString()
@@ -171,7 +190,7 @@ class Screen(private val svc: AgentService) {
             val rPkg = root.packageName?.toString().orEmpty()
             if (rPkg == svc.packageName) continue
             if (rPkg in sensitivePackages) sensitive = true
-            if (win.type == AccessibilityWindowInfo.TYPE_APPLICATION && activePkg != null && rPkg != activePkg) continue
+            if (win.type == AccessibilityWindowInfo.TYPE_APPLICATION && activePkg != null && rPkg != activePkg && rPkg !in splitPkgs) continue
             if (pkg.isEmpty() && win.type == AccessibilityWindowInfo.TYPE_APPLICATION) {
                 pkg = rPkg
                 if (winId < 0) winId = win.id
@@ -220,17 +239,19 @@ class Screen(private val svc: AgentService) {
             }
         }
         for (root in roots) walk(root, false, 0)
-        return Observation(pkg, appLabel(pkg), out, w, h, keyboard, svc.windowSerial, winId, sensitive)
+        return Observation(pkg, appLabel(pkg), out, w, h, keyboard, svc.windowSerial, winId, sensitive, splitPanes = splitPanes)
     }
 
     /**
      * Captures a crisp 960px Q78 screenshot without PhoneDive's own overlays.
-     * On API 34+, takeScreenshotOfWindow shoots ONLY the active app window (zero blink, zero MediaProjection prompt).
+     * On API 34+, takeScreenshotOfWindow shoots ONLY the active app window (zero blink, zero MediaProjection prompt),
+     * unless split-screen is active (in which case full-display capture shows both panes).
      * When [somFor] is provided, draws compact Set-of-Marks (#N) badges on the image sent to the VLM.
      */
     suspend fun captureClean(maxDim: Int = 960, quality: Int = 78, somFor: Observation? = null): String? {
         var bmp: Bitmap? = null
-        if (Build.VERSION.SDK_INT >= 34) {
+        val isSplit = somFor?.splitPanes?.size?.let { it >= 2 } == true
+        if (Build.VERSION.SDK_INT >= 34 && !isSplit) {
             val win = runCatching { svc.windows }.getOrDefault(emptyList())
                 .firstOrNull { it.isActive && it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
             val r = Rect().also { win?.getBoundsInScreen(it) }

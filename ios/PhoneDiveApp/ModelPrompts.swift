@@ -112,6 +112,7 @@ public enum ModelPromptProfile: String, CaseIterable, Sendable {
     case deepseek = "deepseek"
     case geminiFlash = "gemini_flash"
     case claude = "claude"
+    case openrouter = "openrouter"
 
     public var isLive: Bool {
         self == .geminiLive || self == .openaiRealtime
@@ -144,6 +145,8 @@ public enum ModelPrompts {
             return geminiFlashPrompt(languageMode: normalized)
         case .claude:
             return claudePrompt(languageMode: normalized)
+        case .openrouter:
+            return openRouterPrompt(languageMode: normalized)
         }
     }
 
@@ -366,6 +369,23 @@ public enum ModelPrompts {
         answer "It is 4:10 PM and battery is 82%."
         done "device_info"
         """
+    }
+
+    // MARK: - 3b. OpenRouter (any OpenAI-compatible chat model, turn-based streaming)
+
+    /// OpenRouter routes to many vendors. The crisp ChatGPT turn prompt fits, plus a short vendor-neutral output rule.
+    private static func openRouterPrompt(languageMode: String) -> String {
+        let base = chatGptPrompt(languageMode: languageMode)
+        let note = """
+        # Model-Neutral Output
+        - Start the first line with a command verb. Never write reasoning, `<think>` tags, or a preamble.
+        - Keep every reply short. One screen step needs one to six lines.
+
+        """
+        guard let range = base.range(of: "# Examples") else { return base + "\n\n" + note }
+        var out = base
+        out.insert(contentsOf: note + "\n", at: range.lowerBound)
+        return out
     }
 
     // MARK: - 4. DeepSeek (deepseek-flash / deepseek-chat — Thinking Disabled, Text-First, KV-Cache Prefix)

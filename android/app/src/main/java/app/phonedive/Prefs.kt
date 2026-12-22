@@ -28,10 +28,15 @@ class Prefs(context: Context) {
     private fun put(name: String, value: Long) = sp.edit().putLong(name, value).apply()
 
     // ---- Active AI Provider ----
-    // "gemini_live" | "openai_realtime" | "chatgpt" | "deepseek" | "gemini_flash" | "claude"
+    // "gemini_live" | "openai_realtime" | "openrouter" | "chatgpt" | "deepseek" | "gemini_flash" | "claude"
     var provider: String
         get() = sp.getString("provider", null) ?: if (!geminiKey.isNullOrBlank()) "gemini_live" else "deepseek"
         set(v) = put("provider", v)
+
+    /** Automatic backup failover for turn-based providers: "auto" | "off" | provider id. */
+    var backupProvider: String
+        get() = str("backup_provider", "auto")
+        set(v) = put("backup_provider", v)
 
     // ---- Models per provider ----
     var geminiLiveModel: String get() = str("gemini_live_model", "gemini-live-1"); set(v) = put("gemini_live_model", v)
@@ -73,7 +78,12 @@ class Prefs(context: Context) {
     }
     var chatGptModelsCache: String get() = str("chatgpt_models_cache", ""); set(v) = put("chatgpt_models_cache", v)
     var deepseekModel: String get() = str("deepseek_model", "deepseek-flash"); set(v) = put("deepseek_model", v)
-    /** Adaptive reasoning mode for turn-based planners (DeepSeek, Gemini Flash, ChatGPT): "auto" | "off" | "low". */
+    var openrouterModel: String get() = str("openrouter_model", OpenRouterCatalog.DEFAULT_MODEL); set(v) = put("openrouter_model", v)
+    var openrouterBackupModel: String get() = str("openrouter_backup_model", ""); set(v) = put("openrouter_backup_model", v)
+    var openrouterModelsJson: String get() = str("openrouter_models_json", ""); set(v) = put("openrouter_models_json", v)
+    val openrouterModels: List<OpenRouterModelInfo>
+        get() = OpenRouterModelInfo.listFromJson(openrouterModelsJson).ifEmpty { OpenRouterCatalog.curated }
+    /** Adaptive reasoning mode for turn-based planners (OpenRouter, DeepSeek, Gemini Flash, ChatGPT): "auto" | "off" | "low". */
     var thinkingMode: String get() = str("thinking_mode", "auto"); set(v) = put("thinking_mode", v)
     var claudeModel: String get() = str("claude_model", "sonnet"); set(v) = put("claude_model", v)
     var claudeEffort: String get() = str("claude_effort", "low"); set(v) = put("claude_effort", v)
@@ -100,6 +110,8 @@ class Prefs(context: Context) {
     val language get() = languageList.first()
     val languageList get() = languages.split(',').map { it.trim() }.filter { it.isNotEmpty() }.ifEmpty { listOf("en-US", "ar-JO") }
     var onDeviceSpeech: Boolean get() = bool("on_device_speech", true); set(v) = put("on_device_speech", v)
+    /** Android 13+ hardware AEC pipe for SpeechRecognizer so voice works while videos/TTS play out loud. */
+    var nativeAecEnabled: Boolean get() = bool("native_aec_enabled", true); set(v) = put("native_aec_enabled", v)
     /** Speech-to-text: "gemini" (Arabic + English; falls back to Android with no key or no network) | "android". */
     var sttEngine: String get() = str("stt_engine", "gemini"); set(v) = put("stt_engine", v)
     var sttModel: String get() = str("stt_model", "gemini-transcribe-live-1"); set(v) = put("stt_model", v)
@@ -150,11 +162,22 @@ class Prefs(context: Context) {
         get() = when (provider) {
             "gemini_live", "gemini_flash" -> !geminiKey.isNullOrBlank()
             "openai_realtime" -> !openaiKey.isNullOrBlank()
+            "openrouter" -> !openrouterKey.isNullOrBlank()
             "chatgpt" -> chatGptSignedIn
             "deepseek" -> !deepseekKey.isNullOrBlank()
             "claude" -> bridgeUrl.isNotBlank()
             else -> true
         }
+
+    fun hasCredentialsFor(providerId: String): Boolean = when (providerId) {
+        "gemini_live", "gemini_flash" -> !geminiKey.isNullOrBlank()
+        "openai_realtime" -> !openaiKey.isNullOrBlank()
+        "openrouter" -> !openrouterKey.isNullOrBlank()
+        "chatgpt" -> chatGptSignedIn
+        "deepseek" -> !deepseekKey.isNullOrBlank()
+        "claude" -> bridgeUrl.isNotBlank()
+        else -> false
+    }
 
     // ---- Encrypted Secrets (Android Keystore AES-GCM) ----
     var deepseekKey: String?
@@ -164,6 +187,7 @@ class Prefs(context: Context) {
         get() = getSecret("gmk") ?: BuildConfig.SEED_GEMINI_KEY.takeIf { it.isNotBlank() }?.also { setSecret("gmk", it) }
         set(v) = setSecret("gmk", v)
     var openaiKey: String? get() = getSecret("oak"); set(v) = setSecret("oak", v)
+    var openrouterKey: String? get() = getSecret("ork"); set(v) = setSecret("ork", v)
     var chatGptAccessToken: String? get() = getSecret("cg_at"); set(v) = setSecret("cg_at", v)
     var chatGptRefreshToken: String? get() = getSecret("cg_rt"); set(v) = setSecret("cg_rt", v)
 

@@ -551,6 +551,69 @@ class Executor(private val svc: AgentService) {
         return Outcome(tapRes.ok, "opened ${component.packageName} and tapped \"${match.label}\"")
     }
 
+    /** Closes the foreground app via Recents swipe-up, then returns home. */
+    suspend fun closeCurrentApp(): Outcome {
+        if (!svc.performGlobalAction(AccessibilityService.GLOBAL_ACTION_RECENTS)) {
+            return Outcome(false, "could not open recent apps")
+        }
+        delay(440)
+        val (w, h) = svc.screen.size()
+        swipe(w * 0.50f, h * 0.62f, w * 0.50f, h * 0.14f, 220)
+        delay(280)
+        svc.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME)
+        return Outcome(true, "closed foreground app")
+    }
+
+    /** Closes all recent apps via the OEM Clear All button (or swipes up cards), then returns home. */
+    suspend fun closeAllApps(): Outcome {
+        if (!svc.performGlobalAction(AccessibilityService.GLOBAL_ACTION_RECENTS)) {
+            return Outcome(false, "could not open recent apps")
+        }
+        delay(480)
+        val obs = svc.screen.tree()
+        val clearHints = listOf("clear all", "close all", "dismiss all", "مسح الكل", "إغلاق الكل", "اغلاق الكل")
+        val clearBtn = obs.elements.firstOrNull { el ->
+            val n = Words.norm(el.label)
+            clearHints.any { n == it || n.contains(it) }
+        }
+        if (clearBtn != null) {
+            pointer(Cmd("tap", ref = clearBtn.id, raw = "tap #${clearBtn.id}"), obs)
+            delay(320)
+        } else {
+            val (w, h) = svc.screen.size()
+            repeat(4) {
+                swipe(w * 0.50f, h * 0.62f, w * 0.50f, h * 0.14f, 200)
+                delay(240)
+            }
+        }
+        svc.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME)
+        return Outcome(true, "closed recent apps")
+    }
+
+    /** Opens two installed apps side-by-side in Android split-screen mode. */
+    suspend fun splitApps(firstApp: String, secondApp: String): Outcome {
+        val c1 = svc.apps.find(firstApp) ?: return Outcome(false, "could not find \"$firstApp\"")
+        val c2 = svc.apps.find(secondApp) ?: return Outcome(false, "could not find \"$secondApp\"")
+        if (!svc.apps.launch(c1)) return Outcome(false, "could not open \"$firstApp\"")
+        val until = SystemClock.uptimeMillis() + 2200
+        while (svc.rootInActiveWindow?.packageName?.toString() != c1.packageName && SystemClock.uptimeMillis() < until) {
+            delay(50)
+        }
+        delay(220)
+        val toggled = svc.performGlobalAction(AccessibilityService.GLOBAL_ACTION_TOGGLE_SPLIT_SCREEN)
+        delay(550)
+        val ok2 = runCatching {
+            val intent = Intent(Intent.ACTION_MAIN)
+                .addCategory(Intent.CATEGORY_LAUNCHER)
+                .setComponent(c2)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_LAUNCH_ADJACENT or Intent.FLAG_ACTIVITY_MULTIPLE_TASK)
+            svc.startActivity(intent)
+            true
+        }.getOrDefault(false)
+        if (!ok2) svc.apps.launch(c2)
+        return Outcome(toggled || ok2, "split ${c1.packageName} with ${c2.packageName}")
+    }
+
     private suspend fun doubleTap(x: Float, y: Float): Boolean {
         val p = Path().apply { moveTo(x, y) }
         val d = GestureDescription.Builder()

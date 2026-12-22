@@ -4,6 +4,7 @@ package app.phonedive
 enum class ModelPromptProfile(val id: String) {
     GEMINI_LIVE("gemini_live"),
     OPENAI_REALTIME("openai_realtime"),
+    OPENROUTER("openrouter"),
     CHATGPT("chatgpt"),
     DEEPSEEK("deepseek"),
     GEMINI_FLASH("gemini_flash"),
@@ -33,6 +34,7 @@ object ModelPrompts {
         return when (profile) {
             ModelPromptProfile.GEMINI_LIVE -> geminiLivePrompt(normalized, quietAfterActions)
             ModelPromptProfile.OPENAI_REALTIME -> openaiRealtimePrompt(normalized, quietAfterActions)
+            ModelPromptProfile.OPENROUTER -> chatGptPrompt(normalized)
             ModelPromptProfile.CHATGPT -> chatGptPrompt(normalized)
             ModelPromptProfile.DEEPSEEK -> deepSeekPrompt(normalized)
             ModelPromptProfile.GEMINI_FLASH -> geminiFlashPrompt(normalized)

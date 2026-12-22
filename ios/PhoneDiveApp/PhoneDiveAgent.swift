@@ -44,6 +44,11 @@ final class PhoneDiveAgent {
     @ObservationIgnored private var earlyOpenedBundle: String?
     @ObservationIgnored private var followUpTask: Task<Void, Never>?
     @ObservationIgnored private var debugBridge: AnyObject?
+    /// The text of a task that the user paused with "wait". "Resume" runs it again.
+    private(set) var pausedTask: String?
+    /// The newest task of this app run. "What are you doing" reads its action log.
+    @ObservationIgnored private var currentAgentTask: AgentTask?
+    @ObservationIgnored private var quickTask: Task<Void, Never>?
 
     init() {
         let p = PhoneDivePrefs()
@@ -174,6 +179,8 @@ final class PhoneDiveAgent {
         sessionActive = false
         BackgroundKeepAlive.shared.release("session")
         runTask?.cancel(); runTask = nil
+        quickTask?.cancel(); quickTask = nil
+        pausedTask = nil
         followUpTask?.cancel(); followUpTask = nil
         transcriber.stop()
         speaker.stop()
@@ -287,15 +294,20 @@ final class PhoneDiveAgent {
         let text = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
         liveTranscript = text
-        lastTaskText = text
         errorBanner = nil
         beginIslandTask(userText: text)
 
+        // 0. Instant voice commands (0 LLM calls). The whole utterance must match.
+        // A pending Yes/No question keeps its own words ("go on", "stop"), so it goes first.
+        if pendingConfirmQuestion == nil, let quick = QuickCommandMatcher.match(text),
+           runQuickCommand(quick, spoken: text) {
+            return
+        }
+        lastTaskText = text
+        pausedTask = nil
+
         if Words.isStop(text) {
-            runTask?.cancel(); runTask = nil
-            speaker.stop()
-            resolveConfirm(false)
-            setPhase(.idle, status: Prompt.stopped(lang: uiLang(for: text)))
+            performStop(spoken: text)
             return
         }
 
@@ -334,6 +346,150 @@ final class PhoneDiveAgent {
             }
             await self.runTurnBasedTask(text)
         }
+    }
+
+    // MARK: - Instant Voice Commands (0 LLM calls)
+
+    /// Stops the active task, the speech, and any open question.
+    private func performStop(spoken: String) {
+        runTask?.cancel(); runTask = nil
+        pausedTask = nil
+        speaker.stop()
+        resolveConfirm(false)
+        setPhase(.idle, status: Prompt.stopped(lang: uiLang(for: spoken)))
+    }
+
+    /// Shows a short message in the status line. The old status returns after two seconds.
+    private func flashStatus(_ text: String) {
+        let previous = statusText
+        let phaseAtFlash = phase
+        statusText = text
+        updateLiveActivity()
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(2))
+            guard let self, self.statusText == text, self.phase == phaseAtFlash else { return }
+            self.statusText = previous
+            self.updateLiveActivity()
+        }
+    }
+
+    /// Runs one quick command. Returns `false` when the command does not apply, so the request goes on to the AI.
+    private func runQuickCommand(_ command: QuickCommand, spoken: String) -> Bool {
+        appendLog("quick: \(command.rawValue)")
+        let live = prefs.provider.isLive
+        switch command {
+        case .stop:
+            performStop(spoken: spoken)
+
+        case .wait:
+            // A live session runs its own task, so the model handles the words.
+            if live { return false }
+            guard runTask != nil else {
+                flashStatus(loc("quick.nothing_running"))
+                scheduleFollowUpIfNeeded(forceListen: true)
+                return true
+            }
+            pausedTask = lastTaskText
+            runTask?.cancel(); runTask = nil
+            speaker.stop()
+            setPhase(.idle, status: loc("status.paused"), detail: lastTaskText)
+            // The microphone stays ready for "go on".
+            scheduleFollowUpIfNeeded(forceListen: true)
+
+        case .resume:
+            if live { return false }
+            guard let task = pausedTask else {
+                flashStatus(loc("quick.nothing_to_resume"))
+                scheduleFollowUpIfNeeded(forceListen: true)
+                return true
+            }
+            pausedTask = nil
+            appendLog("quick: resume \"\(task)\"")
+            flashStatus(locf("quick.resuming", task))
+            handle(task)
+
+        case .quiet:
+            prefs.ttsMode = .off
+            prefs.quietAfterActions = true
+            speaker.stop()
+            flashStatus(loc("quick.quiet_on"))
+            if live { applySettingsIfActive() }
+            if runTask == nil { scheduleFollowUpIfNeeded(forceListen: true) }
+
+        case .talk:
+            prefs.ttsMode = prefs.geminiKey.isEmpty ? .system : .gemini
+            prefs.quietAfterActions = false
+            flashStatus(loc("quick.talk_on"))
+            if live {
+                applySettingsIfActive()
+            } else {
+                transcriber.setPaused(true)
+                speaker.speak(loc("quick.talk_on"))
+            }
+
+        case .home:
+            runDeviceQuickCommand(label: "home") { agent in
+                _ = await agent.controller.execute(Cmd(verb: "home", raw: "home"), observation: nil)
+            }
+        case .back:
+            runDeviceQuickCommand(label: "back") { agent in
+                _ = await agent.controller.execute(Cmd(verb: "back", raw: "back"), observation: nil)
+            }
+        case .scrollDown:
+            runDeviceQuickCommand(label: "scroll down") { agent in
+                _ = await agent.controller.execute(Cmd(verb: "scroll", word: "down", raw: "scroll down"), observation: nil)
+            }
+        case .scrollUp:
+            runDeviceQuickCommand(label: "scroll up") { agent in
+                _ = await agent.controller.execute(Cmd(verb: "scroll", word: "up", raw: "scroll up"), observation: nil)
+            }
+        case .closeApp:
+            runDeviceQuickCommand(label: "close app") { agent in
+                let c = agent.controller
+                _ = await c.execute(Cmd(verb: "recents", raw: "recents"), observation: nil)
+                try? await Task.sleep(for: .milliseconds(650))
+                // The App Switcher shows the front app as the middle card. A swipe up closes it.
+                _ = await c.execute(Cmd(verb: "swipe", nums: [500, 520, 500, 60, 220], raw: "swipe 500 520 500 60 220"), observation: nil)
+                try? await Task.sleep(for: .milliseconds(350))
+                _ = await c.execute(Cmd(verb: "home", raw: "home"), observation: nil)
+            }
+
+        case .status:
+            presentAnswer(statusAnswer())
+            scheduleFollowUpIfNeeded()
+        }
+        return true
+    }
+
+    /// Runs a phone action for a quick command. A running task stops first, because the user takes control.
+    private func runDeviceQuickCommand(label: String, _ body: @escaping @MainActor (PhoneDiveAgent) async -> Void) {
+        if runTask != nil {
+            runTask?.cancel(); runTask = nil
+            speaker.stop()
+        }
+        quickTask?.cancel()
+        setPhase(.acting, status: loc("status.acting"), detail: label)
+        quickTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            if !self.controller.hasSession { _ = await self.controller.connect() }
+            await body(self)
+            guard !Task.isCancelled else { return }
+            if self.runTask == nil, self.phase == .acting {
+                self.setPhase(.idle, status: self.loc("status.done"))
+                self.scheduleFollowUpIfNeeded()
+            }
+        }
+    }
+
+    /// The answer for "what are you doing". It reads the newest action log and calls no AI.
+    private func statusAnswer() -> String {
+        guard let task = currentAgentTask else { return loc("quick.status_none") }
+        let steps = task.log.suffix(3).map { entry -> String in
+            entry.components(separatedBy: " -> ").first ?? entry
+        }
+        let list = steps.isEmpty ? loc("quick.status_no_steps") : steps.joined(separator: ", ")
+        let key = runTask != nil ? "quick.status_working" : "quick.status_last"
+        return locf(key, task.text, list)
     }
 
     private func runTurnBasedTask(_ text: String) async {
@@ -376,6 +532,7 @@ final class PhoneDiveAgent {
         }
 
         let task = AgentTask(text: text)
+        currentAgentTask = task
         var loopGuard = LoopProgressGuard(maxNoOpRepeats: 2)
         var turnNum = 0
         let taskStartedAt = Date()
@@ -518,7 +675,8 @@ final class PhoneDiveAgent {
         }
 
         await planner.end(taskID: task.id)
-        setPhase(.idle, status: loc("status.stopped"))
+        // A cancelled task already has its own status (Stopped or Paused). Do not replace it.
+        if !Task.isCancelled { setPhase(.idle, status: loc("status.stopped")) }
     }
 
     private func processStreamedLine(_ line: String, task: AgentTask, obs: ScreenObservation, arabic: Bool) async -> (done: Bool, stopTurn: Bool, mutated: Bool, actionKind: ScreenSettleTracker.ActionKind?) {
@@ -655,8 +813,9 @@ final class PhoneDiveAgent {
         memory.saveMacro(SkillMacro(name: name, trigger: trigger, steps: steps, taughtByUser: true))
     }
 
-    private func makePlanner() -> (any Planner)? {
-        switch prefs.provider {
+    /// The planner for one provider. It is `nil` when the provider has no credentials or no turn-based mode.
+    private func makeSinglePlanner(_ provider: AIProvider, openrouterModelOverride: String? = nil) -> (any Planner)? {
+        switch provider {
         case .chatgpt:
             guard prefs.chatGptSignedIn else { return nil }
             return ChatGptPlanner(auth: chatGptAuth, model: prefs.chatGptModel,
@@ -669,8 +828,53 @@ final class PhoneDiveAgent {
             return GeminiFlashPlanner(apiKey: prefs.geminiKey, model: prefs.geminiFlashModel)
         case .claude:
             return ClaudeBridgePlanner(baseURL: prefs.bridgeUrl, model: prefs.claudeModel, effort: prefs.claudeEffort)
+        case .openrouter:
+            guard !prefs.openrouterKey.isEmpty else { return nil }
+            let model = (openrouterModelOverride ?? prefs.openrouterModel).trimmingCharacters(in: .whitespacesAndNewlines)
+            return OpenRouterPlanner(apiKey: prefs.openrouterKey, model: model.isEmpty ? OpenRouterCatalog.defaultModel : model)
         case .geminiLive, .openaiRealtime:
             return nil
+        }
+    }
+
+    /// The provider order for the `auto` backup. Claude Bridge is only a backup when the user picks it.
+    private static let autoBackupOrder: [AIProvider] = [.openrouter, .chatgpt, .deepseek, .geminiFlash]
+
+    /// The primary planner, wrapped with the backups when the user set any.
+    private func makePlanner() -> (any Planner)? {
+        guard let primary = makeSinglePlanner(prefs.provider) else { return nil }
+        var fallbacks: [any Planner] = []
+
+        // 1. A second OpenRouter model, on the same key.
+        if prefs.provider == .openrouter {
+            let backup = prefs.openrouterBackupModel.trimmingCharacters(in: .whitespacesAndNewlines)
+            let main = prefs.openrouterModel.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !backup.isEmpty, backup != main,
+               let planner = makeSinglePlanner(.openrouter, openrouterModelOverride: backup) {
+                fallbacks.append(planner)
+            }
+        }
+
+        // 2. A second provider.
+        let choice = prefs.backupProvider
+        if choice != "off" {
+            var other: AIProvider?
+            if choice == "auto" {
+                other = Self.autoBackupOrder.first { $0 != prefs.provider && makeSinglePlanner($0) != nil }
+            } else if let named = AIProvider(rawValue: choice), !named.isLive, named != prefs.provider,
+                      makeSinglePlanner(named) != nil {
+                other = named
+            }
+            if let other, let planner = makeSinglePlanner(other) { fallbacks.append(planner) }
+        }
+
+        guard !fallbacks.isEmpty else { return primary }
+        return FailoverPlanner(primary: primary, fallbacks: fallbacks) { [weak self] failed, next, reason in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.appendLog("failover: \(failed) failed (\(reason)). Retrying on \(next)")
+                self.setPhase(.thinking, status: self.loc("status.failover"))
+            }
         }
     }
 

@@ -26,6 +26,10 @@ struct ContentView: View {
     @State private var micDenied = AVAudioApplication.shared.recordPermission == .denied
     @State private var showKeyEntry = false
     @State private var showOtherLanguage = false
+    @State private var openRouterKeyDraft = ""
+    @State private var openRouterPick: OpenRouterPickTarget?
+    @State private var openRouterStatus = ""
+    @State private var refreshingOpenRouter = false
     @State private var otherLanguageCode = ""
     @Environment(\.scenePhase) private var scenePhase
 
@@ -412,6 +416,9 @@ struct ContentView: View {
                 }
             }
             .preferredColorScheme(.dark)
+        }
+        .sheet(item: $openRouterPick) { target in
+            openRouterPickerSheet(for: target)
         }
     }
 
@@ -933,6 +940,11 @@ struct ContentView: View {
                     .foregroundStyle(textMuted)
 
                 providerFields
+
+                if !agent.prefs.provider.isLive {
+                    Divider().overlay(strokeSubtle)
+                    backupFailoverMenu
+                }
             }
             .padding(14)
             .background(bgCard, in: RoundedRectangle(cornerRadius: 16))
@@ -1053,6 +1065,9 @@ struct ContentView: View {
                     }
                 }
             }
+
+        case .openrouter:
+            openRouterFields
         }
     }
 
@@ -1377,5 +1392,396 @@ extension ContentView {
         .padding(.vertical, 10)
         .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
         .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.white.opacity(0.08)))
+    }
+}
+
+// MARK: - OpenRouter configuration and Backup Failover
+
+/// Which OpenRouter model the picker sheet sets.
+enum OpenRouterPickTarget: String, Identifiable {
+    case main
+    case backup
+
+    var id: String { rawValue }
+}
+
+extension ContentView {
+    /// The live catalog when it was loaded, else the offline presets.
+    private var openRouterCatalogModels: [OpenRouterModelInfo] {
+        agent.prefs.openrouterModels.isEmpty ? OpenRouterCatalog.presets : agent.prefs.openrouterModels
+    }
+
+    @ViewBuilder
+    var openRouterFields: some View {
+        let prefs = agent.prefs
+        let models = openRouterCatalogModels
+
+        if prefs.openrouterKey.isEmpty {
+            HStack(spacing: 8) {
+                secureField(t("field.openrouter_key"), text: $openRouterKeyDraft)
+                Button(t("common.save")) {
+                    let key = openRouterKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !key.isEmpty else { return }
+                    agent.prefs.openrouterKey = key
+                    openRouterKeyDraft = ""
+                }
+                .font(.caption.weight(.bold))
+                .padding(.horizontal, 14).padding(.vertical, 10)
+                .background(accentBlue, in: RoundedRectangle(cornerRadius: 10))
+                .foregroundStyle(.white)
+                .disabled(openRouterKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+            Button(t("openrouter.get_key")) {
+                if let url = URL(string: "https://openrouter.ai/keys") { UIApplication.shared.open(url) }
+            }
+            .font(.caption2.weight(.semibold))
+            .foregroundStyle(accentCyan)
+        } else {
+            HStack(spacing: 10) {
+                Image(systemName: "checkmark.seal.fill").foregroundStyle(accentGreen)
+                Text(f("openrouter.key_saved", String(prefs.openrouterKey.suffix(4))))
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(textPrimary)
+                Spacer()
+                Button(t("common.clear")) { agent.prefs.openrouterKey = "" }
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(accentRed)
+            }
+            .padding(10)
+            .background(bgField, in: RoundedRectangle(cornerRadius: 10))
+            .overlay(RoundedRectangle(cornerRadius: 10).stroke(strokeSubtle, lineWidth: 1))
+        }
+
+        VStack(alignment: .leading, spacing: 6) {
+            Text(t("openrouter.main_model")).font(.caption.weight(.bold)).foregroundStyle(.secondary)
+            Button { openRouterPick = .main } label: {
+                pickerLabel(OpenRouterCatalog.displayName(for: prefs.openrouterModel, in: models))
+            }
+            .buttonStyle(.plain)
+            Text(prefs.openrouterModel).font(.system(size: 10, design: .monospaced)).foregroundStyle(textMuted)
+
+            Text(t("openrouter.backup_model")).font(.caption.weight(.bold)).foregroundStyle(.secondary).padding(.top, 4)
+            Button { openRouterPick = .backup } label: {
+                pickerLabel(prefs.openrouterBackupModel.isEmpty
+                            ? t("openrouter.none")
+                            : OpenRouterCatalog.displayName(for: prefs.openrouterBackupModel, in: models))
+            }
+            .buttonStyle(.plain)
+            if !prefs.openrouterBackupModel.isEmpty {
+                Text(prefs.openrouterBackupModel).font(.system(size: 10, design: .monospaced)).foregroundStyle(textMuted)
+            }
+        }
+
+        VStack(alignment: .leading, spacing: 6) {
+            Text(t("thinking.label")).font(.caption.weight(.semibold)).foregroundStyle(textPrimary)
+            Picker(t("thinking.label"), selection: $agent.prefs.thinkingMode) {
+                ForEach(ThinkingMode.allCases) { mode in
+                    Text(mode.title).tag(mode)
+                }
+            }
+            .pickerStyle(.segmented)
+            Text(agent.prefs.thinkingMode.hint).font(.caption2).foregroundStyle(textMuted)
+        }
+
+        Button {
+            Task {
+                refreshingOpenRouter = true
+                do {
+                    let list = try await OpenRouterCatalog.fetchModels()
+                    agent.prefs.openrouterModels = list
+                    openRouterStatus = f("openrouter.models_loaded", list.count)
+                } catch {
+                    openRouterStatus = error.localizedDescription
+                }
+                refreshingOpenRouter = false
+            }
+        } label: {
+            HStack(spacing: 6) {
+                if refreshingOpenRouter { ProgressView().controlSize(.mini) }
+                Image(systemName: "arrow.triangle.2.circlepath")
+                Text(refreshingOpenRouter ? t("openrouter.refreshing") : t("openrouter.refresh"))
+            }
+            .font(.caption.weight(.semibold))
+        }
+        .disabled(refreshingOpenRouter)
+        if !openRouterStatus.isEmpty {
+            Text(openRouterStatus).font(.caption2).foregroundStyle(textMuted)
+        }
+    }
+
+    /// The sheet for the main or the backup OpenRouter model.
+    func openRouterPickerSheet(for target: OpenRouterPickTarget) -> some View {
+        let isMain = target == .main
+        return OpenRouterModelPickerSheet(
+            title: isMain ? t("openrouter.main_model") : t("openrouter.backup_model"),
+            models: openRouterCatalogModels,
+            selected: isMain ? agent.prefs.openrouterModel : agent.prefs.openrouterBackupModel,
+            allowNone: !isMain,
+            t: { agent.loc($0) },
+            onSelect: { id in
+                if isMain {
+                    agent.prefs.openrouterModel = id
+                } else {
+                    agent.prefs.openrouterBackupModel = id
+                }
+            }
+        )
+    }
+
+    /// The choices for the backup provider. Live providers have no turn-based mode, so they are not listed.
+    private var backupProviderChoices: [AIProvider] {
+        AIProvider.allCases.filter { !$0.isLive && $0 != agent.prefs.provider }
+    }
+
+    private func backupProviderTitle(_ value: String) -> String {
+        switch value {
+        case "auto": return t("backup.auto")
+        case "off": return t("backup.off")
+        default: return AIProvider(rawValue: value)?.displayName ?? value
+        }
+    }
+
+    var backupFailoverMenu: some View {
+        let current = agent.prefs.backupProvider
+        return VStack(alignment: .leading, spacing: 6) {
+            Text(t("backup.title")).font(.caption.weight(.semibold)).foregroundStyle(textPrimary)
+            Menu {
+                ForEach(["auto", "off"], id: \.self) { value in
+                    Button {
+                        agent.prefs.backupProvider = value
+                    } label: {
+                        if current == value { Label(backupProviderTitle(value), systemImage: "checkmark") } else { Text(backupProviderTitle(value)) }
+                    }
+                }
+                Divider()
+                ForEach(backupProviderChoices) { p in
+                    Button {
+                        agent.prefs.backupProvider = p.rawValue
+                    } label: {
+                        if current == p.rawValue { Label(p.displayName, systemImage: "checkmark") } else { Text(p.displayName) }
+                    }
+                }
+            } label: {
+                pickerLabel(backupProviderTitle(current))
+            }
+            Text(t("backup.hint")).font(.caption2).foregroundStyle(textMuted)
+        }
+    }
+}
+
+// MARK: - OpenRouter model picker sheet
+
+/// A searchable model list on dark Liquid Glass. It sets one model id and closes.
+struct OpenRouterModelPickerSheet: View {
+    let title: String
+    let models: [OpenRouterModelInfo]
+    let selected: String
+    let allowNone: Bool
+    let t: (String) -> String
+    let onSelect: (String) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var query = ""
+    @State private var visionOnly = true
+    @State private var showCustom = false
+    @State private var customID = ""
+
+    private let bgPage = Color(red: 0.035, green: 0.047, blue: 0.071)
+    private let textPrimary = Color(red: 0.973, green: 0.980, blue: 0.988)
+    private let textMuted = Color(red: 0.580, green: 0.639, blue: 0.722)
+    private let accentBlue = Color(red: 0.231, green: 0.510, blue: 0.965)
+    private let accentGreen = Color(red: 0.063, green: 0.725, blue: 0.506)
+
+    private var filtered: [OpenRouterModelInfo] {
+        OpenRouterCatalog.filter(models, query: query, visionOnly: visionOnly)
+    }
+    private var recommended: [OpenRouterModelInfo] { filtered.filter { OpenRouterCatalog.isPreset($0.id) } }
+    private var others: [OpenRouterModelInfo] { filtered.filter { !OpenRouterCatalog.isPreset($0.id) } }
+    private var cleanQuery: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    var body: some View {
+        NavigationStack {
+            ZStack {
+                bgPage.opacity(0.55).ignoresSafeArea()
+                VStack(spacing: 10) {
+                    searchBar
+                    Picker("", selection: $visionOnly) {
+                        Text(t("openrouter.picker.vision_only")).tag(true)
+                        Text(t("openrouter.picker.all")).tag(false)
+                    }
+                    .pickerStyle(.segmented)
+
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 8, pinnedViews: []) {
+                            if allowNone {
+                                noneRow
+                            }
+                            if !recommended.isEmpty {
+                                header(t("openrouter.picker.recommended"), systemImage: "bolt.fill")
+                                ForEach(recommended) { row($0) }
+                            }
+                            header(t("openrouter.picker.all_models"), systemImage: "square.grid.2x2")
+                            ForEach(others) { row($0) }
+                            if filtered.isEmpty {
+                                Text(t("openrouter.picker.no_results"))
+                                    .font(.footnote).foregroundStyle(textMuted)
+                                    .padding(.vertical, 8)
+                            }
+                            if !cleanQuery.isEmpty, cleanQuery.contains("/"),
+                               !models.contains(where: { $0.id == cleanQuery }) {
+                                Button { choose(cleanQuery) } label: {
+                                    glassRow {
+                                        Image(systemName: "plus.circle.fill").foregroundStyle(accentBlue)
+                                        Text(String(format: t("openrouter.picker.use_query"), cleanQuery))
+                                            .font(.subheadline.weight(.semibold)).foregroundStyle(textPrimary)
+                                        Spacer()
+                                    }
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            customRow
+                        }
+                        .padding(.bottom, 30)
+                    }
+                    .scrollDismissesKeyboard(.interactively)
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 8)
+            }
+            .navigationTitle(title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(t("common.done")) { dismiss() }
+                }
+            }
+        }
+        .presentationDetents([.large])
+        .presentationDragIndicator(.visible)
+        .presentationBackground(.ultraThinMaterial)
+        .preferredColorScheme(.dark)
+    }
+
+    private var searchBar: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass").foregroundStyle(textMuted)
+            TextField(t("openrouter.picker.search"), text: $query)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .foregroundStyle(textPrimary)
+            if !query.isEmpty {
+                Button { query = "" } label: {
+                    Image(systemName: "xmark.circle.fill").foregroundStyle(textMuted)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 11)
+        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 14))
+    }
+
+    private func header(_ text: String, systemImage: String) -> some View {
+        Label(text, systemImage: systemImage)
+            .font(.caption.weight(.bold))
+            .tracking(0.6)
+            .foregroundStyle(textMuted)
+            .padding(.top, 8)
+    }
+
+    private func glassRow<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+        HStack(spacing: 10) { content() }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 11)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 14))
+    }
+
+    private func choose(_ id: String) {
+        onSelect(id)
+        dismiss()
+    }
+
+    private var noneRow: some View {
+        Button { choose("") } label: {
+            glassRow {
+                Image(systemName: "nosign").foregroundStyle(textMuted)
+                Text(t("openrouter.none")).font(.subheadline.weight(.semibold)).foregroundStyle(textPrimary)
+                Spacer()
+                if selected.isEmpty { Image(systemName: "checkmark.circle.fill").foregroundStyle(accentGreen) }
+            }
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func row(_ model: OpenRouterModelInfo) -> some View {
+        Button { choose(model.id) } label: {
+            glassRow {
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text(model.name)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(textPrimary)
+                            .lineLimit(1)
+                        if model.supportsVision {
+                            Label(t("openrouter.vision_badge"), systemImage: "eye.fill")
+                                .labelStyle(.titleAndIcon)
+                                .font(.system(size: 9, weight: .bold))
+                                .padding(.horizontal, 6).padding(.vertical, 2)
+                                .background(accentBlue.opacity(0.22), in: Capsule())
+                                .foregroundStyle(accentBlue)
+                        }
+                    }
+                    Text(model.id)
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(textMuted)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 6)
+                if let price = OpenRouterCatalog.priceText(model.pricingPromptPerMillion, freeText: t("openrouter.free")) {
+                    Text(price)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(model.isFree ? accentGreen : textMuted)
+                }
+                if model.id == selected {
+                    Image(systemName: "checkmark.circle.fill").foregroundStyle(accentGreen)
+                }
+            }
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var customRow: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Button { withAnimation(.snappy) { showCustom.toggle() } } label: {
+                glassRow {
+                    Image(systemName: "pencil.and.list.clipboard").foregroundStyle(accentBlue)
+                    Text(t("openrouter.picker.custom")).font(.subheadline.weight(.semibold)).foregroundStyle(textPrimary)
+                    Spacer()
+                    Image(systemName: showCustom ? "chevron.up" : "chevron.down").font(.caption).foregroundStyle(textMuted)
+                }
+            }
+            .buttonStyle(.plain)
+            if showCustom {
+                HStack(spacing: 8) {
+                    TextField(t("openrouter.picker.custom_placeholder"), text: $customID)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .font(.system(size: 13, design: .monospaced))
+                        .foregroundStyle(textPrimary)
+                        .padding(.horizontal, 12).padding(.vertical, 10)
+                        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 12))
+                    Button(t("common.use")) {
+                        let id = customID.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !id.isEmpty { choose(id) }
+                    }
+                    .font(.caption.weight(.bold))
+                    .padding(.horizontal, 14).padding(.vertical, 10)
+                    .background(accentBlue, in: RoundedRectangle(cornerRadius: 10))
+                    .foregroundStyle(.white)
+                    .disabled(customID.trimmingCharacters(in: .whitespaces).isEmpty)
+                }
+            }
+        }
     }
 }

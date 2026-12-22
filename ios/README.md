@@ -1,10 +1,11 @@
 # PhoneDive for iOS 27
 
-**Standalone on-device iPhone voice & screen operator** — full capability parity with PhoneDive Android, powered by an embedded loopback packet tunnel + Rust `idevice` runtime, Apple Vision OCR + Set-of-Marks (`#N`), Dynamic Island / Live Activity, Control Center & Action Button `AppIntents`, and 6 AI providers with zero lock-in.
+**Standalone on-device iPhone voice & screen operator** — full capability parity with PhoneDive Android, powered by an embedded loopback packet tunnel + Rust `idevice` runtime, Apple Vision OCR + Set-of-Marks (`#N`), Dynamic Island / Live Activity, Control Center & Action Button `AppIntents`, and 7 AI providers with automatic backup failover and zero lock-in.
 
 ## Capabilities
 
-- **6-Provider AI Brain:** Gemini Live (`gemini-live-1` / `gemini-4-live`), OpenAI Realtime (`gpt-realtime`), ChatGPT Subscription (official SIWC PKCE OAuth → Responses API), DeepSeek (`deepseek-flash` / `deepseek-chat`), Gemini Flash (`gemini-3.8-flash`), and Claude Code Bridge (`bridge/claude-bridge.mjs`).
+- **7-Provider AI Brain + Backup Failover:** Gemini Live (`gemini-live-1` / `gemini-4-live`), OpenAI Realtime (`gpt-realtime`), OpenRouter (100+ vision models with searchable live picker & model backup), ChatGPT Subscription (official SIWC PKCE OAuth → Responses API), DeepSeek (`deepseek-flash` / `deepseek-chat`), Gemini Flash (`gemini-3.8-flash`), and Claude Code Bridge (`bridge/claude-bridge.mjs`), plus automatic cross-provider failover.
+- **0-LLM Instant Voice Commands:** Say *"stop"*, *"wait / hold on"*, *"continue"*, *"be quiet"*, *"talk to me"*, *"close this app"*, or *"what are you doing?"* for instant 0ms local execution without calling an AI model.
 - **Universal Voice & Localized UI:** English default UI with instant in-app Arabic (`العربية`) + RTL switching; universal audio input & AI reply language picker (English, Auto-detect, 16+ global presets, and custom BCP-47 codes).
 - **On-Device Vision & HID Control:** Embedded `NEPacketTunnelProvider` loopback tunnel (`PhoneDiveTunnel`) + on-device screen capture with visual settle detection + full HID gestures (`tap`, `double`, `long`, `drag`, `swipe`, `scroll`, `type` with ASCII HID + Unicode paste, `key`, `home`, `back` edge-swipe, `recents`, `spotlight`, `notifications`, `quicksettings`).
 - **Universal Direct App Launching:** Rust `phonedive_launch_bundle` + `InstProxyShim` discovers all installed user & system apps directly on-device and launches them in milliseconds without Spotlight fallback, plus compound `open "App" -> "Tab"` via on-device Apple Vision OCR.

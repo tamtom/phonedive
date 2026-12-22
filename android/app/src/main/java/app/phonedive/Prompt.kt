@@ -35,6 +35,7 @@ object Prompt {
         append(" | Keyboard: ").append(if (obs.keyboard) "open" else "closed")
         if (obs.sensitiveSystemDialog) append(" | SYSTEM PERMISSION/INSTALL DIALOG (do not tap)")
         append('\n')
+        SplitState.describe(obs.splitPanes)?.let { append(it).append('\n') }
         append(when {
             obs.image != null && obs.somAnnotated -> "Crisp screenshot attached WITH Set-of-Marks #N tags.\n"
             obs.image != null -> "Crisp screenshot attached.\n"

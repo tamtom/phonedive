@@ -3,26 +3,30 @@
   <h1>PhoneDive</h1>
   <p><strong>Free, open-source Skydive alternative for Android &amp; iOS (iPhone) — real-time voice, vision, and on-device AI control with zero provider lock-in.</strong></p>
   <p>
+    <a href="https://github.com/tamtom/phonedive/releases/latest"><img src="https://img.shields.io/badge/Download-Latest%20APK-3DDC84?style=for-the-badge&logo=android&logoColor=white" alt="Download Latest APK" /></a>
+    <a href="https://github.com/tamtom/phonedive/actions/workflows/build-apk.yml"><img src="https://img.shields.io/github/actions/workflow/status/tamtom/phonedive/build-apk.yml?branch=main&label=Android%20Build&style=for-the-badge" alt="Android Build Status" /></a>
+  </p>
+  <p>
     <img src="https://img.shields.io/badge/Android-13%E2%80%9316%20(Kotlin)-3DDC84?style=flat-square&logo=android&logoColor=white" alt="Android" />
     <img src="https://img.shields.io/badge/iOS-27%20(Swift%206%20%2B%20Rust)-007AFF?style=flat-square&logo=apple&logoColor=white" alt="iOS" />
-    <img src="https://img.shields.io/badge/AI%20Providers-6%20Built--in-3B82F6?style=flat-square" alt="6 Providers" />
+    <img src="https://img.shields.io/badge/AI%20Providers-7%20Built--in-3B82F6?style=flat-square" alt="7 Providers" />
     <img src="https://img.shields.io/badge/Voice%20Languages-18%2B%20%26%20Custom-06B6D4?style=flat-square" alt="Languages" />
   </p>
 </div>
 
 ---
 
-**PhoneDive** is a free, open-source **Skydive alternative for Android and iOS (iPhone)**. It sees your live screen, hears your voice, and drives any app directly from your phone — no cloud relay, no desktop tether after setup, and full choice of AI model (Gemini Live, OpenAI Realtime, ChatGPT, DeepSeek, Gemini Flash, or Claude).
+**PhoneDive** is a free, open-source **Skydive alternative for Android and iOS (iPhone)**. It sees your live screen, hears your voice, and drives any app directly from your phone — no cloud relay, no desktop tether after setup, and full choice of AI model (Gemini Live, OpenAI Realtime, OpenRouter, ChatGPT, DeepSeek, Gemini Flash, or Claude).
 
 ## Highlights
 
-- **Real-Time Screen & Voice Control:** Full-duplex live audio + visual grounding with event-driven settle detection (waits for animations to finish instead of hardcoded sleeps), numbered Set-of-Marks (`#N`), and sub-second direct app launch.
-- **6 AI Providers, Zero Lock-In:** Switch live between **Gemini Live**, **OpenAI Realtime**, **ChatGPT (Sign in with ChatGPT)**, **DeepSeek**, **Gemini Flash**, and **Claude Code** right from the cockpit.
+- **Real-Time Screen & Voice Control:** Full-duplex live audio + visual grounding with event-driven settle detection (waits for animations to finish instead of hardcoded sleeps), numbered Set-of-Marks (`#N`), split-screen awareness, and sub-second direct app launch.
+- **7 AI Providers + Automatic Backup Failover:** Switch live between **Gemini Live**, **OpenAI Realtime**, **OpenRouter (100+ vision models with searchable picker)**, **ChatGPT (Sign in with ChatGPT)**, **DeepSeek**, **Gemini Flash**, and **Claude Code** — with automatic failover to your backup model/provider if the primary rate-limits or drops before acting.
+- **Hardware Echo Cancellation (AEC) & 0-LLM Instant Commands:** Android 13+ native hardware AEC lets you talk over YouTube videos or TTS replies without headphones. Instant 0ms voice commands (*"stop"*, *"wait / hold on"*, *"continue"*, *"be quiet"*, *"talk to me"*, *"close this app"*, *"close all apps"*, *"what are you doing?"*, *"split screen with YouTube and Calculator"*) run locally with zero LLM calls.
 - **Universal Voice & UI Languages:**
   - **Voice & AI Language:** English (default), Auto-detect (no mid-reply language mixing), 16+ built-in global presets (Arabic, Spanish, French, German, Italian, Portuguese, Turkish, Russian, Hindi, Urdu, Chinese, Japanese, Korean, Indonesian, Dutch, Polish), plus any custom BCP-47 code.
   - **App UI Language:** English (default) & Arabic (`العربية`) with instant runtime switching and full RTL/LTR layout support.
-- **Fast Deterministic Shortcuts:** 0ms offline tools (battery, storage, time, world clock, calculator, conversions), 1-step URL/intent teleportation (`maps`, `navigate`, `yt`, `settings`, `whatsapp`, `shortcut`), teach-by-showing **Routines** (0-LLM replay), and **Phone Brain** (clipboard / OTP context).
-- **Built-In Safety Guard:** Explicit spoken or tapped **Yes / No** confirmation before sending messages, calling, deleting, paying, buying, installing, or interacting with password/permission dialogs.
+- **Fast Deterministic Shortcuts & Safety Guard:** 0ms offline tools (battery, storage, time, world clock, calculator, conversions), 1-step URL/intent teleportation (`maps`, `navigate`, `yt`, `settings`, `whatsapp`, `shortcut`), teach-by-showing **Routines** (0-LLM replay), **Phone Brain** (clipboard / OTP context), and explicit **Yes / No** confirmation before sending, calling, deleting, paying, or entering passwords.
 
 ---
 
@@ -32,6 +36,7 @@
 |---|---|---|---|
 | **Gemini Live** | Full-duplex voice + vision | Real-time `BidiGenerateContent` WebSocket, live screen frames, silent-action mode, session resumption | Free / paid Gemini API key |
 | **OpenAI Realtime** | Full-duplex voice + vision | `gpt-realtime` WebSocket GA protocol, Whisper transcription locked to your language, live tool calls | OpenAI API key |
+| **OpenRouter** | Streaming multimodal turns | Searchable live model picker (100+ vision models, pricing tags, latency-sorted routing, backup model failover) | OpenRouter API key |
 | **ChatGPT** | Streaming multimodal turns | Official OpenAI SIWC PKCE OAuth (`Responses API`) with live model & reasoning pickers | Your ChatGPT subscription |
 | **DeepSeek** | Fast streaming turns | Line-by-line execution with prompt-cache-friendly layout & adaptive thinking | DeepSeek API key |
 | **Gemini Flash** | Streaming multimodal turns | Fast vision + OCR planning with adaptive thinking | Gemini API key |
@@ -43,10 +48,11 @@
 
 | Capability | Android (`android/`) | iOS (`ios/`) |
 |---|---|---|
-| **Screen Vision** | Accessibility tree + API 34+ screenshots + Set-of-Marks (`#N`) | On-device screen capture + Apple Vision OCR + Set-of-Marks (`#N`) |
+| **Screen Vision** | Accessibility tree + API 34+ screenshots + Set-of-Marks (`#N`) + split-screen awareness | On-device screen capture + Apple Vision OCR + Set-of-Marks (`#N`) |
 | **Touch & Typing** | `AccessibilityService` + `AccessibilityInputConnection` | Embedded loopback `NEPacketTunnelProvider` + Rust `idevice` HID & Unicode paste |
-| **App Launching** | PackageManager & Android Intents with cross-script fuzzy matching | Direct `AppService` launch + `InstProxyShim` full installed-app discovery |
-| **Triggers & Overlay** | Floating orb, Volume-Down PTT, Quick Settings Tile, Widget, Default Assistant, offline *"Hey Jarvis"* wake word | Dynamic Island & Lock Screen Live Activity, Control Center widget, Action Button & Siri `AppIntents` |
+| **Voice & Echo Defense** | Android 13+ hardware AEC pipe + self-echo filter + Silero VAD + offline *"Hey Jarvis"* | Full-duplex Live AEC/NS + Apple `SFSpeechRecognizer` + Gemini STT |
+| **App Launching** | PackageManager & Android Intents + split-screen launch + cross-script matching | Direct `AppService` launch + `InstProxyShim` full installed-app discovery |
+| **Triggers & Overlay** | Floating orb, Volume-Down PTT, Quick Settings Tile, Widget, Default Assistant | Dynamic Island & Lock Screen Live Activity, Control Center widget, Action Button & Siri `AppIntents` |
 
 ---
 
@@ -54,14 +60,32 @@
 
 ### Android (Android 13–16 / API 33–36)
 
+#### Option A: Download Prebuilt APK
+1. Open **[Latest Release](https://github.com/tamtom/phonedive/releases/latest)** on your Android phone and install `PhoneDive.apk`.
+2. Open **PhoneDive** and complete the guided 3-step setup (**Microphone**, **AI Provider**, **Accessibility Controls**).
+
+#### Option B: Build from Source
 ```bash
 cd android
 ./gradlew assembleDebug
 adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
 
-1. Open **PhoneDive** and complete the guided 3-step setup (**Microphone**, **AI Provider**, **Accessibility Controls**).
-2. Tap **Start Diving** (or use the Quick Settings Tile / Volume Down push-to-talk).
+#### Where to find PhoneDive in Android Accessibility Settings
+The menu name depends on your phone brand:
+
+| Phone Brand | Where PhoneDive is listed in **Settings → Accessibility** |
+|---|---|
+| **Samsung** | **Installed apps** |
+| **Xiaomi, Redmi, POCO** | **Downloaded apps** |
+| **OnePlus, Oppo, Realme** | **Downloaded apps** or **Installed services** |
+| **Pixel, Motorola, Nothing** | **Downloaded apps** |
+| **Vivo, iQOO** | **Installed services** |
+
+> **Switch greyed out or "Restricted setting" (Android 13+)?**
+> 1. Open **Settings → Apps → PhoneDive**.
+> 2. Tap the **⋮** menu (top right) → **Allow restricted settings** and confirm with your PIN/fingerprint.
+> 3. Return to **Accessibility** and turn **PhoneDive Controls** ON.
 
 ### iOS (iOS 27 + Xcode 27)
 
@@ -93,7 +117,8 @@ See [ios/README.md](ios/README.md) for detailed iOS build options and [docs/term
 
 ```text
 phonedive/
-├── android/   # Kotlin Android app (AccessibilityService, Vision/SoM, Wake Word, 6 providers)
+├── .github/   # GitHub Actions CI & signed APK Release workflow
+├── android/   # Kotlin Android app (AccessibilityService, AEC, Split-Screen, Vision/SoM, 7 providers)
 ├── ios/       # Swift 6 iOS app, Live Activity widget, loopback tunnel & Rust idevice FFI
 ├── bridge/    # Optional localhost bridge for your own Claude Code CLI login
 ├── docs/      # Parity matrix, Termux guide & brand assets

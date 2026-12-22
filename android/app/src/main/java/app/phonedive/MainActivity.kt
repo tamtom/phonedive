@@ -17,7 +17,9 @@ import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
 import android.service.quicksettings.TileService
+import android.text.Editable
 import android.text.InputType
+import android.text.TextWatcher
 import android.view.Gravity
 import android.view.View
 import android.view.inputmethod.EditorInfo
@@ -321,7 +323,12 @@ class MainActivity : Activity() {
         voiceCard.addView(divider(), lp(top = 4, bottom = 6))
         voiceCard.addView(switchRow(getString(R.string.switch_volume_ptt), prefs.volumePtt) { prefs.volumePtt = it })
         voiceCard.addView(switchRow(getString(R.string.switch_quiet_after_actions), prefs.quietAfterActions) { prefs.quietAfterActions = it })
-        voiceCard.addView(mutedText(getString(R.string.hint_quiet_after_actions)), lp(bottom = 6))
+        voiceCard.addView(mutedText(getString(R.string.hint_quiet_after_actions)), lp(bottom = 8))
+        voiceCard.addView(switchRow(getString(R.string.switch_native_aec), prefs.nativeAecEnabled) {
+            prefs.nativeAecEnabled = it
+            AgentService.instance?.applySettings()
+        })
+        voiceCard.addView(mutedText(getString(R.string.hint_native_aec)), lp(bottom = 6))
         settingsPage.addView(voiceCard, lp(bottom = 18))
 
         // ---- Section 3: Access (Required + Keep Alive) ----
@@ -553,6 +560,7 @@ class MainActivity : Activity() {
         val providerTitle = when (prefs.provider) {
             "gemini_live" -> "Gemini Live"
             "openai_realtime" -> "OpenAI Realtime"
+            "openrouter" -> "OpenRouter"
             "chatgpt" -> "ChatGPT"
             "deepseek" -> "DeepSeek"
             "gemini_flash" -> "Gemini Flash"
@@ -837,6 +845,7 @@ class MainActivity : Activity() {
         val items = listOf(
             "gemini_live" to "Gemini Live",
             "openai_realtime" to "OpenAI Realtime",
+            "openrouter" to "OpenRouter",
             "chatgpt" to "ChatGPT",
             "deepseek" to "DeepSeek",
             "gemini_flash" to "Gemini Flash",
@@ -870,6 +879,7 @@ class MainActivity : Activity() {
         val items = listOf(
             Triple("gemini_live", "Gemini Live", getString(R.string.provider_tag_free_voice_vision)),
             Triple("openai_realtime", "OpenAI Realtime", getString(if (prefs.openaiKey != null) R.string.provider_tag_voice_vision else R.string.provider_tag_api_key)),
+            Triple("openrouter", "OpenRouter", getString(if (prefs.openrouterKey != null) R.string.provider_tag_ready else R.string.provider_tag_100_models)),
             Triple("chatgpt", "ChatGPT", getString(if (prefs.chatGptSignedIn) R.string.provider_tag_connected else R.string.provider_tag_your_plan)),
             Triple("deepseek", "DeepSeek Flash", getString(if (prefs.deepseekKey != null) R.string.provider_tag_ready else R.string.provider_tag_api_key)),
             Triple("gemini_flash", "Gemini 3.8 Flash", getString(R.string.provider_tag_free_api)),
@@ -939,6 +949,51 @@ class MainActivity : Activity() {
                         renderProviders()
                     }
                 })
+            }
+            "openrouter" -> {
+                val savedKey = prefs.openrouterKey
+                val hint = if (!savedKey.isNullOrBlank()) {
+                    getString(R.string.hint_key_saved_last4_fmt, savedKey.takeLast(4))
+                } else {
+                    getString(R.string.hint_openrouter_key)
+                }
+                val keyField = cleanInput(hint, "", secret = true)
+                providerConfig.addView(keySaveRow(keyField, getString(R.string.btn_save)) {
+                    keyField.text.toString().trim().takeIf { it.isNotEmpty() }?.let {
+                        prefs.openrouterKey = it
+                        keyField.setText("")
+                        AgentService.instance?.applySettings()
+                        Toast.makeText(this, getString(R.string.toast_openrouter_key_saved), Toast.LENGTH_SHORT).show()
+                        renderProviders()
+                    }
+                }, lp(bottom = 6))
+                val keyActions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+                keyActions.addView(TextView(this).apply {
+                    text = getString(R.string.link_get_openrouter_key)
+                    textSize = 12.5f
+                    setTypeface(typeface, Typeface.BOLD)
+                    setTextColor(0xFF38BDF8.toInt())
+                    setPadding(0, dp(4f), dp(12f), dp(6f))
+                    layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+                    setOnClickListener { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://openrouter.ai/keys"))) }
+                })
+                if (!savedKey.isNullOrBlank()) {
+                    keyActions.addView(TextView(this).apply {
+                        text = getString(R.string.btn_remove)
+                        textSize = 12.5f
+                        setTypeface(typeface, Typeface.BOLD)
+                        setTextColor(accentRed)
+                        setPadding(dp(8f), dp(4f), 0, dp(6f))
+                        setOnClickListener {
+                            prefs.openrouterKey = null
+                            Toast.makeText(this@MainActivity, getString(R.string.toast_key_removed), Toast.LENGTH_SHORT).show()
+                            renderProviders()
+                        }
+                    })
+                }
+                providerConfig.addView(keyActions, lp(bottom = 6))
+                addOpenRouterModelPickers()
+                addThinkingPicker()
             }
             "chatgpt" -> {
                 val btn = pillButton(
@@ -1010,6 +1065,10 @@ class MainActivity : Activity() {
                     Toast.makeText(this, getString(R.string.toast_saved), Toast.LENGTH_SHORT).show()
                 })
             }
+        }
+        // Global Automatic Backup Failover selector (for all turn-based providers)
+        if (prefs.provider != "gemini_live" && prefs.provider != "openai_realtime") {
+            addBackupProviderPicker()
         }
     }
 
@@ -1218,6 +1277,258 @@ class MainActivity : Activity() {
             "low" -> R.string.thinking_hint_low
             else -> R.string.thinking_hint_auto
         })), lp(bottom = 6))
+    }
+
+    private fun addOpenRouterModelPickers() {
+        val models = prefs.openrouterModels
+        val mainId = prefs.openrouterModel
+        val mainInfo = models.firstOrNull { it.id == mainId }
+        val mainDisplay = buildString {
+            append(mainInfo?.name ?: mainId)
+            if (!mainInfo?.pricingLabel.isNullOrBlank()) append("  ·  ").append(mainInfo!!.pricingLabel)
+        }
+
+        providerConfig.addView(rowLabel(getString(R.string.label_main_model)), lp(top = 4, bottom = 6))
+        providerConfig.addView(pickerField(mainDisplay) {
+            showOpenRouterModelPicker(isBackup = false)
+        }, lp(bottom = 8))
+
+        val backupId = prefs.openrouterBackupModel
+        val backupInfo = models.firstOrNull { it.id == backupId }
+        val backupDisplay = if (backupId.isBlank()) {
+            getString(R.string.option_none)
+        } else {
+            buildString {
+                append(backupInfo?.name ?: backupId)
+                if (!backupInfo?.pricingLabel.isNullOrBlank()) append("  ·  ").append(backupInfo!!.pricingLabel)
+            }
+        }
+        providerConfig.addView(rowLabel(getString(R.string.label_backup_model)), lp(bottom = 6))
+        providerConfig.addView(pickerField(backupDisplay) {
+            showOpenRouterModelPicker(isBackup = true)
+        }, lp(bottom = 6))
+
+        providerConfig.addView(TextView(this).apply {
+            text = getString(R.string.btn_refresh_list)
+            textSize = 13f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(0xFF60A5FA.toInt())
+            setPadding(0, dp(6f), 0, dp(6f))
+            setOnClickListener {
+                text = getString(R.string.btn_refreshing)
+                isEnabled = false
+                scope.launch {
+                    runCatching { OpenRouterCatalog.fetchModels(prefs.openrouterKey) }
+                        .onSuccess { fetched ->
+                            prefs.openrouterModelsJson = OpenRouterModelInfo.listToJson(fetched)
+                            Toast.makeText(this@MainActivity, getString(R.string.toast_models_count, fetched.size), Toast.LENGTH_SHORT).show()
+                        }
+                        .onFailure { Toast.makeText(this@MainActivity, it.message, Toast.LENGTH_LONG).show() }
+                    renderProviders()
+                }
+            }
+        }, lp(bottom = 4))
+    }
+
+    /** Searchable dark OpenRouter model picker with Vision filter, pricing tags, and Custom ID option. */
+    private fun showOpenRouterModelPicker(isBackup: Boolean) {
+        val allModels = prefs.openrouterModels
+        val selectedId = if (isBackup) prefs.openrouterBackupModel else prefs.openrouterModel
+        var visionOnly = true
+        var query = ""
+
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16f), dp(12f), dp(16f), dp(8f))
+            setBackgroundColor(bgPage)
+        }
+        val searchField = cleanInput(getString(R.string.hint_search_models), "")
+        container.addView(searchField, lp(bottom = 8))
+
+        val filterBar = segmentedContainer()
+        val listContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val scroll = ScrollView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(-1, dp(340f))
+            addView(listContainer)
+        }
+
+        lateinit var dialog: AlertDialog
+
+        fun renderFilterAndList() {
+            filterBar.removeAllViews()
+            filterBar.addView(segmentBtn(getString(R.string.filter_vision_only), visionOnly) {
+                visionOnly = true
+                renderFilterAndList()
+            })
+            filterBar.addView(segmentBtn(getString(R.string.filter_all_models), !visionOnly) {
+                visionOnly = false
+                renderFilterAndList()
+            })
+
+            listContainer.removeAllViews()
+            if (isBackup && query.isBlank()) {
+                val noneActive = selectedId.isBlank()
+                listContainer.addView(openRouterRow(
+                    title = getString(R.string.option_none),
+                    subtitle = "",
+                    badge = "",
+                    active = noneActive
+                ) {
+                    prefs.openrouterBackupModel = ""
+                    AgentService.instance?.applySettings()
+                    dialog.dismiss()
+                    renderProviders()
+                }, lp(bottom = 4))
+            }
+
+            val q = query.trim().lowercase(Locale.US)
+            val filtered = allModels.filter { m ->
+                (!visionOnly || m.supportsVision) &&
+                    (q.isEmpty() || m.id.lowercase(Locale.US).contains(q) || m.name.lowercase(Locale.US).contains(q))
+            }.take(80)
+
+            if (filtered.isEmpty()) {
+                listContainer.addView(mutedText(getString(R.string.empty_model_search)), lp(top = 12, bottom = 12))
+            } else {
+                for (m in filtered) {
+                    val active = m.id == selectedId
+                    val badge = buildString {
+                        if (m.supportsVision) append(getString(R.string.badge_vision))
+                        if (m.pricingLabel.isNotBlank()) {
+                            if (isNotEmpty()) append(" · ")
+                            append(m.pricingLabel)
+                        }
+                    }
+                    listContainer.addView(openRouterRow(m.name, m.id, badge, active) {
+                        if (isBackup) prefs.openrouterBackupModel = m.id else prefs.openrouterModel = m.id
+                        AgentService.instance?.applySettings()
+                        dialog.dismiss()
+                        renderProviders()
+                    }, lp(bottom = 4))
+                }
+            }
+        }
+
+        container.addView(filterBar, lp(bottom = 10))
+        container.addView(scroll, lp(bottom = 8))
+
+        val customBtn = TextView(this).apply {
+            text = getString(R.string.option_other_model)
+            textSize = 13.5f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(0xFF38BDF8.toInt())
+            gravity = Gravity.CENTER
+            setPadding(dp(8f), dp(10f), dp(8f), dp(6f))
+            setOnClickListener {
+                dialog.dismiss()
+                askCustomOpenRouterModel(isBackup)
+            }
+        }
+        container.addView(customBtn)
+
+        searchField.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                query = s?.toString().orEmpty()
+                renderFilterAndList()
+            }
+            override fun afterTextChanged(s: Editable?) {}
+        })
+
+        dialog = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle(getString(if (isBackup) R.string.label_backup_model else R.string.dialog_openrouter_model_title))
+            .setView(container)
+            .setNegativeButton(getString(R.string.btn_cancel), null)
+            .create()
+        renderFilterAndList()
+        dialog.show()
+    }
+
+    private fun openRouterRow(title: String, subtitle: String, badge: String, active: Boolean, onClick: () -> Unit) =
+        LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(11f), dp(9f), dp(11f), dp(9f))
+            background = rounded(
+                if (active) 0xFF172554.toInt() else bgCard,
+                10f,
+                if (active) accentBlue else strokeSubtle
+            )
+            setOnClickListener { onClick() }
+            val topRow = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            topRow.addView(TextView(this@MainActivity).apply {
+                text = (if (active) "✓ " else "") + title
+                textSize = 13.5f
+                setTypeface(typeface, Typeface.BOLD)
+                setTextColor(if (active) Color.WHITE else textPrimary)
+                layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(6f) }
+            })
+            if (badge.isNotBlank()) {
+                topRow.addView(TextView(this@MainActivity).apply {
+                    text = badge
+                    textSize = 11f
+                    setTextColor(if (active) 0xFF93C5FD.toInt() else accentGreen)
+                })
+            }
+            addView(topRow)
+            if (subtitle.isNotBlank()) {
+                addView(TextView(this@MainActivity).apply {
+                    text = subtitle
+                    textSize = 11.5f
+                    setTextColor(textMuted)
+                    setPadding(0, dp(2f), 0, 0)
+                })
+            }
+        }
+
+    private fun askCustomOpenRouterModel(isBackup: Boolean) {
+        val current = if (isBackup) prefs.openrouterBackupModel else prefs.openrouterModel
+        val field = cleanInput("provider/model-id", current)
+        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle(getString(R.string.dialog_other_model_title))
+            .setView(field)
+            .setPositiveButton(getString(R.string.btn_use)) { _, _ ->
+                val id = field.text.toString().trim()
+                if (id.isNotEmpty() || isBackup) {
+                    if (isBackup) prefs.openrouterBackupModel = id else prefs.openrouterModel = id
+                    AgentService.instance?.applySettings()
+                    renderProviders()
+                }
+            }
+            .setNegativeButton(getString(R.string.btn_cancel), null)
+            .show()
+    }
+
+    private fun addBackupProviderPicker() {
+        val options = listOf(
+            "auto" to getString(R.string.backup_auto),
+            "off" to getString(R.string.backup_off),
+            "openrouter" to "OpenRouter",
+            "gemini_flash" to "Gemini Flash",
+            "deepseek" to "DeepSeek",
+            "chatgpt" to "ChatGPT",
+            "claude" to "Claude",
+        )
+        val currentLabel = options.firstOrNull { it.first == prefs.backupProvider }?.second ?: prefs.backupProvider
+        providerConfig.addView(divider(), lp(top = 8, bottom = 10))
+        providerConfig.addView(rowLabel(getString(R.string.label_backup_provider)), lp(bottom = 6))
+        providerConfig.addView(pickerField(currentLabel) {
+            val labels = options.map { it.second }.toTypedArray()
+            val idx = options.indexOfFirst { it.first == prefs.backupProvider }
+            AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle(getString(R.string.dialog_backup_provider_title))
+                .setSingleChoiceItems(labels, idx) { d, which ->
+                    d.dismiss()
+                    prefs.backupProvider = options[which].first
+                    AgentService.instance?.applySettings()
+                    renderProviders()
+                }
+                .setNegativeButton(getString(R.string.btn_cancel), null)
+                .show()
+        }, lp(bottom = 4))
+        providerConfig.addView(mutedText(getString(R.string.hint_backup_provider)), lp(bottom = 4))
     }
 
     private fun addChatGptModelPickers() {

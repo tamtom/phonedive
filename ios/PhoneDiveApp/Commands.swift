@@ -379,3 +379,110 @@ final class LineSplitter {
         return trimmed.isEmpty ? [] : [trimmed]
     }
 }
+
+// MARK: - 0-LLM Instant Voice Commands
+
+/// A short spoken or typed command that PhoneDive runs at once, with no AI call.
+/// The whole utterance must match. A longer task such as "open WhatsApp and wait for reply" never matches.
+public enum QuickCommand: String, Equatable, Sendable, CaseIterable {
+    case stop
+    case wait
+    case resume
+    case quiet
+    case talk
+    case home
+    case back
+    case scrollDown = "scroll_down"
+    case scrollUp = "scroll_up"
+    case closeApp = "close_app"
+    case status
+}
+
+public enum QuickCommandMatcher {
+    /// The phrases for each command in English and in Arabic. `Words.norm` normalizes them when the table loads.
+    static let phrases: [QuickCommand: [String]] = [
+        .stop: [
+            "stop", "stop it", "stop stop", "cancel", "cancel it", "never mind", "nevermind", "forget it", "abort",
+            "وقف", "وقف وقف", "اوقف", "اوقفها", "الغي", "الغيها", "الغاء", "كنسل", "ستوب", "خلص", "خلاص", "بس"
+        ],
+        .wait: [
+            "wait", "wait a second", "wait a moment", "hold on", "hang on", "pause", "one second", "one sec",
+            "just a second", "just a sec", "give me a second",
+            "استنى", "استني", "انتظر", "لحظه", "لحظة", "ثانيه", "ثانية", "دقيقه", "دقيقة"
+        ],
+        .resume: [
+            "go on", "continue", "carry on", "resume", "keep going", "go ahead and continue",
+            "كمل", "كملي", "كمل كمل", "يلا كمل", "استمر", "استمري"
+        ],
+        .quiet: [
+            "be quiet", "quiet", "stop talking", "mute", "silence", "be silent", "voice off",
+            "اسكت", "اسكتي", "صامت", "بدون صوت", "بلا صوت", "اكتم الصوت"
+        ],
+        .talk: [
+            "talk to me", "speak", "speak to me", "unmute", "voice on", "start talking",
+            "احكي", "احكي معي", "احكي معاي", "تحدث", "تكلم", "تكلم معي"
+        ],
+        .home: [
+            "home", "go home", "home screen", "go to home", "go to the home screen",
+            "الرئيسية", "الصفحة الرئيسية", "روح للرئيسية", "ارجع للرئيسية"
+        ],
+        .back: [
+            "back", "go back", "رجوع", "ارجع", "للخلف", "ارجع للخلف"
+        ],
+        .scrollDown: [
+            "scroll down", "page down", "انزل", "نزل", "انزل لتحت"
+        ],
+        .scrollUp: [
+            "scroll up", "page up", "اطلع", "اصعد", "اطلع لفوق"
+        ],
+        .closeApp: [
+            "close this app", "close it", "close the app", "close app", "quit app", "quit this app", "quit the app",
+            "سكر التطبيق", "سكر هالتطبيق", "سكر هذا التطبيق", "اغلق التطبيق", "اقفل التطبيق", "سكره"
+        ],
+        .status: [
+            "what are you doing", "what did you do", "what have you done", "status", "what is the status",
+            "شو بتعمل", "شو عم تعمل", "شو عملت", "ماذا تفعل", "ماذا فعلت", "وين وصلت", "شو صار"
+        ]
+    ]
+
+    /// Words that may stand next to a command without changing its meaning.
+    private static let politeWords: Set<String> = ["please", "pls", "plz", "من فضلك", "لو سمحت", "ممكن"]
+
+    private static let lookup: [String: QuickCommand] = {
+        var table: [String: QuickCommand] = [:]
+        for command in QuickCommand.allCases {
+            for phrase in phrases[command] ?? [] {
+                let key = Words.norm(phrase)
+                if !key.isEmpty, table[key] == nil { table[key] = command }
+            }
+        }
+        return table
+    }()
+
+    /// Every normalized phrase with its command. Tests use it to check that no phrase has two meanings.
+    static var allNormalizedPhrases: [(phrase: String, command: QuickCommand)] {
+        QuickCommand.allCases.flatMap { command in
+            (phrases[command] ?? []).map { (Words.norm($0), command) }
+        }
+    }
+
+    /// Returns the command when the whole utterance is exactly one command phrase. Otherwise `nil`.
+    public static func match(_ raw: String) -> QuickCommand? {
+        var text = Words.norm(raw)
+        guard !text.isEmpty, text.count <= 40 else { return nil }
+        if let hit = lookup[text] { return hit }
+        // Remove one polite word at the start or at the end, then try again.
+        for word in politeWords {
+            let polite = Words.norm(word)
+            if text.hasPrefix(polite + " ") {
+                text = String(text.dropFirst(polite.count + 1))
+                break
+            }
+            if text.hasSuffix(" " + polite) {
+                text = String(text.dropLast(polite.count + 1))
+                break
+            }
+        }
+        return lookup[text]
+    }
+}

@@ -1,3 +1,4 @@
+import Foundation
 import Testing
 @testable import PhoneDiveLogic
 
@@ -105,14 +106,14 @@ struct BilingualAppMatchingTests {
 
 @Suite("PhoneDive Model-Specific System Prompts (iOS)")
 struct ModelPromptsTests {
-    @Test("All 6 model profiles produce distinct, model-tailored prompts with zero Android leakage")
+    @Test("All 7 model profiles produce distinct, model-tailored prompts with zero Android leakage")
     func distinctTailoredPrompts() {
         let prompts = Dictionary(uniqueKeysWithValues: ModelPromptProfile.allCases.map {
             ($0, ModelPrompts.systemPrompt(for: $0, languageMode: "en", quietAfterActions: true))
         })
 
-        // All 6 prompts must be unique
-        #expect(Set(prompts.values).count == 6)
+        // All 7 prompts must be unique
+        #expect(Set(prompts.values).count == 7)
 
         // Architecture-specific contracts (zero hardcoded Arabic!)
         #expect(prompts[.geminiLive]!.contains("LANGUAGE LOCK (STRICT ENGLISH"))
@@ -125,6 +126,9 @@ struct ModelPromptsTests {
         #expect(prompts[.geminiFlash]!.contains("NEVER wrap in ``` markdown fences"))
         #expect(prompts[.claude]!.contains("<output_contract>"))
         #expect(prompts[.claude]!.contains("Reply with the single word: ready"))
+        #expect(prompts[.openrouter]!.contains("# Output Contract"))
+        #expect(prompts[.openrouter]!.contains("# Model-Neutral Output"))
+        #expect(prompts[.openrouter] != prompts[.chatgpt])
 
         // Zero hardcoded Arabic script in any prompt or Live tool description
         for (profile, prompt) in prompts {
@@ -172,7 +176,7 @@ struct ModelPromptsTests {
 
     @Test("Every example command embedded in turn-based iOS prompts parses cleanly via Grammar.parse")
     func allPromptExamplesParseCleanly() {
-        let turnProfiles: [ModelPromptProfile] = [.chatgpt, .deepseek, .geminiFlash, .claude]
+        let turnProfiles: [ModelPromptProfile] = [.chatgpt, .deepseek, .geminiFlash, .claude, .openrouter]
         var checked = 0
         for profile in turnProfiles {
             let text = ModelPrompts.systemPrompt(for: profile, languageMode: "ar")
@@ -220,5 +224,267 @@ struct ModelPromptsTests {
         #expect(AdaptiveThinking.effectiveChatGptEffort(baseEffort: "minimal", thinking: true) == "low")
         #expect(AdaptiveThinking.effectiveChatGptEffort(baseEffort: "medium", thinking: true) == "medium")
         #expect(AdaptiveThinking.effectiveChatGptEffort(baseEffort: "high", thinking: true) == "high")
+    }
+}
+
+
+@Suite("PhoneDive 0-LLM Quick Commands")
+struct QuickCommandTests {
+    @Test("Matches English commands")
+    func englishCommands() {
+        #expect(QuickCommandMatcher.match("stop") == .stop)
+        #expect(QuickCommandMatcher.match("Cancel") == .stop)
+        #expect(QuickCommandMatcher.match("never mind") == .stop)
+        #expect(QuickCommandMatcher.match("Wait") == .wait)
+        #expect(QuickCommandMatcher.match("hold on") == .wait)
+        #expect(QuickCommandMatcher.match("pause") == .wait)
+        #expect(QuickCommandMatcher.match("one second") == .wait)
+        #expect(QuickCommandMatcher.match("go on") == .resume)
+        #expect(QuickCommandMatcher.match("Continue.") == .resume)
+        #expect(QuickCommandMatcher.match("carry on") == .resume)
+        #expect(QuickCommandMatcher.match("resume") == .resume)
+        #expect(QuickCommandMatcher.match("be quiet") == .quiet)
+        #expect(QuickCommandMatcher.match("stop talking") == .quiet)
+        #expect(QuickCommandMatcher.match("mute") == .quiet)
+        #expect(QuickCommandMatcher.match("silence") == .quiet)
+        #expect(QuickCommandMatcher.match("talk to me") == .talk)
+        #expect(QuickCommandMatcher.match("speak") == .talk)
+        #expect(QuickCommandMatcher.match("unmute") == .talk)
+        #expect(QuickCommandMatcher.match("voice on") == .talk)
+        #expect(QuickCommandMatcher.match("home") == .home)
+        #expect(QuickCommandMatcher.match("go home") == .home)
+        #expect(QuickCommandMatcher.match("back") == .back)
+        #expect(QuickCommandMatcher.match("go back") == .back)
+        #expect(QuickCommandMatcher.match("scroll down") == .scrollDown)
+        #expect(QuickCommandMatcher.match("scroll up") == .scrollUp)
+        #expect(QuickCommandMatcher.match("close this app") == .closeApp)
+        #expect(QuickCommandMatcher.match("close it") == .closeApp)
+        #expect(QuickCommandMatcher.match("quit app") == .closeApp)
+        #expect(QuickCommandMatcher.match("what are you doing") == .status)
+        #expect(QuickCommandMatcher.match("what did you do") == .status)
+        #expect(QuickCommandMatcher.match("status") == .status)
+    }
+
+    @Test("Matches Arabic commands, with diacritics and punctuation")
+    func arabicCommands() {
+        #expect(QuickCommandMatcher.match("وقف") == .stop)
+        #expect(QuickCommandMatcher.match("الغي") == .stop)
+        #expect(QuickCommandMatcher.match("استنى") == .wait)
+        #expect(QuickCommandMatcher.match("انتظر") == .wait)
+        #expect(QuickCommandMatcher.match("لحظة") == .wait)
+        #expect(QuickCommandMatcher.match("كمل") == .resume)
+        #expect(QuickCommandMatcher.match("استمر") == .resume)
+        #expect(QuickCommandMatcher.match("اسكت") == .quiet)
+        #expect(QuickCommandMatcher.match("صامت") == .quiet)
+        #expect(QuickCommandMatcher.match("بدون صوت") == .quiet)
+        #expect(QuickCommandMatcher.match("احكي") == .talk)
+        #expect(QuickCommandMatcher.match("تحدث") == .talk)
+        #expect(QuickCommandMatcher.match("الرئيسية") == .home)
+        #expect(QuickCommandMatcher.match("رجوع") == .back)
+        #expect(QuickCommandMatcher.match("انزل") == .scrollDown)
+        #expect(QuickCommandMatcher.match("اطلع") == .scrollUp)
+        #expect(QuickCommandMatcher.match("سكر التطبيق") == .closeApp)
+        #expect(QuickCommandMatcher.match("اغلق التطبيق") == .closeApp)
+        #expect(QuickCommandMatcher.match("شو بتعمل؟") == .status)
+        #expect(QuickCommandMatcher.match("ماذا تفعل") == .status)
+        #expect(QuickCommandMatcher.match("لَحْظَة") == .wait)
+    }
+
+    @Test("Never hijacks a longer task or a near miss")
+    func negativeCases() {
+        #expect(QuickCommandMatcher.match("open WhatsApp and wait for reply") == nil)
+        #expect(QuickCommandMatcher.match("wait for the video to load then tap play") == nil)
+        #expect(QuickCommandMatcher.match("stop the music") == nil)
+        #expect(QuickCommandMatcher.match("go back to the home screen and open Settings") == nil)
+        #expect(QuickCommandMatcher.match("scroll down to the bottom of the page") == nil)
+        #expect(QuickCommandMatcher.match("close this app and open Safari") == nil)
+        #expect(QuickCommandMatcher.match("send a message to Sara") == nil)
+        #expect(QuickCommandMatcher.match("افتح واتساب وانتظر الرد") == nil)
+        #expect(QuickCommandMatcher.match("وقف الموسيقى") == nil)
+        #expect(QuickCommandMatcher.match("") == nil)
+        #expect(QuickCommandMatcher.match("   ") == nil)
+        #expect(QuickCommandMatcher.match("what are you doing in Settings tomorrow at five") == nil)
+    }
+
+    @Test("Allows one polite word next to a command")
+    func politeWord() {
+        #expect(QuickCommandMatcher.match("please stop") == .stop)
+        #expect(QuickCommandMatcher.match("go home please") == .home)
+        #expect(QuickCommandMatcher.match("please open Settings") == nil)
+    }
+
+    @Test("No phrase has two meanings")
+    func phrasesAreUnique() {
+        var seen: [String: QuickCommand] = [:]
+        for entry in QuickCommandMatcher.allNormalizedPhrases {
+            if let previous = seen[entry.phrase] {
+                #expect(previous == entry.command, "\(entry.phrase) maps to \(previous) and \(entry.command)")
+            }
+            seen[entry.phrase] = entry.command
+        }
+        for command in QuickCommand.allCases {
+            #expect(!(QuickCommandMatcher.phrases[command] ?? []).isEmpty, "\(command) has no phrases")
+        }
+    }
+}
+
+@Suite("PhoneDive OpenRouter Catalog")
+struct OpenRouterCatalogTests {
+    @Test("Presets work offline, with the default first")
+    func presets() {
+        #expect(OpenRouterCatalog.presets.count == 6)
+        #expect(OpenRouterCatalog.presets.first?.id == "deepseek/deepseek-v4.1-flash-1214")
+        #expect(OpenRouterCatalog.defaultModel == OpenRouterCatalog.presets.first?.id)
+        #expect(OpenRouterCatalog.presets.allSatisfy { $0.supportsVision })
+        #expect(Set(OpenRouterCatalog.presetIDs).count == 6)
+        for id in ["google/gemini-2.5-flash", "openai/gpt-4o-mini", "anthropic/claude-sonnet-4",
+                   "qwen/qwen2.5-vl-72b-instruct", "meta-llama/llama-4-maverick"] {
+            #expect(OpenRouterCatalog.isPreset(id))
+        }
+    }
+
+    @Test("Formats a concise price")
+    func prices() {
+        #expect(OpenRouterCatalog.priceText(0) == "Free")
+        #expect(OpenRouterCatalog.priceText(0, freeText: "مجاني") == "مجاني")
+        #expect(OpenRouterCatalog.priceText(0.03) == "$0.03/M")
+        #expect(OpenRouterCatalog.priceText(0.003) == "$0.003/M")
+        #expect(OpenRouterCatalog.priceText(2.5) == "$2.50/M")
+        #expect(OpenRouterCatalog.priceText(15) == "$15/M")
+        #expect(OpenRouterCatalog.priceText(nil) == nil)
+    }
+
+    @Test("Parses the live catalog, detects vision, and sorts the presets first")
+    func parse() {
+        let json = """
+        {"data":[
+          {"id":"zeta/text-only","name":"Zeta Text","context_length":8000,
+           "architecture":{"input_modalities":["text"]},"pricing":{"prompt":"0.0000005"}},
+          {"id":"alpha/vision-model","name":"Alpha Vision","context_length":128000,
+           "architecture":{"input_modalities":["text","image"]},"pricing":{"prompt":"0.00000003"}},
+          {"id":"openai/gpt-4o-mini","name":"OpenAI: GPT-4o mini","context_length":128000,
+           "architecture":{"input_modalities":["text","image"]},"pricing":{"prompt":"0.00000015"}},
+          {"id":"free/model:free","name":"Free One","architecture":{"input_modalities":["text"]},"pricing":{"prompt":"0"}},
+          {"name":"No id"}
+        ]}
+        """.data(using: .utf8)!
+        let models = OpenRouterCatalog.parseModels(json)
+        // Six presets first, in preset order, then the rest by name.
+        #expect(Array(models.prefix(6).map(\.id)) == OpenRouterCatalog.presetIDs)
+        #expect(models.dropFirst(6).map(\.id) == ["alpha/vision-model", "free/model:free", "zeta/text-only"])
+        let alpha = models.first { $0.id == "alpha/vision-model" }!
+        #expect(alpha.supportsVision)
+        #expect(alpha.contextLength == 128000)
+        #expect(OpenRouterCatalog.priceText(alpha.pricingPromptPerMillion) == "$0.03/M")
+        let zeta = models.first { $0.id == "zeta/text-only" }!
+        #expect(!zeta.supportsVision)
+        let free = models.first { $0.id == "free/model:free" }!
+        #expect(free.isFree)
+        // Live data replaces the preset details.
+        let mini = models.first { $0.id == "openai/gpt-4o-mini" }!
+        #expect(OpenRouterCatalog.priceText(mini.pricingPromptPerMillion) == "$0.15/M")
+        #expect(mini.name == "GPT-4o mini")
+        #expect(OpenRouterCatalog.parseModels(Data("not json".utf8)).isEmpty)
+    }
+
+    @Test("Filters by id, name, and vision")
+    func filtering() {
+        let models = OpenRouterCatalog.presets + [
+            OpenRouterModelInfo(id: "zeta/text-only", name: "Zeta Text", supportsVision: false)
+        ]
+        #expect(OpenRouterCatalog.filter(models, query: "", visionOnly: true).count == 6)
+        #expect(OpenRouterCatalog.filter(models, query: "", visionOnly: false).count == 7)
+        #expect(OpenRouterCatalog.filter(models, query: "gemini", visionOnly: true).map(\.id) == ["google/gemini-2.5-flash"])
+        #expect(OpenRouterCatalog.filter(models, query: "CLAUDE", visionOnly: true).map(\.id) == ["anthropic/claude-sonnet-4"])
+        #expect(OpenRouterCatalog.filter(models, query: "zeta", visionOnly: true).isEmpty)
+        #expect(OpenRouterCatalog.filter(models, query: "zeta", visionOnly: false).count == 1)
+        #expect(OpenRouterCatalog.displayName(for: "openai/gpt-4o-mini", in: []) == "GPT-4o mini")
+        #expect(OpenRouterCatalog.displayName(for: "my/custom", in: []) == "my/custom")
+    }
+}
+
+@Suite("PhoneDive Planner Failover")
+struct FailoverRunnerTests {
+    struct Boom: Error {}
+
+    @Test("Uses the primary when it works")
+    func primaryWorks() async throws {
+        var calls: [Int] = []
+        let used = try await FailoverRunner.run(order: [0, 1, 2]) { index, flag in
+            calls.append(index)
+            flag.mark()
+        }
+        #expect(used == 0)
+        #expect(calls == [0])
+    }
+
+    @Test("Retries on the next planner when the primary fails before any text")
+    func failsBeforeText() async throws {
+        var calls: [Int] = []
+        var logged: [(Int, Int)] = []
+        let used = try await FailoverRunner.run(order: [0, 1, 2], attempt: { index, flag in
+            calls.append(index)
+            if index < 2 { throw Boom() }
+            flag.mark()
+        }, onFailover: { failed, next, _ in logged.append((failed, next)) })
+        #expect(used == 2)
+        #expect(calls == [0, 1, 2])
+        #expect(logged.map(\.0) == [0, 1])
+        #expect(logged.map(\.1) == [1, 2])
+    }
+
+    @Test("Never retries after the primary emitted text")
+    func failsAfterText() async {
+        var calls: [Int] = []
+        do {
+            try await FailoverRunner.run(order: [0, 1]) { index, flag in
+                calls.append(index)
+                flag.mark()
+                throw Boom()
+            }
+            Issue.record("expected an error")
+        } catch {
+            #expect(error is Boom)
+        }
+        #expect(calls == [0])
+    }
+
+    @Test("Never swallows a cancel")
+    func cancelStops() async {
+        var calls: [Int] = []
+        do {
+            try await FailoverRunner.run(order: [0, 1]) { index, _ in
+                calls.append(index)
+                throw CancellationError()
+            }
+            Issue.record("expected a cancel")
+        } catch {
+            #expect(error is CancellationError)
+        }
+        #expect(calls == [0])
+        #expect(FailoverRunner.isCancellation(URLError(.cancelled)))
+        #expect(!FailoverRunner.isCancellation(URLError(.timedOut)))
+    }
+
+    @Test("Throws the last error when every planner fails")
+    func allFail() async {
+        struct First: Error {}
+        struct Last: Error {}
+        do {
+            try await FailoverRunner.run(order: [0, 1]) { index, _ in
+                throw index == 0 ? First() as Error : Last()
+            }
+            Issue.record("expected an error")
+        } catch {
+            #expect(error is Last)
+        }
+    }
+
+    @Test("Orders the candidates from a sticky start and wraps")
+    func ordering() {
+        #expect(FailoverRunner.order(count: 3, start: 0) == [0, 1, 2])
+        #expect(FailoverRunner.order(count: 3, start: 1) == [1, 2, 0])
+        #expect(FailoverRunner.order(count: 3, start: 9) == [2, 0, 1])
+        #expect(FailoverRunner.order(count: 0, start: 0).isEmpty)
     }
 }
