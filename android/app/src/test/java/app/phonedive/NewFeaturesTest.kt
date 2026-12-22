@@ -194,4 +194,35 @@ class NewFeaturesTest {
         assertTrue(caughtCancel)
         assertFalse(backupCalled)
     }
+
+    // ---- DeepSeek / OpenRouter JSON null-content SSE regression ----
+
+    @Test
+    fun extractChatDeltaContentIgnoresJsonNullDuringReasoningChunks() {
+        val reasoningChunk = """{"choices":[{"delta":{"content":null,"reasoning_content":"Thinking about step 1..."}}]}"""
+        val commandChunk = """{"choices":[{"delta":{"content":"tap #1\n","reasoning_content":null}}]}"""
+        assertNull(extractChatDeltaContent(reasoningChunk))
+        assertEquals("tap #1\n", extractChatDeltaContent(commandChunk))
+    }
+
+    @Test
+    fun cleanSttNoiseLabelFiltersHallucinatedBackgroundTags() {
+        assertEquals("", cleanSttNoiseLabel("small noise"))
+        assertEquals("", cleanSttNoiseLabel("[music]"))
+        assertEquals("", cleanSttNoiseLabel("(background noise)"))
+        assertEquals("Open YouTube", cleanSttNoiseLabel("Open YouTube"))
+        assertEquals("افتح يوتيوب", cleanSttNoiseLabel("افتح يوتيوب"))
+    }
+
+    @Test
+    fun safetySkipsReversibleInstallsAndKeepsIrreversibleActionsProtected() {
+        assertTrue(Safety.isReversibleInstall("Install Al-Ameed Coffee from Play Store"))
+        assertTrue(Safety.isReversibleInstall("Download Notion app"))
+        assertTrue(Safety.isReversibleInstall("تثبيت تطبيق بن العميد"))
+        assertFalse(Safety.isReversibleInstall("Delete this email"))
+        assertFalse(Safety.isReversibleInstall("Pay $19.99 and install"))
+        assertFalse(Safety.isReversibleInstall("Send message to Omar"))
+        assertTrue(Safety.requiresManualApproval("Enter password"))
+        assertFalse(Safety.requiresManualApproval("Send message to Omar"))
+    }
 }

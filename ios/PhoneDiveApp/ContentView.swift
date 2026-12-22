@@ -637,7 +637,8 @@ struct ContentView: View {
                         .foregroundStyle(textMuted)
                     if agent.controller.receivedFrames > 0 {
                         let via = agent.controller.lastTransportMode.isEmpty ? "" : " · \(agent.controller.lastTransportMode)"
-                        Text(f("hero.vision_active", agent.controller.receivedFrames, via))
+                        let axTag = (agent.prefs.uiTreeEnabled && agent.controller.uiTree.isAvailable) ? " · UI Tree" : ""
+                        Text(f("hero.vision_active", agent.controller.receivedFrames, via + axTag))
                             .font(.caption2)
                             .foregroundStyle(accentCyan)
                     }
@@ -770,43 +771,72 @@ struct ContentView: View {
 
     private func confirmCard(question: String) -> some View {
         let lang = agent.uiLang(for: question)
-        return VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 8) {
-                Image(systemName: "shield.lefthalf.filled")
-                    .foregroundStyle(.orange)
-                Text(t("confirm.required"))
-                    .font(.caption.weight(.bold))
-                    .foregroundStyle(.orange)
-            }
-            Text(question)
-                .font(.body.weight(.semibold))
-                .foregroundStyle(textPrimary)
-            HStack(spacing: 10) {
-                Button {
-                    agent.resolveConfirm(true)
-                } label: {
-                    Text(Prompt.yes(lang: lang))
-                        .font(.subheadline.weight(.bold))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 10)
-                        .background(accentGreen, in: RoundedRectangle(cornerRadius: 12))
-                        .foregroundStyle(.white)
+        let deadline = agent.pendingConfirmDeadline
+        let total = agent.pendingConfirmDuration ?? 0
+        return TimelineView(.periodic(from: .now, by: 0.1)) { timeline in
+            let remaining = deadline.map { max(0, $0.timeIntervalSince(timeline.date)) } ?? 0
+            let frac = (total > 0 && deadline != nil) ? min(1, max(0, remaining / total)) : 0
+            let secLeft = Int(ceil(remaining))
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 8) {
+                    Image(systemName: "shield.lefthalf.filled")
+                        .foregroundStyle(.orange)
+                    Text(t("confirm.required"))
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(.orange)
+                    Spacer()
+                    if deadline != nil, total > 0 {
+                        Text("\(secLeft)s")
+                            .font(.caption.monospacedDigit().weight(.bold))
+                            .foregroundStyle(.orange)
+                    }
                 }
-                Button {
-                    agent.resolveConfirm(false)
-                } label: {
-                    Text(Prompt.no(lang: lang))
-                        .font(.subheadline.weight(.bold))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 10)
-                        .background(accentRed, in: RoundedRectangle(cornerRadius: 12))
-                        .foregroundStyle(.white)
+                Text(question)
+                    .font(.body.weight(.semibold))
+                    .foregroundStyle(textPrimary)
+                if deadline != nil, total > 0 {
+                    VStack(alignment: .leading, spacing: 6) {
+                        GeometryReader { geo in
+                            ZStack(alignment: .leading) {
+                                Capsule().fill(Color.white.opacity(0.12))
+                                Capsule()
+                                    .fill(LinearGradient(colors: [.orange, accentRed], startPoint: .leading, endPoint: .trailing))
+                                    .frame(width: max(2, geo.size.width * frac))
+                            }
+                        }
+                        .frame(height: 6)
+                        Text(L10n.f("confirm.auto_proceed_hint", lang: lang, secLeft))
+                            .font(.caption)
+                            .foregroundStyle(.orange.opacity(0.95))
+                    }
+                }
+                HStack(spacing: 10) {
+                    Button {
+                        agent.resolveConfirm(false)
+                    } label: {
+                        Text(deadline != nil ? L10n.t("confirm.cancel", lang: lang) : Prompt.no(lang: lang))
+                            .font(.subheadline.weight(.bold))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 10)
+                            .background(accentRed, in: RoundedRectangle(cornerRadius: 12))
+                            .foregroundStyle(.white)
+                    }
+                    Button {
+                        agent.resolveConfirm(true)
+                    } label: {
+                        Text(deadline != nil ? L10n.t("confirm.proceed_now", lang: lang) : Prompt.yes(lang: lang))
+                            .font(.subheadline.weight(.bold))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 10)
+                            .background(accentGreen, in: RoundedRectangle(cornerRadius: 12))
+                            .foregroundStyle(.white)
+                    }
                 }
             }
+            .padding(14)
+            .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 16))
+            .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color.orange.opacity(0.5), lineWidth: 1))
         }
-        .padding(14)
-        .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 16))
-        .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color.orange.opacity(0.5), lineWidth: 1))
     }
 
     private func errorCard(_ msg: String) -> some View {
@@ -1127,6 +1157,18 @@ struct ContentView: View {
 
                 Divider().overlay(strokeSubtle)
 
+                Text(t("busy.label")).font(.caption.weight(.semibold)).foregroundStyle(textPrimary)
+                HStack(spacing: 8) {
+                    ForEach(BusyMode.allCases) { mode in
+                        chipButton(mode.title, selected: agent.prefs.busyMode == mode) {
+                            agent.prefs.busyMode = mode
+                        }
+                    }
+                }
+                Text(agent.prefs.busyMode.hint).font(.caption2).foregroundStyle(textMuted)
+
+                Divider().overlay(strokeSubtle)
+
                 audioLanguagePicker
 
                 Divider().overlay(strokeSubtle)
@@ -1180,6 +1222,10 @@ struct ContentView: View {
                 VStack(alignment: .leading, spacing: 14) {
                     // Toggles
                     VStack(spacing: 10) {
+                        Toggle(t("adv.ui_tree"), isOn: $agent.prefs.uiTreeEnabled)
+                            .onChange(of: agent.prefs.uiTreeEnabled) { _, on in
+                                agent.controller.uiTreeEnabled = on
+                            }
                         Toggle(t("adv.teleport"), isOn: $agent.prefs.teleportEnabled)
                         Toggle(t("adv.som"), isOn: $agent.prefs.setOfMarks)
                         Toggle(t("adv.macro"), isOn: $agent.prefs.macroReplayEnabled)

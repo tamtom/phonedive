@@ -54,6 +54,7 @@ class Agent(private val svc: AgentService) {
     @Volatile private var taskRunning = false
     private var pausedTaskText: String? = null
     private var lastTaskSummary: String = ""
+    private val conversation = ConversationMemory()
 
     val busy get() = taskRunning && taskJob?.isActive == true
     val waiting get() = reply != null
@@ -115,6 +116,8 @@ class Agent(private val svc: AgentService) {
                 onRms = onRmsCb,
                 onMicSleep = onMicSleepCb,
                 onError = onErrCb,
+                conversationContext = { conversation.promptBlock() },
+                onTurnRecorded = conversation::record,
             ).also { it.start() }
             return true
         }
@@ -138,6 +141,8 @@ class Agent(private val svc: AgentService) {
             onRms = onRmsCb,
             onMicSleep = onMicSleepCb,
             onError = onErrCb,
+            conversationContext = { conversation.promptBlock() },
+            onTurnRecorded = conversation::record,
         ).also { it.start() }
         return true
     }
@@ -190,13 +195,60 @@ class Agent(private val svc: AgentService) {
                 log("ignored faint background speech during task: $text")
                 return
             }
-            task.added += text
-            log("steer (near-field): $text")
-            turnJob?.cancel(CancellationException("steer"))
+            addWhileBusy(text)
             return
         }
         log("heard (near=$nearField): $text")
         handle(text)
+    }
+
+    /** Requests that wait for the end of the active task. */
+    private val queuedRequests = ArrayDeque<String>()
+    private var queueJob: Job? = null
+
+    /** Changes the active task or puts the request in the queue. Returns false when nothing can take the request. */
+    private fun addWhileBusy(text: String): Boolean {
+        val next = BusyRequest.route(text, queueByDefault = prefs.whileBusy == "queue")
+        if (next.queue) {
+            queuedRequests.addLast(next.text)
+            log("queue (${queuedRequests.size}): ${next.text}")
+            svc.overlay.agentText(uiRes.getString(R.string.busy_queued, queuedRequests.size, next.text), 2500)
+            return true
+        }
+        val task = current ?: return false
+        task.added += text
+        log("steer: $text")
+        turnJob?.cancel(CancellationException("steer"))
+        return true
+    }
+
+    /**
+     * Runs the next request in the queue. After a failed task the queue is dropped,
+     * because the next request can depend on a result that does not exist.
+     */
+    private fun startNextInQueue(ok: Boolean, showsAnswer: Boolean) {
+        queueJob?.cancel()
+        if (queuedRequests.isEmpty()) return
+        if (!ok) {
+            log("queue: dropped ${queuedRequests.size} after a failed task")
+            queuedRequests.clear()
+            svc.overlay.agentText(uiRes.getString(R.string.busy_cleared), 2500)
+            return
+        }
+        queueJob = scope.launch {
+            // Give the user time to read the answer.
+            delay(if (showsAnswer) 3000 else 250)
+            // A newer task runs now. The queue continues when that task ends.
+            if (busy || reply != null) return@launch
+            val next = queuedRequests.removeFirstOrNull() ?: return@launch
+            log("queue: start \"$next\"")
+            handle(next)
+        }
+    }
+
+    private fun clearQueue() {
+        queueJob?.cancel()
+        queuedRequests.clear()
     }
 
     /**
@@ -247,6 +299,8 @@ class Agent(private val svc: AgentService) {
             liveClient?.sendText(trimmed)
             return
         }
+        // A task runs now: change it, or put the request in the queue.
+        if (busy && addWhileBusy(trimmed)) return
         svc.wake.stop()
 
         // 1. Zero-LLM 0ms Offline Phone Tools (math, conversions, world clock, battery, storage).
@@ -259,6 +313,8 @@ class Agent(private val svc: AgentService) {
         // 2. Zero-LLM 0.1s OS shortcuts ("back", "scroll down", "open WhatsApp").
         Instant.match(trimmed, lastScroll, svc.apps)?.let { lines ->
             runInstant(lines)
+            // "Back" and "scroll" are not worth a place in the memory. An opened app is: the next request can refer to it.
+            if (lines.any { it.startsWith("open") }) conversation.record(ConversationTurn(trimmed, "", lines.joinToString("; ")))
             return
         }
 
@@ -267,6 +323,7 @@ class Agent(private val svc: AgentService) {
             Teleport.matchInstant(trimmed)?.let { tp ->
                 if (tp.completesTask) {
                     runInstant(listOf(tp.cmdLine))
+                    conversation.record(ConversationTurn(trimmed, "", tp.cmdLine))
                     return
                 }
             }
@@ -276,6 +333,7 @@ class Agent(private val svc: AgentService) {
         if (prefs.macroReplayEnabled) {
             svc.memory.matchMacro(trimmed)?.let { macro ->
                 runMacro(macro, trimmed)
+                conversation.record(ConversationTurn(trimmed, "", "replayed the saved routine \"${macro.name}\""))
                 return
             }
         }
@@ -368,6 +426,7 @@ class Agent(private val svc: AgentService) {
 
     fun stopTask(spoken: Boolean) {
         val wasBusy = busy || reply != null
+        clearQueue()
         taskRunning = false
         reply?.cancel(); reply = null
         taskJob?.cancel(CancellationException("stop"))
@@ -675,6 +734,7 @@ class Agent(private val svc: AgentService) {
             }
             if (completed) {
                 svc.overlay.state(AgentState.DONE)
+                startNextInQueue(ok = true, showsAnswer = false)
                 delay(160)
                 if (!busy && reply == null) enterFollowUpIfSmart()
             } else if (prefs.micMode == "wake" && svc.sessionOn) {
@@ -710,7 +770,7 @@ class Agent(private val svc: AgentService) {
         taskJob = scope.launch {
             val started = SystemClock.uptimeMillis()
             var turn = 0
-            var empty = 0
+            var noProgressTurns = 0
             var finished = false
             var ignored = false
             try {
@@ -729,6 +789,9 @@ class Agent(private val svc: AgentService) {
                 while (isActive && turn < MAX_TURNS) {
                     turn++
                     waitForHands()
+                    val prevLogSize = task.log.size
+                    val prevAddedSize = task.added.size
+                    val prevExtra = task.extraContext
                     val job = async { runTurn(task, turn) }
                     turnJob = job
                     val end = try { job.await() } catch (e: CancellationException) {
@@ -738,7 +801,15 @@ class Agent(private val svc: AgentService) {
                     if (end == End.IGNORED) { ignored = true; break }
                     if (end == End.DONE) finished = true
                     if (end != End.CONTINUE) break
-                    if (task.log.isEmpty() && task.added.isEmpty() && task.extraContext == null) { if (++empty >= 2) break } else empty = 0
+                    val madeProgress = task.log.size > prevLogSize || task.added.size > prevAddedSize || task.extraContext != prevExtra
+                    if (!madeProgress) {
+                        if (++noProgressTurns >= 3) {
+                            log("breaking task loop after $noProgressTurns consecutive no-progress turns")
+                            break
+                        }
+                    } else {
+                        noProgressTurns = 0
+                    }
                     if (SystemClock.uptimeMillis() - started > MAX_TASK_MS) break
                     svc.awaitIdle(quietMs = 200, maxMs = 1300)
                 }
@@ -759,8 +830,8 @@ class Agent(private val svc: AgentService) {
                             enterFollowUpIfSmart()
                         }
                     }, 160)
-                } else if (!ignored && svc.sessionOn && (prefs.micMode == "live" || (prefs.micMode == "smart" && prefs.followUpSeconds > 0))) {
-                    // Seamless mic continuity: keep Hands-Free listening or open Smart follow-up immediately.
+                } else if (svc.sessionOn && (prefs.micMode == "live" || (prefs.micMode == "smart" && prefs.followUpSeconds > 0))) {
+                    // Seamless mic continuity: keep Hands-Free listening or open Smart follow-up even after ignored background noise.
                     main.postDelayed({
                         if (!busy && reply == null) enterFollowUpIfSmart()
                     }, 160)
@@ -775,7 +846,18 @@ class Agent(private val svc: AgentService) {
                         svc.overlay.state(restState())
                     }
                 }
+                val outcomeSummary = task.log.takeLast(3).joinToString("; ")
+                if (!ignored && (outcomeSummary.isNotBlank() || !task.lastAgentMessage.isNullOrBlank())) {
+                    conversation.record(ConversationTurn(
+                        userText = task.text,
+                        app = task.lastApp,
+                        summary = outcomeSummary,
+                        agentMessage = task.lastAgentMessage,
+                    ))
+                }
                 scope.launch(Dispatchers.IO) { p.end(task.id) }
+                // A stopped or paused task is cancelled. It does not start the queue.
+                if (isActive) startNextInQueue(ok = finished || ignored, showsAnswer = !task.lastAgentMessage.isNullOrBlank())
                 log("task ${task.id.take(8)} ended (finished=$finished, ignored=$ignored) after $turn turns in ${SystemClock.uptimeMillis() - started} ms")
             }
         }
@@ -814,6 +896,7 @@ class Agent(private val svc: AgentService) {
             !Prompt.visual(task.text)) { obs.image = null; obs.somAnnotated = false }
         if (obs == null) obs = look(task, n)
         task.lookNext = false
+        if (obs.app.isNotBlank()) task.lastApp = obs.app
         val appNote = svc.memory.noteFor(obs.pkg, obs.app)
         val useThinking = AdaptiveThinking.shouldThink(
             mode = prefs.thinkingMode,
@@ -830,7 +913,7 @@ class Agent(private val svc: AgentService) {
         val producer = launch(Dispatchers.IO) {
             val splitter = LineSplitter()
             try {
-                p.stream(Turn(task.id, Prompt.systemPrompt(prefs.provider, prefs.languageMode), Prompt.turn(task, obs, n, appNote), obs.image, thinking = useThinking)) { chunk ->
+                p.stream(Turn(task.id, Prompt.systemPrompt(prefs.provider, prefs.languageMode), Prompt.turn(task, obs, n, appNote, conversation.promptBlock()), obs.image, thinking = useThinking)) { chunk ->
                     if (tFirstText == 0L) tFirstText = SystemClock.uptimeMillis()
                     splitter.feed(chunk).forEach { lines.trySend(it) }
                 }
@@ -904,6 +987,7 @@ class Agent(private val svc: AgentService) {
                 val s = cmd.text ?: ""
                 val anchorBounds = cmd.ref?.let { obs.element(it)?.bounds }
                 log("answer: $s")
+                task.lastAgentMessage = s
                 svc.overlay.showAnswer(s, anchorBounds = anchorBounds, onFollowUp = { sendFollowUp(it) })
                 svc.voice.say(s)
                 task.log += "answered"
@@ -940,14 +1024,23 @@ class Agent(private val svc: AgentService) {
             }
             "ask" -> {
                 val q = cmd.text ?: return null
-                val answer = askUser(q, confirm = false) ?: return End.STOPPED
+                task.lastAgentMessage = q
+                val answer = askUser(q, confirm = false, autoProceed = false) ?: return End.STOPPED
                 task.added += "Reply to \"$q\": $answer"
                 task.log += "asked ${Observation.quote(q)}"
                 return End.CONTINUE
             }
             "confirm" -> {
                 val what = cmd.text ?: return null
-                when (val outcome = confirmWithUser(Prompt.confirmQuestion(svc, arabic, what))) {
+                // Reversible installs/downloads never need a blocking confirmation.
+                if (Safety.isReversibleInstall(what)) {
+                    log("auto-skipped confirmation for reversible install: $what")
+                    task.log += "confirm ${Observation.quote(what)} -> auto-approved (reversible install)"
+                    task.approved = true
+                    return null
+                }
+                val autoProceed = !Safety.requiresManualApproval(what)
+                when (val outcome = confirmWithUser(Prompt.confirmQuestion(svc, arabic, what), autoProceed = autoProceed)) {
                     is ConfirmOutcome.APPROVED -> {
                         task.log += "confirm ${Observation.quote(what)} -> approved"
                         task.approved = true
@@ -1007,7 +1100,8 @@ class Agent(private val svc: AgentService) {
         Safety.risk(cmd, obs, svc)?.let { label ->
             if (!task.approved) {
                 val q = if (label.startsWith("!")) Prompt.confirmQuestion(svc, arabic, label.drop(1)) else Prompt.riskyTap(svc, arabic, label)
-                when (val outcome = confirmWithUser(q)) {
+                val autoProceed = !Safety.requiresManualApproval(label)
+                when (val outcome = confirmWithUser(q, autoProceed = autoProceed)) {
                     is ConfirmOutcome.APPROVED -> task.log += "safety check for ${Observation.quote(label)} -> approved"
                     is ConfirmOutcome.STEERED -> {
                         task.log += "safety check for ${Observation.quote(label)} -> user replied: ${outcome.text}"
@@ -1084,31 +1178,46 @@ class Agent(private val svc: AgentService) {
     }
 
     /**
-     * Truly hands-free prompt: keeps listening continuously (oneShot = false) until you answer or timeout,
-     * so brief pauses or thinking never leave the confirmation dialog stranded with a dead mic!
+     * Hands-free prompt:
+     * - When [confirm] && [autoProceed]: Skydive-style 6-second countdown cooldown — shows live progress bar,
+     *   keeps listening hands-free for "No" / "Cancel" / "Stop" (or "Yes" to skip wait), and auto-proceeds at 0s.
+     * - When [confirm] && ![autoProceed] (passwords / system dialogs) or ![confirm] (`ask`): waits up to 45s.
      */
-    private suspend fun askUser(question: String, confirm: Boolean): String? {
-        log("waiting for user: $question")
+    private suspend fun askUser(question: String, confirm: Boolean, autoProceed: Boolean = false): String? {
+        log("waiting for user (confirm=$confirm, autoProceed=$autoProceed): $question")
         svc.overlay.state(AgentState.WAITING)
         val box = CompletableDeferred<String>()
         reply = box
-        if (confirm) svc.overlay.showConfirm(question, Prompt.yes(svc, userArabic), Prompt.no(svc, userArabic))
+        val cooldownSec = if (confirm && autoProceed) Safety.AUTO_PROCEED_SEC else 0
+        if (confirm) svc.overlay.showConfirm(question, Prompt.yes(svc, userArabic), Prompt.no(svc, userArabic), autoProceedSec = cooldownSec)
         else svc.overlay.agentText(question, 30000)
         svc.wake.stop()
-        // Speak question if TTS is on, then ALWAYS start continuous hands-free listening until answered!
-        svc.voice.say(question) {
-            if (reply === box) svc.voice.start(oneShot = false)
+        if (confirm && autoProceed) {
+            // Keep mic open immediately during the 6s countdown AND play a short non-blocking cue so user can say "Cancel"/"No".
+            svc.voice.start(oneShot = false)
+            val cue = Strings.of(svc, userArabic).getString(R.string.confirm_cue_countdown_fmt, question.trimEnd('?', '؟'), cooldownSec)
+            svc.voice.sayCue(cue)
+        } else {
+            // Speak question if TTS is on, then ALWAYS start continuous hands-free listening until answered!
+            svc.voice.say(question) {
+                if (reply === box) svc.voice.start(oneShot = false)
+            }
         }
-        val answer = withTimeoutOrNull(45_000) { runCatching { box.await() }.getOrNull() }
+        val timeoutMs = if (confirm && autoProceed) cooldownSec * 1000L else 45_000L
+        val answer = withTimeoutOrNull(timeoutMs) { runCatching { box.await() }.getOrNull() }
         if (reply === box) reply = null
         if (prefs.micMode != "live") svc.voice.stop()
         svc.overlay.hideConfirm()
+        if (answer == null && confirm && autoProceed) {
+            log("confirm cooldown (${cooldownSec}s) completed -> auto-proceeding")
+            return "yes"
+        }
         log("user answered: ${answer ?: "(no answer)"}")
         return answer
     }
 
-    private suspend fun confirmWithUser(question: String): ConfirmOutcome {
-        val answer = askUser(question, confirm = true) ?: return ConfirmOutcome.DECLINED
+    private suspend fun confirmWithUser(question: String, autoProceed: Boolean = true): ConfirmOutcome {
+        val answer = askUser(question, confirm = true, autoProceed = autoProceed) ?: return ConfirmOutcome.DECLINED
         return when (Words.yesNo(answer)) {
             true -> ConfirmOutcome.APPROVED
             false -> ConfirmOutcome.DECLINED
@@ -1124,14 +1233,37 @@ class Agent(private val svc: AgentService) {
     }
 }
 
-/** Pauses before actions that send, pay, delete, post, install, call, or type a password. */
+/** Pauses with a 6s auto-proceed cooldown before irreversible actions (send, pay, delete, post, call, uninstall). Reversible app installs proceed smoothly without confirmation. */
 object Safety {
+    const val AUTO_PROCEED_SEC = 6
+
     private val risky = Regex(
         "\\b(send|pay|buy|purchase|order|checkout|check out|delete|remove|post|publish|share|transfer|submit|" +
-            "place order|install|uninstall|reset|erase|sign out|log out|subscribe|donate|call)\\b|" +
-            "ارسال|ارسل|ابعث|دفع|ادفع|اشتر|شراء|حذف|احذف|امسح|نشر|انشر|مشاركه|شارك|تحويل|حول|اطلب|طلب|اتصل|اشترك|تثبيت|تنزيل|نزل التطبيق|الغاء التثبيت",
+            "place order|uninstall|reset|erase|sign out|log out|subscribe|donate|call)\\b|" +
+            "ارسال|ارسل|ابعث|ابعت|دفع|ادفع|اشتر|شراء|حذف|احذف|امسح|نشر|انشر|مشاركه|شارك|تحويل|حول|اطلب|طلب|اتصل|اشترك|الغاء التثبيت",
         RegexOption.IGNORE_CASE,
     )
+    private val installOnly = Regex(
+        "\\b(install|download|get app)\\b|تثبيت|تنزيل|نزل التطبيق|تحميل",
+        RegexOption.IGNORE_CASE,
+    )
+    private val manualOnly = Regex(
+        "\\b(password|passcode|pin|system permission)\\b|كلمه المرور|كلمه السر|صلاحيه النظام",
+        RegexOption.IGNORE_CASE,
+    )
+
+    /** True when a model-emitted `confirm "..."` is only asking about a harmless reversible app install/download. */
+    fun isReversibleInstall(text: String): Boolean {
+        val n = Words.norm(text)
+        return (installOnly.containsMatchIn(n) || installOnly.containsMatchIn(text)) &&
+            !risky.containsMatchIn(n) && !risky.containsMatchIn(text) && !requiresManualApproval(text)
+    }
+
+    /** Passwords and OS permission dialogs still require explicit approval (never auto-proceed). */
+    fun requiresManualApproval(text: String): Boolean {
+        val n = Words.norm(text)
+        return manualOnly.containsMatchIn(n) || manualOnly.containsMatchIn(text)
+    }
     private val messaging = setOf(
         "com.whatsapp", "com.whatsapp.w4b", "org.telegram.messenger", "com.google.android.apps.messaging",
         "com.google.android.gm", "com.instagram.android", "com.facebook.orca", "com.twitter.android",
@@ -1145,7 +1277,6 @@ object Safety {
             listOf("send", "ارسال", "ارسل", "ابعث", "ابعت").any { it in n } -> "send"
             listOf("pay", "buy", "purchase", "checkout", "order", "transfer", "دفع", "ادفع", "شراء", "اشتري", "تحويل", "طلب").any { it in n } -> "pay"
             listOf("post", "publish", "share", "نشر", "انشر", "مشاركه", "شارك").any { it in n } -> "post"
-            listOf("install", "download", "تثبيت", "تنزيل", "نزل").any { it in n } -> "install"
             listOf("call", "اتصل").any { it in n } -> "call"
             else -> n
         }

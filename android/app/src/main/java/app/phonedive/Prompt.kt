@@ -13,6 +13,8 @@ class Task(val id: String, var text: String) {
     var lookNext = false
     var stuck = 0
     var extraContext: String? = null
+    var lastAgentMessage: String? = null
+    var lastApp: String = ""
 }
 
 object Prompt {
@@ -26,7 +28,15 @@ object Prompt {
      * Prompt-cache-first ordering: stable app notes & current screen come in predictable layout,
      * with dynamic turn state cleanly separated so DeepSeek ($0.003/1M) & Claude/ChatGPT cache hits stay high.
      */
-    fun turn(task: Task, obs: Observation, n: Int, appNote: String? = null): String = buildString {
+    fun turn(
+        task: Task,
+        obs: Observation,
+        n: Int,
+        appNote: String? = null,
+        conversation: String = "",
+    ): String = buildString {
+        // The conversation stays the same during a task, so it comes first: the provider can cache it.
+        if (conversation.isNotEmpty()) append(conversation).append('\n')
         if (!appNote.isNullOrBlank()) {
             append("User notes for ${obs.app}:\n").append(appNote).append("\n\n")
         }

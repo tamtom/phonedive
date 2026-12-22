@@ -490,3 +490,32 @@ public enum QuickCommandMatcher {
         return lookup[text]
     }
 }
+
+/// Decides what a new request does while a task runs: change this task (steer), or wait for its end (queue).
+/// The words of the user win over the setting: "after that, ..." always waits, and "no, I mean ..." always steers.
+struct BusyRequest: Equatable, Sendable {
+    let queue: Bool
+    /// The request without the "after that" words.
+    let text: String
+
+    /// The number of spoken words and the normalized text. "you're" is one word, but its normalized text has two.
+    private static func phrase(_ p: String) -> (Int, String) { (p.split(separator: " ").count, Words.norm(p)) }
+    private static let queueStarts = ["and then after that", "and after that", "after that", "after you finish", "when you finish", "once you finish", "when you are done", "when you're done", "once you're done", "once you are done", "when done", "and then", "then", "later", "وبعد ما تخلص", "بعد ما تخلص", "لما تخلص", "بس تخلص", "وبعد هيك", "بعد هيك", "بعد ذلك", "وبعدين", "بعدين", "وبعدها", "بعدها", "ثم"].map(phrase)
+    private static let queueEnds = ["after you finish", "when you finish", "once you finish", "when you are done", "when you're done", "once you're done", "once you are done", "after that", "بعد ما تخلص", "لما تخلص", "بس تخلص"].map(phrase)
+    private static let steerStarts = ["no", "actually", "wait", "sorry", "i mean", "i meant", "not that", "instead", "لا", "قصدي", "اقصد", "بدل", "مش"].map(Words.norm)
+
+    static func route(_ raw: String, queueByDefault: Bool) -> BusyRequest {
+        let words = raw.split(whereSeparator: \.isWhitespace).map(String.init)
+        for (n, phrase) in queueStarts {
+            guard words.count > n, Words.norm(words.prefix(n).joined(separator: " ")) == phrase else { continue }
+            return BusyRequest(queue: true, text: words.dropFirst(n).joined(separator: " "))
+        }
+        for (n, phrase) in queueEnds {
+            guard words.count > n, Words.norm(words.suffix(n).joined(separator: " ")) == phrase else { continue }
+            return BusyRequest(queue: true, text: words.dropLast(n).joined(separator: " "))
+        }
+        let norm = Words.norm(raw)
+        let steers = steerStarts.contains { norm == $0 || norm.hasPrefix($0 + " ") }
+        return BusyRequest(queue: queueByDefault && !steers, text: raw)
+    }
+}

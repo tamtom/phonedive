@@ -18,6 +18,8 @@ protocol LiveSessionClient: AnyObject {
     var onLog: ((String) -> Void)? { get set }
     var onConfirmRequest: ((String) async -> Bool)? { get set }
     var onConfirmSpoken: ((Bool) -> Void)? { get set }
+    var conversationContext: (() -> String)? { get set }
+    var onTurnRecorded: ((ConversationTurn) -> Void)? { get set }
     var micStreaming: Bool { get }
 
     func start()
@@ -66,6 +68,11 @@ final class OpenAIRealtimeClient: LiveSessionClient {
     var onLog: ((String) -> Void)?
     var onConfirmRequest: ((String) async -> Bool)?
     var onConfirmSpoken: ((Bool) -> Void)?
+    /// The shared conversation memory as text. Each new connection puts it in the system instruction.
+    var conversationContext: (() -> String)?
+    /// A turn has new content. The same turn can arrive more than one time while it grows.
+    var onTurnRecorded: ((ConversationTurn) -> Void)?
+    private var recorder = LiveTurnRecorder()
 
     private let prefs: PhoneDivePrefs
     private let controller: PhoneController
@@ -164,6 +171,8 @@ final class OpenAIRealtimeClient: LiveSessionClient {
 
     func sendText(_ text: String) {
         onLog?("oai-rt: typed: \"\(text.prefix(200))\"")
+        recorder.begin()
+        recorder.heard(text)
         loopGuard.reset()
         queuedToolCalls.removeAll()
         lastSettledObservation = nil
@@ -190,6 +199,10 @@ final class OpenAIRealtimeClient: LiveSessionClient {
             ])
             _ = await self.sendJSONAwait(["type": "response.create"])
         }
+    }
+
+    private func recordTurn() {
+        if let turn = recorder.turn(appHint: controller.activeAppHint) { onTurnRecorded?(turn) }
     }
 
     func resolveConfirm(_ yes: Bool) {
@@ -366,7 +379,9 @@ final class OpenAIRealtimeClient: LiveSessionClient {
     }
 
     private func buildSessionUpdate() -> String {
+        let memory = conversationContext?() ?? ""
         let sys = LivePrompt.systemInstruction(for: .openaiRealtime, quietAfterActions: prefs.quietAfterActions, languageMode: prefs.languageMode)
+            + (memory.isEmpty ? "" : "\n\n" + memory)
         let tools: [[String: Any]] = [
             [
                 "type": "function",
@@ -523,6 +538,7 @@ final class OpenAIRealtimeClient: LiveSessionClient {
             userSpeakingSince = now
             stopPlayback()
             freshUtterance = !awaitingConfirm
+            recorder.begin(confirmAnswer: awaitingConfirm)
             if !awaitingConfirm {
                 loopGuard.reset()
                 onNewUserTurn?()
@@ -553,6 +569,8 @@ final class OpenAIRealtimeClient: LiveSessionClient {
             let transcript = (ev["transcript"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             if !transcript.isEmpty {
                 userTurn = transcript
+                recorder.heard(transcript)
+                recordTurn()
                 onUserTranscript?(transcript)
                 onLog?("oai-rt: user said: \"\(transcript.prefix(200))\"")
                 if awaitingConfirm && confirmHeardStart, let ans = Words.strictSpokenConfirm(transcript) {
@@ -605,6 +623,8 @@ final class OpenAIRealtimeClient: LiveSessionClient {
                 let tag = !actionMode ? "spoken" : (isQuestion ? "muted, question" : "muted after action")
                 onLog?("oai-rt: model (\(tag)): \"\(said.prefix(200))\"")
                 if isQuestion { onAgentTranscript?(said) }
+                if !actionMode || isQuestion { recorder.answered(said) }
+                recordTurn()
             }
             agentTurn = ""
             if toolsRunning == 0 && !isProcessingToolQueue && !awaitingConfirm {
@@ -652,7 +672,7 @@ final class OpenAIRealtimeClient: LiveSessionClient {
               let data = argsJSON.data(using: .utf8),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let cmds = obj["commands"] as? String else { return false }
-        for line in cmds.split(separator: "\n") {
+        for line in GeminiLiveClient.splitCommands(cmds) {
             if let parsed = Grammar.parse(String(line)), !Self.markVerbs.contains(parsed.verb) {
                 return true
             }
@@ -721,6 +741,8 @@ final class OpenAIRealtimeClient: LiveSessionClient {
                 resultText = await GeminiLiveClient.withTimeout(45, "Timed out: the phone did not finish this command in 45 s. Read the screen and decide the next step.") {
                     await self.runLiveCommands(args["commands"] as? String ?? "")
                 }
+                recorder.did(args["commands"] as? String ?? "")
+                recordTurn()
             default:
                 resultText = "Unknown tool \(item.name)"
             }
@@ -785,7 +807,7 @@ final class OpenAIRealtimeClient: LiveSessionClient {
 
     private func runLiveCommands(_ raw: String) async -> String {
         let tTotal0 = CFAbsoluteTimeGetCurrent()
-        let lines = raw.split(separator: "\n").map(String.init)
+        let lines = GeminiLiveClient.splitCommands(raw)
         var parsedCmds: [Cmd] = []
         var parseErrors: [String] = []
         for line in lines {

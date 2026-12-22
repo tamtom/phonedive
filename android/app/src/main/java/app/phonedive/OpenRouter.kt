@@ -243,10 +243,10 @@ class OpenRouterPlanner(private val key: String, private val model: String) : Pl
                         val obj = runCatching { JSONObject(data) }.getOrNull() ?: continue
                         val errObj = obj.optJSONObject("error")
                         if (errObj != null) {
-                            throw PlannerError("OpenRouter ${errObj.optString("message", "error")}")
+                            throw PlannerError("OpenRouter ${errObj.optStringOrNull("message") ?: "error"}")
                         }
                         val delta = obj.optJSONArray("choices")?.optJSONObject(0)
-                            ?.optJSONObject("delta")?.optString("content", "")
+                            ?.optJSONObject("delta")?.optStringOrNull("content")
                         if (!delta.isNullOrEmpty()) onText(delta)
                     }
                 }

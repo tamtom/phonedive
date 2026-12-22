@@ -9,18 +9,22 @@ text = protocol.read_text()
 anchor = """    let mut next_capture = tokio::time::Instant::now();
     let result = 'probe: loop {"""
 insert = """    let mut next_capture = tokio::time::Instant::now();
-    // An adapter clone shares the authenticated tunnel. Keep the launch future
-    // pinned across screenshots and drop it with the input loop on disconnect.
+    // Cloned adapters share the authenticated tunnel. Keep launch and native AX UI-tree
+    // workers pinned across screenshots and drop them cleanly with the session on disconnect.
     let launches = quick_launch::serve(adapter.clone(), handshake.clone());
     tokio::pin!(launches);
+    let ax_trees = ax_tree::serve(adapter.clone(), handshake.clone());
+    tokio::pin!(ax_trees);
     let result = 'probe: loop {"""
 select = "                _ = cancellation.changed() => break 'probe Ok(()),"
 if text.count(anchor) != 1 or text.count(select) != 1:
     raise SystemExit('Unexpected screenshot loop')
 text = text.replace(anchor, insert).replace(select, select + """
-                _ = &mut launches => unreachable!("launch worker never completes"),""")
+                _ = &mut launches => unreachable!("launch worker never completes"),
+                _ = &mut ax_trees => unreachable!("ax tree worker never completes"),""")
 (src / 'quick_launch.rs').write_bytes((patches / 'quick-launch.rs').read_bytes())
-protocol.write_text(text + '\ninclude!("quick_launch.rs");\n')
+(src / 'ax_tree.rs').write_bytes((patches / 'ax-tree.rs').read_bytes())
+protocol.write_text(text + '\ninclude!("quick_launch.rs");\ninclude!("ax_tree.rs");\n')
 
 # Attach deterministic key-release completion callbacks to queued keyboard taps.
 (src / 'key_completion.rs').write_bytes((patches / 'key-completion.rs').read_bytes())

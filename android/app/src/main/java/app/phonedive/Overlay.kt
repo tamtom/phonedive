@@ -77,6 +77,8 @@ class Overlay(private val svc: AgentService) {
     private var shown = false
     private var pillParams: WindowManager.LayoutParams? = null
     private var confirmCard: View? = null
+    private var confirmAnimator: ValueAnimator? = null
+    private var confirmTick: Runnable? = null
     private var answerCard: View? = null
     private var commandBar: View? = null
 
@@ -375,40 +377,68 @@ class Overlay(private val svc: AgentService) {
         runCatching { wm.addView(box, params); commandBar = box; input.requestFocus() }
     }
 
-    // ---- Confirm Card ----
+    // ---- Confirm Card (Skydive-style 6s auto-proceed countdown or manual explicit confirm for passwords) ----
 
-    fun showConfirm(question: String, yes: String, no: String) = main.post {
-        confirmCard?.let { runCatching { wm.removeView(it) } }
+    fun showConfirm(question: String, yes: String, no: String, autoProceedSec: Int = 6) = main.post {
+        hideConfirmNow()
         val uiRes = Strings.of(svc, svc.prefs)
         val rtl = Words.hasArabic(question) || Strings.isRtl(svc.prefs.appLanguage)
+        val isAuto = autoProceedSec > 0
         val box = LinearLayout(svc).apply {
             orientation = LinearLayout.VERTICAL
             val pad = dp(16f).toInt(); setPadding(pad, pad, pad, dp(12f).toInt())
             background = GradientDrawable().apply {
                 setColor(0xF5111827.toInt())
-                setStroke(dp(1.5f).toInt(), 0xAAEF4444.toInt())
+                setStroke(dp(1.5f).toInt(), if (isAuto) 0xCCF59E0B.toInt() else 0xAAEF4444.toInt())
                 cornerRadius = dp(22f)
             }
             layoutDirection = if (rtl) View.LAYOUT_DIRECTION_RTL else View.LAYOUT_DIRECTION_LTR
         }
         box.addView(TextView(svc).apply {
-            text = question; textSize = 17f; setTextColor(Color.WHITE)
+            text = question; textSize = 17f; setTypeface(typeface, Typeface.BOLD); setTextColor(Color.WHITE)
             textDirection = if (rtl) View.TEXT_DIRECTION_RTL else View.TEXT_DIRECTION_LTR
         })
-        box.addView(TextView(svc).apply {
-            text = uiRes.getString(R.string.confirm_say_yes_no)
-            textSize = 12.5f; setTextColor(0xFF94A3B8.toInt())
+        val subtitle = TextView(svc).apply {
+            text = if (isAuto) uiRes.getString(R.string.confirm_countdown_fmt, autoProceedSec)
+                   else uiRes.getString(R.string.confirm_say_yes_no)
+            textSize = 12.5f; setTextColor(if (isAuto) 0xFFFBBF24.toInt() else 0xFF94A3B8.toInt())
             textDirection = if (rtl) View.TEXT_DIRECTION_RTL else View.TEXT_DIRECTION_LTR
             setPadding(0, dp(4f).toInt(), 0, 0)
-        })
+        }
+        box.addView(subtitle)
+
+        var progressFill: View? = null
+        if (isAuto) {
+            val track = LinearLayout(svc).apply {
+                background = GradientDrawable().apply { setColor(0xFF1E293B.toInt()); cornerRadius = dp(4f) }
+            }
+            val fill = View(svc).apply {
+                background = GradientDrawable(
+                    GradientDrawable.Orientation.LEFT_RIGHT,
+                    intArrayOf(0xFFF59E0B.toInt(), 0xFFEF4444.toInt())
+                ).apply { cornerRadius = dp(4f) }
+            }
+            track.addView(fill, LinearLayout.LayoutParams(0, dp(6f).toInt(), 1f))
+            box.addView(track, LinearLayout.LayoutParams(-1, dp(6f).toInt()).apply { topMargin = dp(10f).toInt() })
+            progressFill = fill
+        }
+
         val row = LinearLayout(svc).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.END }
         fun button(label: String, color: Int, answer: Boolean) = Button(svc).apply {
-            text = label; isAllCaps = false; textSize = 15f; setTextColor(Color.WHITE)
-            background = GradientDrawable().apply { setColor(color); cornerRadius = dp(16f) }
+            text = label; isAllCaps = false; textSize = 14.5f; setTypeface(typeface, Typeface.BOLD); setTextColor(Color.WHITE)
+            background = GradientDrawable().apply { setColor(color); cornerRadius = dp(14f) }
             setOnClickListener { hideConfirm(); svc.agent.confirmTapped(answer) }
         }
-        row.addView(button(no, 0xFF475569.toInt(), false), LinearLayout.LayoutParams(dp(96f).toInt(), dp(44f).toInt()).apply { marginEnd = dp(10f).toInt() })
-        row.addView(button(yes, 0xFF3B82F6.toInt(), true), LinearLayout.LayoutParams(dp(96f).toInt(), dp(44f).toInt()))
+        val cancelLabel = if (isAuto) uiRes.getString(R.string.btn_cancel) else no
+        val proceedLabel = if (isAuto) uiRes.getString(R.string.confirm_proceed_now) else yes
+        row.addView(
+            button(cancelLabel, 0xFFDC2626.toInt(), false),
+            LinearLayout.LayoutParams(0, dp(44f).toInt(), 1f).apply { marginEnd = dp(10f).toInt() }
+        )
+        row.addView(
+            button(proceedLabel, if (isAuto) 0xFF10B981.toInt() else 0xFF3B82F6.toInt(), true),
+            LinearLayout.LayoutParams(0, dp(44f).toInt(), 1f)
+        )
         box.addView(row, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(12f).toInt() })
         val p = WindowManager.LayoutParams(
             (svc.screen.size().first * 0.9f).toInt(), WindowManager.LayoutParams.WRAP_CONTENT,
@@ -417,9 +447,46 @@ class Overlay(private val svc: AgentService) {
             PixelFormat.TRANSLUCENT,
         ).apply { gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL; y = dp(120f).toInt(); title = "PhoneDive confirm" }
         runCatching { wm.addView(box, p); confirmCard = box }
+
+        if (isAuto) {
+            val totalMs = autoProceedSec * 1000L
+            val startedAt = SystemClock.uptimeMillis()
+            val anim = ValueAnimator.ofFloat(1f, 0f).apply {
+                duration = totalMs
+                interpolator = android.view.animation.LinearInterpolator()
+                addUpdateListener { va ->
+                    val frac = (va.animatedValue as Float).coerceIn(0f, 1f)
+                    progressFill?.let { f ->
+                        val lp = f.layoutParams as? LinearLayout.LayoutParams ?: return@let
+                        lp.weight = frac.coerceAtLeast(0.001f)
+                        f.layoutParams = lp
+                        (f.parent as? LinearLayout)?.weightSum = 1f
+                    }
+                }
+                start()
+            }
+            confirmAnimator = anim
+            val tick = object : Runnable {
+                override fun run() {
+                    if (confirmCard == null) return
+                    val leftMs = totalMs - (SystemClock.uptimeMillis() - startedAt)
+                    val secLeft = ((leftMs + 999L) / 1000L).toInt().coerceAtLeast(0)
+                    subtitle.text = uiRes.getString(R.string.confirm_countdown_fmt, secLeft)
+                    if (leftMs > 0L) main.postDelayed(this, 250L)
+                }
+            }
+            confirmTick = tick
+            main.postDelayed(tick, 250L)
+        }
     }
 
-    fun hideConfirm() = main.post { confirmCard?.let { runCatching { wm.removeView(it) } }; confirmCard = null }
+    private fun hideConfirmNow() {
+        confirmAnimator?.cancel(); confirmAnimator = null
+        confirmTick?.let { main.removeCallbacks(it) }; confirmTick = null
+        confirmCard?.let { runCatching { wm.removeView(it) } }; confirmCard = null
+    }
+
+    fun hideConfirm() = main.post { hideConfirmNow() }
 
     suspend fun <T> hiddenWhile(block: suspend () -> T): T {
         if (!shown) return block()

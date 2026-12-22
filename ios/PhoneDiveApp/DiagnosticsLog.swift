@@ -34,7 +34,13 @@ final class DiagnosticsLog: @unchecked Sendable {
         let prevTrace = docs.appendingPathComponent("trace.prev", isDirectory: true)
         try? fm.removeItem(at: prevTrace)
         try? fm.moveItem(at: traceDir, to: prevTrace)
+        #if DEBUG
         try? fm.createDirectory(at: traceDir, withIntermediateDirectories: true)
+        #else
+        // Remove what an older version saved.
+        try? fm.removeItem(at: prevTrace)
+        try? fm.removeItem(at: docs.appendingPathComponent("stt", isDirectory: true))
+        #endif
     }
 
     // MARK: - Action trace
@@ -44,7 +50,12 @@ final class DiagnosticsLog: @unchecked Sendable {
     /// The previous run is in `trace.prev/`. Copy it to the Mac with `tools/iphone.sh pdtrace`.
     private let traceDir: URL
     private var traceSeq = 0
-    private let maxTraceFiles = 1500
+    /// Only a debug build saves screen pictures. A public build keeps them in memory and never on disk.
+    #if DEBUG
+    private let maxTraceFiles = 300
+    #else
+    private let maxTraceFiles = 0
+    #endif
 
     /// Saves one frame that went to the model, and writes a log line that names the file.
     func traceFrame(base64: String, tag: String) {

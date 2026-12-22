@@ -68,6 +68,18 @@ public enum ThinkingMode: String, CaseIterable, Identifiable, Sendable {
     public var hint: String { L10n.t("thinking.\(rawValue).hint") }
 }
 
+/// What a new request does while a task runs.
+public enum BusyMode: String, CaseIterable, Identifiable, Sendable {
+    case steer = "steer"
+    case queue = "queue"
+
+    public var id: String { rawValue }
+
+    public var title: String { L10n.t("busy.\(rawValue).title") }
+
+    public var hint: String { L10n.t("busy.\(rawValue).hint") }
+}
+
 public enum SttEngine: String, CaseIterable, Identifiable, Sendable {
     case gemini = "gemini"
     case apple = "apple"
@@ -106,6 +118,9 @@ final class PhoneDivePrefs {
         didSet { defaults.set(openaiVoice, forKey: "openai_voice") }
     }
     /// Adaptive reasoning mode for turn-based planners (DeepSeek, Gemini Flash, ChatGPT): `.auto`, `.off`, `.low`.
+    var busyMode: BusyMode {
+        didSet { defaults.set(busyMode.rawValue, forKey: "while_busy") }
+    }
     var thinkingMode: ThinkingMode {
         didSet { defaults.set(thinkingMode.rawValue, forKey: "thinking_mode") }
     }
@@ -218,6 +233,10 @@ final class PhoneDivePrefs {
     }
 
     // Vision & Capabilities
+    /// Always-on native iOS Accessibility UI Tree (`remoteAXService`) with seamless OCR fallback.
+    var uiTreeEnabled: Bool {
+        didSet { defaults.set(uiTreeEnabled, forKey: "ui_tree_enabled") }
+    }
     var setOfMarks: Bool {
         didSet { defaults.set(setOfMarks, forKey: "set_of_marks") }
     }
@@ -335,6 +354,7 @@ final class PhoneDivePrefs {
             self.openaiRealtimeModel = m
         }
         self.openaiVoice = d.string(forKey: "openai_voice") ?? "alloy"
+        self.busyMode = BusyMode(rawValue: d.string(forKey: "while_busy") ?? "steer") ?? .steer
         self.thinkingMode = ThinkingMode(rawValue: d.string(forKey: "thinking_mode") ?? "auto") ?? .auto
         self.screenshotsMode = d.string(forKey: "screenshots_mode") ?? "auto"
         // "gpt-5.4" was the old default, and it is not in the ChatGPT model list.
@@ -356,7 +376,7 @@ final class PhoneDivePrefs {
         self.backupProvider = d.string(forKey: "backup_provider") ?? "auto"
 
         self.micMode = MicMode(rawValue: d.string(forKey: "mic_mode") ?? "live") ?? .live
-        self.followUpSeconds = d.object(forKey: "follow_up_sec") as? Int ?? 8
+        self.followUpSeconds = d.object(forKey: "follow_up_sec") as? Int ?? 20
         self.languages = d.string(forKey: "languages") ?? "en-US,ar-JO"
         self.appLanguage = AppLanguage.from(code: d.string(forKey: L10n.languageKey))
         self.languageMode = VoiceLanguages.normalize(d.string(forKey: "language_mode"))
@@ -367,6 +387,7 @@ final class PhoneDivePrefs {
         self.liveIdleDisconnectSeconds = d.object(forKey: "live_idle_sec") as? Int ?? 600
         self.quietAfterActions = d.object(forKey: "quiet_after_actions") as? Bool ?? true
 
+        self.uiTreeEnabled = d.object(forKey: "ui_tree_enabled") as? Bool ?? true
         self.setOfMarks = d.object(forKey: "set_of_marks") as? Bool ?? true
         self.teleportEnabled = d.object(forKey: "teleport") as? Bool ?? true
         self.macroReplayEnabled = d.object(forKey: "macro_replay") as? Bool ?? true

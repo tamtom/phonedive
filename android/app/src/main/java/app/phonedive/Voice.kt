@@ -310,6 +310,10 @@ class Voice(private val context: Context, private val prefs: Prefs, private val 
         if (engine == ENGINE_GEMINI && wanted) listener.onSpeechEnd()
     }
 
+    override fun sttResumeListening() {
+        if (engine == ENGINE_GEMINI && wanted) listener.onListening(true, inFollowUp)
+    }
+
     override fun sttFinal(text: String) {
         if (engine != ENGINE_GEMINI || !wanted) return
         if (testDry) {
@@ -451,7 +455,7 @@ class Voice(private val context: Context, private val prefs: Prefs, private val 
         private const val ENGINE_GEMINI = 1
         private const val ENGINE_ANDROID = 2
         /** One-shot listening stops when no speech starts in this time. */
-        private const val NO_SPEECH_MS = 7000L
+        private const val NO_SPEECH_MS = 15_000L
         /** After a Gemini failure the Android recognizer does the work for this time. */
         private const val GEMINI_BLOCK_MS = 60_000L
         private val BASE_VOCABULARY = listOf(

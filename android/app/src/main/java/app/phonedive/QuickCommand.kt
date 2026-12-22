@@ -110,3 +110,35 @@ object QuickCommandMatcher {
         return null
     }
 }
+
+/**
+ * Decides what a new request does while a task runs: change this task (steer), or wait for its end (queue).
+ * The words of the user win over the setting: "after that, ..." always waits, and "no, I mean ..." always steers.
+ * [text] is the request without the "after that" words.
+ */
+data class BusyRequest(val queue: Boolean, val text: String) {
+    companion object {
+        /** The number of spoken words and the normalized text. "you're" is one word, but its normalized text has two. */
+        private fun phrase(p: String) = p.split(" ").size to Words.norm(p)
+        private val queueStarts = listOf("and then after that", "and after that", "after that", "after you finish", "when you finish", "once you finish", "when you are done", "when you're done", "once you're done", "once you are done", "when done", "and then", "then", "later", "وبعد ما تخلص", "بعد ما تخلص", "لما تخلص", "بس تخلص", "وبعد هيك", "بعد هيك", "بعد ذلك", "وبعدين", "بعدين", "وبعدها", "بعدها", "ثم").map(::phrase)
+        private val queueEnds = listOf("after you finish", "when you finish", "once you finish", "when you are done", "when you're done", "once you're done", "once you are done", "after that", "بعد ما تخلص", "لما تخلص", "بس تخلص").map(::phrase)
+        private val steerStarts = listOf("no", "actually", "wait", "sorry", "i mean", "i meant", "not that", "instead", "لا", "قصدي", "اقصد", "بدل", "مش").map(Words::norm)
+
+        fun route(raw: String, queueByDefault: Boolean): BusyRequest {
+            val words = raw.trim().split(Regex("\\s+"))
+            for ((n, phrase) in queueStarts) {
+                if (words.size > n && Words.norm(words.take(n).joinToString(" ")) == phrase) {
+                    return BusyRequest(true, words.drop(n).joinToString(" "))
+                }
+            }
+            for ((n, phrase) in queueEnds) {
+                if (words.size > n && Words.norm(words.takeLast(n).joinToString(" ")) == phrase) {
+                    return BusyRequest(true, words.dropLast(n).joinToString(" "))
+                }
+            }
+            val norm = Words.norm(raw)
+            val steers = steerStarts.any { norm == it || norm.startsWith("$it ") }
+            return BusyRequest(queueByDefault && !steers, raw)
+        }
+    }
+}

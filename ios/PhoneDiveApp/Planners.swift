@@ -146,9 +146,23 @@ struct DeepSeekPlanner: Planner {
 
     func stream(turn: PlannerTurn, onText: @escaping @MainActor @Sendable (String) async -> Void) async throws {
         let wantImage = turn.imageBase64 != nil && !DeepSeekVisionCache.shared.isTextOnly(model)
+        let emitted = FailoverEmissionFlag()
+        let tracking: @MainActor @Sendable (String) async -> Void = { chunk in
+            if !chunk.isEmpty { emitted.mark() }
+            await onText(chunk)
+        }
         do {
-            try await streamOnce(turn: turn, includeImage: wantImage, onText: onText)
-        } catch let err as PlannerError where wantImage && (
+            try await streamOnce(turn: turn, includeImage: wantImage, enableThinking: turn.thinking, onText: tracking)
+            // If reasoning consumed the full token budget and emitted 0 command text, retry fast with thinking off.
+            if turn.thinking && !emitted.emitted {
+                try await streamOnce(
+                    turn: turn,
+                    includeImage: wantImage && !DeepSeekVisionCache.shared.isTextOnly(model),
+                    enableThinking: false,
+                    onText: tracking
+                )
+            }
+        } catch let err as PlannerError where !emitted.emitted && wantImage && (
             err.message.lowercased().contains("image_url")
                 || err.message.lowercased().contains("unknown variant")
                 || err.message.lowercased().contains("vision")
@@ -156,13 +170,17 @@ struct DeepSeekPlanner: Planner {
         ) {
             // Remember text-only endpoint so subsequent turns never waste a 400 retry.
             DeepSeekVisionCache.shared.markTextOnly(model)
-            try await streamOnce(turn: turn, includeImage: false, onText: onText)
+            try await streamOnce(turn: turn, includeImage: false, enableThinking: turn.thinking, onText: tracking)
+            if turn.thinking && !emitted.emitted {
+                try await streamOnce(turn: turn, includeImage: false, enableThinking: false, onText: tracking)
+            }
         }
     }
 
     private func streamOnce(
         turn: PlannerTurn,
         includeImage: Bool,
+        enableThinking: Bool,
         onText: @escaping @MainActor @Sendable (String) async -> Void
     ) async throws {
         let userContent: Any
@@ -177,14 +195,14 @@ struct DeepSeekPlanner: Planner {
         var body: [String: Any] = [
             "model": model,
             "stream": true,
-            "max_tokens": turn.thinking ? 2200 : 700,
-            "thinking": ["type": turn.thinking ? "enabled" : "disabled"],
+            "max_tokens": enableThinking ? 3072 : 700,
+            "thinking": ["type": enableThinking ? "enabled" : "disabled"],
             "messages": [
                 ["role": "system", "content": turn.system],
                 ["role": "user", "content": userContent]
             ]
         ]
-        if !turn.thinking {
+        if !enableThinking {
             body["temperature"] = 0.15
         }
 

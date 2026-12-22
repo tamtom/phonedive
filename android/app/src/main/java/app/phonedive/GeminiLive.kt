@@ -61,7 +61,13 @@ class GeminiLiveClient(
     private val onRms: (Float) -> Unit,
     private val onMicSleep: () -> Unit,
     private val onError: (String) -> Unit,
+    /** The shared conversation memory as text. Each new connection puts it in the system instruction. */
+    private val conversationContext: () -> String,
+    /** A turn has new content. The same turn can arrive more than one time while it grows. */
+    private val onTurnRecorded: (ConversationTurn) -> Unit,
 ) : LiveSession {
+    private val recorder = LiveTurnRecorder()
+    private fun recordTurn() { recorder.turn(lastObservedTree?.app.orEmpty())?.let(onTurnRecorded) }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val main = Handler(Looper.getMainLooper())
 
@@ -74,6 +80,7 @@ class GeminiLiveClient(
     private var failures = 0
     private var resumptionHandle: String? = null
     private var handleAt = 0L
+    private var lastPromptTokens = 0
 
     private var recorderJob: Job? = null
     private var watchdogJob: Job? = null
@@ -149,6 +156,8 @@ class GeminiLiveClient(
 
     /** Sends a typed message into the live session. */
     override fun sendText(text: String) {
+        recorder.begin()
+        recorder.heard(text)
         stopPlayback()
         ensureConnected()
         lastActivityAt = SystemClock.uptimeMillis()
@@ -297,7 +306,8 @@ class GeminiLiveClient(
     }
 
     private fun buildSetupFrame(): String {
-        val sys = LivePrompt.systemInstruction(ModelPromptProfile.GEMINI_LIVE, svc.prefs.quietAfterActions, svc.prefs.languageMode)
+        val sys = LivePrompt.systemInstruction(ModelPromptProfile.GEMINI_LIVE, svc.prefs.quietAfterActions, svc.prefs.languageMode) +
+            conversationContext().let { if (it.isEmpty()) "" else "\n\n$it" }
 
         val tools = JSONArray().put(JSONObject().put("functionDeclarations", JSONArray()
             .put(JSONObject()
@@ -338,11 +348,12 @@ class GeminiLiveClient(
                     .put("required", JSONArray().put("source"))))
         ))
 
+        val silenceMs = svc.prefs.pauseMs.coerceIn(800, 1800)
         val vad = JSONObject()
             .put("disabled", false)
-            .put("startOfSpeechSensitivity", "START_SENSITIVITY_LOW") // Fewer starts from distant speech.
-            .put("endOfSpeechSensitivity", "END_SENSITIVITY_HIGH")
-            .put("silenceDurationMs", SILENCE_MS)
+            .put("endOfSpeechSensitivity", "END_SENSITIVITY_LOW")
+            .put("prefixPaddingMs", 300)
+            .put("silenceDurationMs", silenceMs)
 
         val handle = resumptionHandle?.takeIf { SystemClock.uptimeMillis() - handleAt < HANDLE_MAX_AGE_MS }
         val setup = JSONObject()
@@ -359,7 +370,9 @@ class GeminiLiveClient(
                 .put("activityHandling", "START_OF_ACTIVITY_INTERRUPTS"))
             .put("inputAudioTranscription", JSONObject())
             .put("outputAudioTranscription", JSONObject())
-            .put("contextWindowCompression", JSONObject().put("slidingWindow", JSONObject()))
+            .put("contextWindowCompression", JSONObject()
+                .put("triggerTokens", LiveContextLimit.TRIGGER_TOKENS.toString())
+                .put("slidingWindow", JSONObject().put("targetTokens", LiveContextLimit.TARGET_TOKENS.toString())))
             .put("sessionResumption", JSONObject().apply { handle?.let { put("handle", it) } })
 
         return JSONObject().put("setup", setup).toString()
@@ -394,6 +407,7 @@ class GeminiLiveClient(
                 pushScreenIfChanged(force = true)
                 return
             }
+            msg.optJSONObject("usageMetadata")?.optInt("promptTokenCount")?.takeIf { it > 0 }?.let { lastPromptTokens = it }
             msg.optJSONObject("sessionResumptionUpdate")?.let { upd ->
                 val h = upd.optString("newHandle")
                 if (h.isNotBlank() && upd.optBoolean("resumable", true)) { resumptionHandle = h; handleAt = now }
@@ -418,6 +432,7 @@ class GeminiLiveClient(
                         confirmHeardStart = true
                         userTurn.setLength(0)
                         turnEnded = false
+                        recorder.begin(isConfirmAnswer = true)
                     }
                 } else if (type == "ACTIVITY_END") userSpeaking = false
             }
@@ -458,19 +473,24 @@ class GeminiLiveClient(
             }
             val sc = msg.optJSONObject("serverContent") ?: return
             if (sc.optBoolean("interrupted", false)) stopPlayback()
-            sc.optJSONObject("inputTranscription")?.optString("text")?.takeIf { it.isNotEmpty() }?.let { piece ->
+            sc.optJSONObject("inputTranscription")?.optStringOrNull("text")?.takeIf { it.isNotEmpty() }?.let { piece ->
                 lastActivityAt = now
                 if (freshUtterance) { freshUtterance = false; actionMode = false }
-                if (turnEnded) { userTurn.setLength(0); turnEnded = false }
+                if (turnEnded) {
+                    userTurn.setLength(0)
+                    turnEnded = false
+                    recorder.begin(isConfirmAnswer = confirmBox != null)
+                }
                 userTurn.append(piece)
                 val text = userTurn.toString().trim()
                 if (text.isNotEmpty()) {
                     onUserTranscript(text)
+                    recorder.heard(text)
                     val box = confirmBox
                     if (box != null && confirmHeardStart) spokenAnswer(text)?.let { box.complete(it) }
                 }
             }
-            sc.optJSONObject("outputTranscription")?.optString("text")?.takeIf { it.isNotEmpty() }?.let { piece ->
+            sc.optJSONObject("outputTranscription")?.optStringOrNull("text")?.takeIf { it.isNotEmpty() }?.let { piece ->
                 agentTurn.append(piece)
                 val text = agentTurn.toString().trim()
                 if (text.isNotEmpty() && !actionMode) onAgentTranscript(text)
@@ -502,7 +522,10 @@ class GeminiLiveClient(
                     val how = if (!actionMode) "spoken" else if (question) "muted, shown as a question" else "muted after an action"
                     L.i(TAG, "live: model said ($how): \"${said.take(300)}\"")
                     if (question) { lastActivityAt = now; onAgentTranscript(said) }
+                    if (!actionMode || question) recorder.answered(said)
                 }
+                recordTurn()
+                if (lastPromptTokens > 0) L.i(TAG, "live: input tokens of this turn: $lastPromptTokens")
                 agentTurn.setLength(0)
                 if (toolsRunning == 0 && confirmBox == null) {
                     onState(if (micStreaming) AgentState.LISTENING else AgentState.IDLE, null)
@@ -523,6 +546,9 @@ class GeminiLiveClient(
         private fun dropped(detail: String) {
             if (id != sockId || closed || sawGoAway) return
             val active = micStreaming || modelBusy || toolsRunning > 0
+            // The server refused the setup. The resume handle can be too old, so the next try starts a new session.
+            // The system instruction still holds the conversation memory.
+            if (!setupReady) resumptionHandle = null
             disconnect()
             if (detail.isEmpty() && !active) return
             L.w(TAG, "live: connection dropped: ${detail.ifEmpty { "closed by the server" }} (active=$active)")
@@ -550,7 +576,7 @@ class GeminiLiveClient(
         for (i in 0 until calls.length()) {
             val c = calls.getJSONObject(i)
             if (c.optString("name") != "run_commands") continue
-            val lines = c.optJSONObject("args")?.optString("commands").orEmpty().lines()
+            val lines = c.optJSONObject("args")?.optString("commands").orEmpty().let(Grammar::splitCommands)
             if (lines.any { line -> Grammar.parse(line)?.let { it.verb !in MARK_VERBS } == true }) return true
         }
         return false
@@ -594,7 +620,10 @@ class GeminiLiveClient(
                                 "clipboard" -> PhoneBrain.readClipboard(svc)
                                 else -> PhoneBrain.formatNotifications(12)
                             }
-                            "run_commands" -> runCommands(args.optString("commands"), callId = id)
+                            "run_commands" -> runCommands(args.optString("commands"), callId = id).also {
+                                recorder.did(args.optString("commands"))
+                                recordTurn()
+                            }
                             else -> "Unknown tool $name"
                         }
                     } finally {
@@ -654,7 +683,7 @@ class GeminiLiveClient(
         val t0 = SystemClock.uptimeMillis()
         val parsed = ArrayList<Cmd>()
         val log = ArrayList<String>()
-        for (line in raw.lines()) {
+        for (line in Grammar.splitCommands(raw)) {
             val trimmed = line.trim()
             if (trimmed.isEmpty()) continue
             val cmd = Grammar.parse(trimmed)
@@ -744,28 +773,32 @@ class GeminiLiveClient(
      */
     private fun spokenAnswer(text: String): Boolean? = Words.strictSpokenConfirm(text)
 
-    /** The phone asks the user. The answer is a tap on the card or a spoken yes or no. No answer means no. */
+    /** 6-second Skydive-style auto-proceed cooldown for irreversible actions (cancel by tap or saying No/Cancel/Stop; passwords still require explicit Yes). */
     private suspend fun confirmRisk(risk: String): Boolean {
         val riskCategory = Safety.category(risk)
         val arabic = svc.prefs.languageMode == "ar" || (svc.prefs.languageMode == "auto" && svc.agent.userArabic)
         // Multi-step delete/send confirmation dialogs share one 25-second category approval so it doesn't stall 3x in a row.
         if (riskCategory == approvedRisk && SystemClock.uptimeMillis() < approvedUntil) return true
+        val autoProceed = !Safety.requiresManualApproval(risk)
+        val cooldownSec = if (autoProceed) Safety.AUTO_PROCEED_SEC else 0
         val question = if (risk.startsWith("!")) Prompt.confirmQuestion(svc, arabic, risk.drop(1)) else Prompt.riskyTap(svc, arabic, risk)
-        L.i(TAG, "live: waiting for user: $question")
+        L.i(TAG, "live: waiting for user (autoProceed=$autoProceed): $question")
         val box = CompletableDeferred<Boolean>()
         confirmHeardStart = false
         confirmShownAt = SystemClock.uptimeMillis()
         confirmBox = box
         if (!micStreaming) setMicActive(true)
         onState(AgentState.WAITING, null)
-        svc.overlay.showConfirm(question, Prompt.yes(svc, arabic), Prompt.no(svc, arabic))
-        svc.voice.sayCue(question)
-        val ok = withTimeoutOrNull(CONFIRM_TIMEOUT_MS) { box.await() } ?: false
+        svc.overlay.showConfirm(question, Prompt.yes(svc, arabic), Prompt.no(svc, arabic), autoProceedSec = cooldownSec)
+        val cue = if (autoProceed) Strings.of(svc, arabic).getString(R.string.confirm_cue_countdown_fmt, question.trimEnd('?', '؟'), cooldownSec) else question
+        svc.voice.sayCue(cue)
+        val timeoutMs = if (autoProceed) cooldownSec * 1000L else CONFIRM_TIMEOUT_MS
+        val ok = withTimeoutOrNull(timeoutMs) { box.await() } ?: autoProceed
         confirmBox = null
         svc.overlay.hideConfirm()
         lastActivityAt = SystemClock.uptimeMillis()
         if (ok) { approvedRisk = riskCategory; approvedUntil = lastActivityAt + 25_000 }
-        L.i(TAG, "live: user answered: ${if (ok) "yes" else "no"}")
+        L.i(TAG, "live: confirm result: ${if (ok) "approved" else "cancelled"}")
         return ok
     }
 
@@ -776,9 +809,10 @@ class GeminiLiveClient(
         if (audioTrack != null) return
         val sampleRate = 24000
         val minBuf = AudioTrack.getMinBufferSize(sampleRate, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT)
+        val comm = svc.prefs.liveMicSource == "comm"
         val track = AudioTrack.Builder()
             .setAudioAttributes(AudioAttributes.Builder()
-                .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                .setUsage(if (comm) AudioAttributes.USAGE_VOICE_COMMUNICATION else AudioAttributes.USAGE_ASSISTANT)
                 .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                 .build())
             .setAudioFormat(AudioFormat.Builder()
@@ -864,7 +898,7 @@ class GeminiLiveClient(
                         lastLogAt = now
                     }
                     // With no echo cancellation, the model must not hear its own voice from the speaker.
-                    if (!comm && now < playbackEndsAt + 250) continue
+                    if (!comm && now < playbackEndsAt + 350) continue
                     val b64 = Base64.encodeToString(buf, 0, n, Base64.NO_WRAP)
                     send("{\"realtimeInput\":{\"audio\":{\"mimeType\":\"audio/pcm;rate=16000\",\"data\":\"$b64\"}}}")
                 }
@@ -879,8 +913,6 @@ class GeminiLiveClient(
 
     companion object {
         private const val TAG = "PhoneDiveLive"
-        /** Silence that makes the model answer. Short, so it acts on each part of a sentence. */
-        private const val SILENCE_MS = 550
         private const val DISCONNECT_IDLE_MS = 10 * 60_000L
         private const val HANDLE_MAX_AGE_MS = 30 * 60_000L
         private const val CONFIRM_TIMEOUT_MS = 30_000L

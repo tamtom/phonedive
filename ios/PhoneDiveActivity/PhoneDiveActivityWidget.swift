@@ -169,10 +169,31 @@ private struct DetailPanel: View {
                 Text(question)
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(.white)
-                    .lineLimit(3)
+                    .lineLimit(2)
+                if let deadline = state.confirmDeadline, let duration = state.confirmDuration, duration > 0 {
+                    let start = deadline.addingTimeInterval(-duration)
+                    VStack(alignment: .leading, spacing: 4) {
+                        ProgressView(timerInterval: start...deadline, countsDown: true) {
+                            EmptyView()
+                        } currentValueLabel: {
+                            EmptyView()
+                        }
+                        .tint(.orange)
+                        HStack(spacing: 4) {
+                            Text(L10n.t("confirm.auto_proceed_short", lang: state.appLanguage))
+                                .font(.caption2)
+                                .foregroundStyle(.orange.opacity(0.9))
+                                .lineLimit(1)
+                            Spacer(minLength: 4)
+                            Text(timerInterval: start...deadline, countsDown: true)
+                                .font(.caption2.monospacedDigit().weight(.bold))
+                                .foregroundStyle(.orange)
+                        }
+                    }
+                }
                 HStack(spacing: 8) {
-                    confirmButton(state.confirmYesLabel ?? L10n.t("common.yes", lang: state.appLanguage), color: .green, action: "confirm-yes")
-                    confirmButton(state.confirmNoLabel ?? L10n.t("common.no", lang: state.appLanguage), color: .red, action: "confirm-no")
+                    confirmButton(state.confirmNoLabel ?? L10n.t("confirm.cancel", lang: state.appLanguage), color: .red, action: "confirm-no")
+                    confirmButton(state.confirmYesLabel ?? L10n.t("confirm.proceed_now", lang: state.appLanguage), color: .green, action: "confirm-yes")
                 }
             } else if let reply = state.detailText, !reply.isEmpty, state.phase != .listening {
                 Text(reply)
@@ -303,12 +324,22 @@ struct PhoneDiveActivityWidget: Widget {
             } compactLeading: {
                 Orb(phase: context.state.phase, size: 22)
             } compactTrailing: {
-                Text(context.state.compactWord)
-                    .font(.caption2.weight(.bold))
-                    .foregroundStyle(context.state.phase.tint)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.7)
-                    .frame(maxWidth: 62)
+                if context.state.phase == .waitingConfirm,
+                   let deadline = context.state.confirmDeadline,
+                   let duration = context.state.confirmDuration, duration > 0 {
+                    let start = deadline.addingTimeInterval(-duration)
+                    Text(timerInterval: start...deadline, countsDown: true)
+                        .font(.caption2.monospacedDigit().weight(.bold))
+                        .foregroundStyle(context.state.phase.tint)
+                        .frame(maxWidth: 42)
+                } else {
+                    Text(context.state.compactWord)
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(context.state.phase.tint)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.7)
+                        .frame(maxWidth: 62)
+                }
             } minimal: {
                 Orb(phase: context.state.phase, size: 22)
             }

@@ -249,6 +249,9 @@
     <string name="overlay_chip_type">Type</string>
     <string name="hint_type_command">Type a command…</string>
     <string name="confirm_say_yes_no">Say Yes or No</string>
+    <string name="confirm_countdown_fmt">Proceeding in %1$ds — tap Cancel or say No to stop</string>
+    <string name="confirm_proceed_now">Proceed now</string>
+    <string name="confirm_cue_countdown_fmt">%1$s. Proceeding in %2$d seconds, say cancel to stop.</string>
 
     <!-- Prompts, Confirmations & Runtime Alerts -->
     <string name="prompt_yes">Yes</string>
@@ -321,4 +324,11 @@
     <string name="local_time_fmt">%1$s</string>
     <string name="local_world_time_fmt">Time in %1$s: %2$s</string>
     <string name="text_action_explain_fmt">Explain or summarize this briefly: %1$s</string>
+    <string name="busy_label">When you speak during a task</string>
+    <string name="busy_steer">Steer</string>
+    <string name="busy_queue">Queue</string>
+    <string name="busy_steer_hint">New words change the active task. Say \"after that, …\" to do something next. Live voice models decide for themselves.</string>
+    <string name="busy_queue_hint">New requests wait until the active task is done. Say \"no, …\" to change the active task. Live voice models decide for themselves.</string>
+    <string name="busy_queued">Next (%1$d): %2$s</string>
+    <string name="busy_cleared">Task stopped. The queue is empty now.</string>
 </resources>

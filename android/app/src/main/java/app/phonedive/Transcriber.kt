@@ -33,6 +33,24 @@ import java.util.concurrent.TimeUnit
 import kotlin.math.log10
 import kotlin.math.sqrt
 
+private val STT_NOISE_LABELS = setOf(
+    "small noise", "noise", "background noise", "static", "silence", "inaudible", "unintelligible",
+    "music", "applause", "cough", "coughing", "sigh", "breathing", "laughter", "clicking",
+)
+
+/** Drops non-speech Gemini STT sound descriptions (e.g. "[music]", "(background noise)", "small noise"). */
+internal fun cleanSttNoiseLabel(raw: String): String {
+    val t = raw.trim()
+    if (t.isEmpty()) return ""
+    if ((t.startsWith("[") && t.endsWith("]")) || (t.startsWith("(") && t.endsWith(")"))) {
+        val inner = t.substring(1, t.length - 1).trim().lowercase(Locale.US)
+        if (inner in STT_NOISE_LABELS || inner.contains("noise") || inner.contains("music") || inner.contains("silence")) return ""
+    }
+    val lower = t.lowercase(Locale.US).trimEnd('.', '!', '?')
+    if (lower in STT_NOISE_LABELS) return ""
+    return t
+}
+
 /**
  * Speech probability for one 32 ms frame, from the Silero VAD model (MIT) on ONNX Runtime.
  * If the model does not load, a simple energy gate replaces it.
@@ -132,6 +150,7 @@ class GeminiTranscriber(private val context: Context, private val prefs: Prefs, 
         fun sttFinal(text: String)
         fun sttLevel(level: Float)
         fun sttSpeechEnd()
+        fun sttResumeListening() {}
         fun sttNoSpeech()
         fun sttFailed(reason: String)
     }
@@ -213,9 +232,9 @@ class GeminiTranscriber(private val context: Context, private val prefs: Prefs, 
                     val msg = runCatching { JSONObject(raw) }.getOrNull() ?: return
                     if (msg.has("setupComplete")) { events.offer(Ev(id, READY)); return }
                     val sc = msg.optJSONObject("serverContent")
-                    sc?.optJSONObject("interimInputTranscription")?.optString("text")?.let { events.offer(Ev(id, INTERIM, it)) }
+                    sc?.optJSONObject("interimInputTranscription")?.optStringOrNull("text")?.let { events.offer(Ev(id, INTERIM, it)) }
                     sc?.optJSONObject("inputTranscription")?.let {
-                        events.offer(Ev(id, FINAL, it.optString("text"), it.optString("languageCode")))
+                        events.offer(Ev(id, FINAL, it.optStringOrNull("text").orEmpty(), it.optStringOrNull("languageCode").orEmpty()))
                     }
                     val done = sc?.optBoolean("generationComplete") == true || sc?.optBoolean("turnComplete") == true ||
                         msg.optJSONObject("voiceActivity")?.optString("type") == "ACTIVITY_END"
@@ -309,27 +328,38 @@ class GeminiTranscriber(private val context: Context, private val prefs: Prefs, 
             state = AWAIT
             L.d(TAG, "stt: end of speech ($why) after ${now - turnStartAt} ms, ready=$ready")
             if (!speechEndShown) post(r) { cb.sttSpeechEnd() }
-            if (!r.continuous) { src.close(); micOpen = false } // Free the microphone before the final text arrives.
         }
         /** @return true when the run must end. */
         fun finishTurn(now: Long, timedOut: Boolean): Boolean {
-            val text = finals.toString().ifBlank { if (timedOut) partial else "" }.trim().removeSuffix(".").trim()
+            val rawText = finals.toString().ifBlank { if (timedOut) partial else "" }.trim().removeSuffix(".").trim()
+            val text = cleanSttNoiseLabel(rawText)
             val clipName = saveClip(clip)
-            L.i(TAG, "stt gemini: \"$text\" (lang=${lang.ifEmpty { "?" }}, speech ${endSentAt - turnStartAt} ms, " +
+            L.i(TAG, "stt gemini: \"$rawText\"${if (rawText.isNotEmpty() && text.isEmpty()) " (filtered noise)" else ""} " +
+                "(lang=${lang.ifEmpty { "?" }}, speech ${endSentAt - turnStartAt} ms, " +
                 "pause $pauseMs ms, first partial ${if (firstInterimAt > 0) firstInterimAt - turnStartAt else -1} ms, " +
                 "final +${now - endSentAt} ms${if (timedOut) " TIMEOUT, used the partial text" else ""}, " +
                 "peak rms ${peak.toInt()}, clip $clipName)")
             state = WAITING
-            waitingSince = now
             speechRun = 0
             r.endRequested = false
             vad.reset()
             if (text.isEmpty()) {
-                if (r.continuous) return false
-                post(r) { cb.sttNoSpeech() }
-                return true
+                // Do not immediately kill the mic on a brief click/breath/background sound — keep waiting until noSpeechMs expires!
+                if (r.continuous) {
+                    waitingSince = now
+                    post(r) { cb.sttResumeListening() }
+                    return false
+                }
+                if (r.noSpeechMs > 0 && now - waitingSince > r.noSpeechMs) {
+                    post(r) { cb.sttNoSpeech() }
+                    return true
+                }
+                post(r) { cb.sttResumeListening() }
+                return false
             }
+            waitingSince = now
             post(r) { cb.sttFinal(text) }
+            if (!r.continuous) { src.close(); micOpen = false }
             return !r.continuous
         }
         /** @return true when the run must end. */
@@ -536,9 +566,14 @@ class GeminiTranscriber(private val context: Context, private val prefs: Prefs, 
         override fun close() {}
     }
 
-    // ---- The last utterances stay on the phone as WAV files, so a wrong text can be traced. ----
+    // ---- A debug build keeps the last utterances as WAV files, so a wrong text can be traced. A public build saves no voice. ----
 
     private fun saveClip(frames: List<ShortArray>): String {
+        if (!BuildConfig.DEBUG) {
+            // Remove what an older version saved.
+            File(context.filesDir, "stt").takeIf { it.exists() }?.deleteRecursively()
+            return "off"
+        }
         if (frames.isEmpty()) return "none"
         return runCatching {
             val dir = File(context.filesDir, "stt").apply { mkdirs() }

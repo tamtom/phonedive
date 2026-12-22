@@ -26,6 +26,8 @@ final class PhoneDiveAgent {
     private(set) var errorBanner: String?
     private(set) var micLevel: Float = 0
     private(set) var pendingConfirmQuestion: String?
+    private(set) var pendingConfirmDeadline: Date?
+    private(set) var pendingConfirmDuration: TimeInterval?
     private(set) var logs: [String] = []
     private(set) var lastTaskText = ""
     /// Increments when the island "Type" button asks the app to focus the command field.
@@ -36,10 +38,19 @@ final class PhoneDiveAgent {
     @ObservationIgnored private var phaseSince = Date()
     @ObservationIgnored private var islandUpdatePending = false
 
+    private enum ConfirmOutcome {
+        case approved
+        case declined
+        case steered(String)
+    }
+
     @ObservationIgnored private var liveClient: (any LiveSessionClient)?
     @ObservationIgnored private var runTask: Task<Void, Never>?
-    @ObservationIgnored private var confirmCont: CheckedContinuation<Bool, Never>?
+    @ObservationIgnored private var confirmCont: CheckedContinuation<ConfirmOutcome, Never>?
     @ObservationIgnored private var confirmToken = 0
+    @ObservationIgnored private var askCont: CheckedContinuation<String?, Never>?
+    @ObservationIgnored private var askToken = 0
+    @ObservationIgnored private var conversation = ConversationMemory()
     @ObservationIgnored private let liveActivityBox = LiveActivityBox()
     @ObservationIgnored private var earlyOpenedBundle: String?
     @ObservationIgnored private var followUpTask: Task<Void, Never>?
@@ -48,11 +59,24 @@ final class PhoneDiveAgent {
     private(set) var pausedTask: String?
     /// The newest task of this app run. "What are you doing" reads its action log.
     @ObservationIgnored private var currentAgentTask: AgentTask?
+    /// The task whose model loop runs now. Speech during the loop goes into this task.
+    @ObservationIgnored private var steerableTask: AgentTask?
+    @ObservationIgnored private var steerPending = false
+    /// Words that arrive before the model loop of the task starts.
+    @ObservationIgnored private var earlySteers: [String] = []
+    /// Requests that wait for the end of the active task.
+    private(set) var queuedRequests: [String] = []
+    @ObservationIgnored private var queueTask: Task<Void, Never>?
+    @ObservationIgnored private var lastRunSucceeded = false
+    @ObservationIgnored private var commandRunning = false
+    @ObservationIgnored private var turnStream: Task<Void, Error>?
+    @ObservationIgnored private var runGeneration = 0
     @ObservationIgnored private var quickTask: Task<Void, Never>?
 
     init() {
         let p = PhoneDivePrefs()
         self.prefs = p
+        self.controller.uiTreeEnabled = p.uiTreeEnabled
         self.chatGptAuth = ChatGptAuth(prefs: p)
         self.transcriber = SpeechTranscriber(prefs: p)
         self.speaker = SpeechSpeaker(prefs: p)
@@ -177,6 +201,7 @@ final class PhoneDiveAgent {
 
     func stopSession() async {
         sessionActive = false
+        clearQueue()
         BackgroundKeepAlive.shared.release("session")
         runTask?.cancel(); runTask = nil
         quickTask?.cancel(); quickTask = nil
@@ -186,6 +211,7 @@ final class PhoneDiveAgent {
         speaker.stop()
         liveClient?.close(); liveClient = nil
         resolveConfirm(false)
+        resolveAsk(nil)
         setPhase(.idle, status: loc("status.stopped"))
         endLiveActivity()
         if !prefs.keepTunnelWhenStopped {
@@ -196,6 +222,7 @@ final class PhoneDiveAgent {
 
     /// Restarts the active listening / Live client cleanly when provider or mic mode changes mid-session.
     func applySettingsIfActive() {
+        controller.uiTreeEnabled = prefs.uiTreeEnabled
         guard sessionActive else { return }
         followUpTask?.cancel(); followUpTask = nil
         transcriber.stop()
@@ -279,6 +306,8 @@ final class PhoneDiveAgent {
             self?.setPhase(.error, status: self?.loc("status.error") ?? "", detail: e)
         }
         lc.onLog = { [weak self] l in self?.appendLog(l) }
+        lc.conversationContext = { [weak self] in self?.conversation.promptBlock() ?? "" }
+        lc.onTurnRecorded = { [weak self] turn in self?.conversation.record(turn) }
         lc.onConfirmRequest = { [weak self] q in
             guard let self else { return false }
             return await self.askUserConfirm(question: q)
@@ -297,11 +326,63 @@ final class PhoneDiveAgent {
         guard !text.isEmpty else { return }
         liveTranscript = text
         errorBanner = nil
+
+        // 0a. If waiting for an inline answer to `ask "..."`, deliver directly to the active task (preserves full context!).
+        if askCont != nil {
+            if Words.isStop(text) {
+                resolveAsk(nil)
+                performStop(spoken: text)
+            } else {
+                resolveAsk(text)
+            }
+            return
+        }
+
+        // 0b. If waiting on a 6s confirmation countdown (or manual confirm), resolve or steer directly without starting a new task!
+        if pendingConfirmQuestion != nil {
+            if Words.isStop(text) {
+                resolveConfirm(false)
+                return
+            }
+            if let yn = Words.yesNo(text) {
+                resolveConfirm(yn)
+                return
+            }
+            resolveConfirmSteer(text)
+            return
+        }
+
+        // 0c. A task runs now: change it, or put the request in the queue. "Stop", "wait" and the other
+        // control commands go on to the next step, because they always act at once.
+        if runTask != nil, !prefs.provider.isLive, !Words.isStop(text),
+           [nil, .home, .back, .scrollUp, .scrollDown, .closeApp].contains(QuickCommandMatcher.match(text)) {
+            let next = BusyRequest.route(text, queueByDefault: prefs.busyMode == .queue)
+            if next.queue {
+                queuedRequests.append(next.text)
+                appendLog("queue (\(queuedRequests.count)): \(next.text)")
+                flashStatus(locf("busy.queued", queuedRequests.count, next.text))
+                return
+            }
+            guard let task = steerableTask else {
+                // The task starts now, but its model loop does not run yet. Keep the words for it.
+                appendLog("steer (early): \(text)")
+                earlySteers.append(text)
+                flashStatus(loc("busy.added"))
+                return
+            }
+            appendLog("steer: \(text)")
+            task.added.append(text)
+            steerPending = true
+            flashStatus(loc("busy.added"))
+            // Do not cut a tap or a swipe in the middle. The loop stops before the next command.
+            if !commandRunning { turnStream?.cancel() }
+            return
+        }
+
         beginIslandTask(userText: text)
 
-        // 0. Instant voice commands (0 LLM calls). The whole utterance must match.
-        // A pending Yes/No question keeps its own words ("go on", "stop"), so it goes first.
-        if pendingConfirmQuestion == nil, let quick = QuickCommandMatcher.match(text),
+        // 0d. Instant voice commands (0 LLM calls). The whole utterance must match.
+        if let quick = QuickCommandMatcher.match(text),
            runQuickCommand(quick, spoken: text) {
             return
         }
@@ -310,12 +391,6 @@ final class PhoneDiveAgent {
 
         if Words.isStop(text) {
             performStop(spoken: text)
-            return
-        }
-
-        // If waiting on a confirmation prompt, resolve it directly
-        if pendingConfirmQuestion != nil, let yn = Words.yesNo(text) {
-            resolveConfirm(yn)
             return
         }
 
@@ -339,25 +414,65 @@ final class PhoneDiveAgent {
 
         // 3. Turn-based execution loop (Teleport -> Macro Replay -> Streaming AI Planner)
         runTask?.cancel()
+        runGeneration += 1
+        earlySteers.removeAll()
+        let generation = runGeneration
         runTask = Task { [weak self] in
             guard let self else { return }
-            defer { self.runTask = nil }
+            // A cancelled task can end after the next one starts. It must not clear the handle of the new task.
+            defer { if self.runGeneration == generation { self.runTask = nil } }
             if !self.sessionActive {
                 self.sessionActive = true
                 self.startLiveActivity()
             }
+            self.lastRunSucceeded = false
             await self.runTurnBasedTask(text)
+            // The task ended without a model loop (an instant action), so the early words are the next request.
+            if !Task.isCancelled, !self.earlySteers.isEmpty { self.queuedRequests.insert(self.earlySteers.joined(separator: ". "), at: 0) }
+            if !Task.isCancelled { self.startNextInQueue(afterSuccess: self.lastRunSucceeded) }
         }
+    }
+
+    /// Runs the next request in the queue. After a failed task the queue is dropped,
+    /// because the next request can depend on a result that does not exist.
+    private func startNextInQueue(afterSuccess ok: Bool) {
+        queueTask?.cancel()
+        guard !queuedRequests.isEmpty else { return }
+        guard ok else {
+            appendLog("queue: dropped \(queuedRequests.count) after a failed task")
+            queuedRequests.removeAll()
+            flashStatus(loc("busy.cleared"))
+            return
+        }
+        let showsAnswer = phase == .answering
+        queueTask = Task { @MainActor [weak self] in
+            // Give the user time to read the answer, and let the voice finish.
+            try? await Task.sleep(for: .milliseconds(showsAnswer ? 2500 : 200))
+            while let self, !Task.isCancelled, self.runTask != nil || self.speaker.speaking {
+                try? await Task.sleep(for: .milliseconds(150))
+            }
+            guard let self, !Task.isCancelled, self.sessionActive, !self.queuedRequests.isEmpty else { return }
+            let next = self.queuedRequests.removeFirst()
+            self.appendLog("queue: start \"\(next)\"")
+            self.handle(next)
+        }
+    }
+
+    private func clearQueue() {
+        queueTask?.cancel(); queueTask = nil
+        queuedRequests.removeAll()
     }
 
     // MARK: - Instant Voice Commands (0 LLM calls)
 
     /// Stops the active task, the speech, and any open question.
     private func performStop(spoken: String) {
+        clearQueue()
         runTask?.cancel(); runTask = nil
         pausedTask = nil
         speaker.stop()
         resolveConfirm(false)
+        resolveAsk(nil)
         setPhase(.idle, status: Prompt.stopped(lang: uiLang(for: spoken)))
     }
 
@@ -503,6 +618,8 @@ final class PhoneDiveAgent {
             let out = await controller.execute(cmd, observation: nil)
             appendLog("teleport: \(cmd.raw) -> \(out.note)")
             if out.ok && match.completesTask {
+                recordConversation(userText: text, appHint: controller.activeAppHint, summary: "\(cmd.raw) -> \(out.note)")
+                lastRunSucceeded = true
                 setPhase(.idle, status: loc("status.done"))
                 scheduleFollowUpIfNeeded()
                 return
@@ -515,6 +632,8 @@ final class PhoneDiveAgent {
             appendLog("macro replay: \(macro.name) (\(macro.steps.count) steps)")
             if await replayMacro(macro) {
                 memory.bumpRuns(id: macro.id)
+                lastRunSucceeded = true
+                recordConversation(userText: text, appHint: controller.activeAppHint, summary: "replayed the saved routine \"\(macro.name)\"")
                 setPhase(.idle, status: loc("status.done"))
                 scheduleFollowUpIfNeeded()
                 return
@@ -535,19 +654,46 @@ final class PhoneDiveAgent {
 
         let task = AgentTask(text: text)
         currentAgentTask = task
+        steerableTask = task
+        steerPending = false
+        task.added += earlySteers
+        earlySteers.removeAll()
+        defer { if steerableTask === task { steerableTask = nil } }
         var loopGuard = LoopProgressGuard(maxNoOpRepeats: 2)
         var turnNum = 0
+        var noProgressTurns = 0
         let taskStartedAt = Date()
         let maxTurns = 30
         let maxTaskSeconds: TimeInterval = 15 * 60
         appendLog("task [\(planner.name)]: \(text)")
+        defer {
+            let summary = task.log.suffix(3).joined(separator: "; ")
+            if !summary.isEmpty || !(task.lastAgentMessage ?? "").isEmpty {
+                recordConversation(
+                    userText: task.text,
+                    appHint: task.lastAppHint.isEmpty ? controller.activeAppHint : task.lastAppHint,
+                    summary: summary,
+                    agentMessage: task.lastAgentMessage
+                )
+            }
+        }
 
         while !Task.isCancelled && turnNum < maxTurns && Date().timeIntervalSince(taskStartedAt) < maxTaskSeconds {
             turnNum += 1
+            if steerPending {
+                steerPending = false
+                noProgressTurns = 0
+                task.stuck = 0
+            }
+            let prevLogCount = task.log.count
+            let prevAddedCount = task.added.count
+            let prevExtra = task.extraContext
             setPhase(.thinking, status: locf("status.thinking_n", turnNum))
+            controller.uiTreeEnabled = prefs.uiTreeEnabled
             let beforeSample = controller.currentViewportSample()
-            // Fast OCR-first observation: in "auto" mode, skip heavy 960px JPEG when OCR already has >= 6 elements
-            // (makes DeepSeek & ChatGPT turns 3-4x faster while still attaching images on sparse/stuck/visual turns).
+            // UI-tree-first (with automatic OCR fusion/fallback): in "auto" mode, skip heavy 960px JPEG
+            // when the structured element table already has >= 6 elements (makes turns 3-4x faster while
+            // still attaching images on sparse/stuck/visual turns).
             let quickObs = await controller.observe(includeImage: false, annotateSoM: false)
             let sparse = (quickObs?.elements.count ?? 0) < 6
             let wantImage: Bool = switch prefs.screenshotsMode {
@@ -570,6 +716,7 @@ final class PhoneDiveAgent {
                 obs = quickObs ?? ScreenObservation(width: 1000, height: 2000, appHint: controller.activeAppHint, elements: [], fingerprint: 0, imageBase64: nil, somAnnotated: false)
             }
 
+            if !obs.appHint.isEmpty { task.lastAppHint = obs.appHint }
             let note = memory.noteFor(appName: obs.appHint)
             let useThinking = AdaptiveThinking.shouldThink(
                 mode: prefs.thinkingMode.rawValue,
@@ -581,7 +728,7 @@ final class PhoneDiveAgent {
             if useThinking {
                 appendLog("turn \(turnNum): adaptive thinking=on (stuck=\(task.stuck), elems=\(obs.elements.count))")
             }
-            let promptText = Prompt.turn(task: task, obs: obs, turnNumber: turnNum, appNote: note)
+            let promptText = Prompt.turn(task: task, obs: obs, turnNumber: turnNum, appNote: note, conversation: conversation.promptBlock())
             let turn = PlannerTurn(
                 taskID: task.id,
                 system: Prompt.systemPrompt(for: prefs.provider, languageMode: prefs.languageMode),
@@ -601,11 +748,16 @@ final class PhoneDiveAgent {
             let progress = TurnProgress()
 
             do {
-                try await planner.stream(turn: turn) { [weak self] chunk in
+                let stream = Task { @MainActor in try await planner.stream(turn: turn) { [weak self] chunk in
                     guard let self else { return }
                     let lines = splitter.feed(chunk)
                     for line in lines {
-                        if progress.finished || progress.shouldBreakTurn || Task.isCancelled { return }
+                        if progress.finished || progress.shouldBreakTurn || self.steerPending || Task.isCancelled { return }
+                        self.commandRunning = true
+                        defer {
+                            self.commandRunning = false
+                            if self.steerPending { self.turnStream?.cancel() }
+                        }
                         let res = await self.processStreamedLine(line, task: task, obs: obs, arabic: arabic)
                         if res.done { progress.finished = true }
                         if res.stopTurn { progress.shouldBreakTurn = true }
@@ -615,8 +767,11 @@ final class PhoneDiveAgent {
                             if let kind = res.actionKind { progress.actionKind = kind }
                         }
                     }
-                }
-                if !progress.finished && !progress.shouldBreakTurn && !Task.isCancelled {
+                } }
+                turnStream = stream
+                defer { turnStream = nil }
+                try await withTaskCancellationHandler { try await stream.value } onCancel: { stream.cancel() }
+                if !progress.finished && !progress.shouldBreakTurn && !steerPending && !Task.isCancelled {
                     for line in splitter.flush() {
                         let res = await processStreamedLine(line, task: task, obs: obs, arabic: arabic)
                         if res.done { progress.finished = true; break }
@@ -629,6 +784,7 @@ final class PhoneDiveAgent {
                 }
             } catch {
                 if Task.isCancelled { return }
+                if steerPending { continue }
                 let msg = error.localizedDescription
                 errorBanner = msg
                 appendLog("planner error: \(msg)")
@@ -636,10 +792,28 @@ final class PhoneDiveAgent {
                 return
             }
 
+            // The user spoke during this turn: look again and plan with the new words.
+            if steerPending { continue }
+
             if progress.finished {
+                lastRunSucceeded = true
                 await planner.end(taskID: task.id)
                 scheduleFollowUpIfNeeded()
                 return
+            }
+
+            let madeProgress = progress.turnChangedScreen || task.log.count > prevLogCount || task.added.count > prevAddedCount || task.extraContext != prevExtra
+            if !madeProgress {
+                noProgressTurns += 1
+                if noProgressTurns >= 3 {
+                    appendLog("task stopped: \(noProgressTurns) consecutive no-progress turns")
+                    await planner.end(taskID: task.id)
+                    setPhase(.idle, status: loc("status.stopped_no_progress"))
+                    scheduleFollowUpIfNeeded()
+                    return
+                }
+            } else {
+                noProgressTurns = 0
             }
 
             if progress.turnChangedScreen {
@@ -697,17 +871,51 @@ final class PhoneDiveAgent {
             return (true, true, false, nil)
 
         case "answer":
-            if let txt = cmd.text { presentAnswer(txt) }
+            if let txt = cmd.text {
+                task.lastAgentMessage = txt
+                presentAnswer(txt)
+            }
             return (false, false, false, nil)
 
         case "ask":
-            if let q = cmd.text {
-                answerText = q
-                setPhase(.answering, status: loc("status.question"), detail: q)
-                speaker.speak(q)
-                scheduleFollowUpIfNeeded(forceListen: true)
+            guard let q = cmd.text, !q.isEmpty else { return (false, false, false, nil) }
+            task.lastAgentMessage = q
+            if let reply = await askUserReply(question: q) {
+                task.added.append("Reply to \"\(q)\": \(reply)")
+                task.log.append("asked \"\(q)\" -> \"\(reply)\"")
+                await controller.returnToLastTargetAppIfForeground()
+                return (false, true, false, nil)
             }
             return (true, true, false, nil)
+
+        case "confirm":
+            guard let what = cmd.text, !what.isEmpty else { return (false, false, false, nil) }
+            // Reversible installs/downloads never need a blocking confirmation.
+            if SafetyGuard.isReversibleInstall(what) {
+                appendLog("auto-skipped confirmation for reversible install: \(what)")
+                task.log.append("confirm \"\(what)\" -> auto-approved (reversible install)")
+                task.approved = true
+                return (false, false, false, nil)
+            }
+            let promptLang = arabic ? "ar" : prefs.appLanguage.rawValue
+            let question = Prompt.confirmQuestion(lang: promptLang, what: what)
+            let autoProceed = !SafetyGuard.requiresManualApproval(what)
+            switch await askUserConfirmOutcome(question: question, autoProceed: autoProceed) {
+            case .approved:
+                task.log.append("confirm \"\(what)\" -> approved")
+                task.approved = true
+                await controller.returnToLastTargetAppIfForeground()
+                return (false, false, false, nil)
+            case .steered(let reply):
+                task.log.append("confirm \"\(what)\" -> user replied: \(reply)")
+                task.added.append(reply)
+                await controller.returnToLastTargetAppIfForeground()
+                return (false, true, false, nil)
+            case .declined:
+                task.log.append("confirm \"\(what)\" -> declined")
+                setPhase(.idle, status: Prompt.declined(lang: promptLang))
+                return (true, true, false, nil)
+            }
 
         case "look":
             task.lookNext = true
@@ -731,18 +939,28 @@ final class PhoneDiveAgent {
             return (false, false, false, nil)
 
         default:
-            // Safety confirmation gate
+            // Safety confirmation gate (6s Skydive-style auto-proceed cooldown for irreversible actions).
             if !task.approved, let risk = SafetyGuard.risk(for: cmd, observation: obs) {
                 let promptLang = arabic ? "ar" : prefs.appLanguage.rawValue
                 let question = risk.hasPrefix("!")
                     ? Prompt.confirmQuestion(lang: promptLang, what: String(risk.dropFirst()))
                     : Prompt.riskyTap(lang: promptLang, label: risk)
-                let ok = await askUserConfirm(question: question)
-                if !ok {
+                let autoProceed = !SafetyGuard.requiresManualApproval(risk)
+                switch await askUserConfirmOutcome(question: question, autoProceed: autoProceed) {
+                case .approved:
+                    task.log.append("safety check for \"\(risk)\" -> approved")
+                    task.approved = true
+                    await controller.returnToLastTargetAppIfForeground()
+                case .steered(let reply):
+                    task.log.append("safety check for \"\(risk)\" -> user replied: \(reply)")
+                    task.added.append(reply)
+                    await controller.returnToLastTargetAppIfForeground()
+                    return (false, true, false, nil)
+                case .declined:
+                    task.log.append("safety check for \"\(risk)\" -> declined")
                     setPhase(.idle, status: Prompt.declined(lang: promptLang))
                     return (true, true, false, nil)
                 }
-                task.approved = true
             }
 
             noteStep(cmd.raw)
@@ -892,33 +1110,134 @@ final class PhoneDiveAgent {
         speaker.speak(text)
     }
 
-    func askUserConfirm(question: String) async -> Bool {
-        let lang = uiLang(for: question)
-        pendingConfirmQuestion = question
-        setPhase(.waitingConfirm, status: loc("status.confirm"), detail: nil, confirm: (question, Prompt.yes(lang: lang), Prompt.no(lang: lang)))
-        // Speak a crisp offline cue so the user immediately hears PhoneDive paused for Yes/No
-        // without changing AVAudioSession category or interrupting Live mic streaming.
+    private func recordConversation(userText: String, appHint: String, summary: String, agentMessage: String? = nil) {
+        conversation.record(ConversationTurn(
+            userText: userText,
+            appHint: appHint,
+            summary: summary,
+            agentMessage: agentMessage
+        ))
+    }
+
+    /// Waits inline for a spoken or typed answer to `ask "..."` so the current task continues with full memory.
+    private func askUserReply(question: String) async -> String? {
+        answerText = question
+        setPhase(.answering, status: loc("status.question"), detail: question)
         speaker.speakCue(question)
+        if !prefs.provider.isLive && prefs.micMode != .type {
+            transcriber.start(continuous: true, followUpSeconds: nil)
+        }
+        askToken += 1
+        let token = askToken
+        let answer: String? = await withCheckedContinuation { cont in
+            self.askCont = cont
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .seconds(35))
+                guard let self, self.askToken == token else { return }
+                self.resolveAsk(nil)
+            }
+        }
+        if !prefs.provider.isLive && prefs.micMode != .live {
+            transcriber.stop()
+        }
+        appendLog("user reply to ask: \(answer ?? "(no answer)")")
+        return answer
+    }
+
+    private func resolveAsk(_ text: String?) {
+        if let cont = askCont {
+            askCont = nil
+            cont.resume(returning: text)
+        }
+    }
+
+    func askUserConfirm(question: String) async -> Bool {
+        let autoProceed = !SafetyGuard.requiresManualApproval(question)
+        switch await askUserConfirmOutcome(question: question, autoProceed: autoProceed) {
+        case .approved:
+            await controller.returnToLastTargetAppIfForeground()
+            return true
+        case .declined, .steered:
+            return false
+        }
+    }
+
+    /// Skydive-style 6-second auto-proceed cooldown for irreversible actions:
+    /// shows a live countdown progress bar on Dynamic Island & in-app, listens hands-free for "Cancel"/"No"/"Stop"
+    /// (or "Yes" to skip wait), and proceeds automatically at 0s unless cancelled.
+    private func askUserConfirmOutcome(question: String, autoProceed: Bool) async -> ConfirmOutcome {
+        let lang = uiLang(for: question)
+        let cooldown = autoProceed ? SafetyGuard.autoProceedSeconds : 0
+        let deadline: Date? = autoProceed ? Date().addingTimeInterval(cooldown) : nil
+        pendingConfirmQuestion = question
+        pendingConfirmDeadline = deadline
+        pendingConfirmDuration = autoProceed ? cooldown : nil
+
+        let yesLabel = autoProceed ? L10n.t("confirm.proceed_now", lang: lang) : Prompt.yes(lang: lang)
+        let noLabel = autoProceed ? L10n.t("confirm.cancel", lang: lang) : Prompt.no(lang: lang)
+        setPhase(
+            .waitingConfirm,
+            status: loc("status.confirm"),
+            detail: nil,
+            confirm: (question, yesLabel, noLabel),
+            immediateIsland: true
+        )
+
+        // Keep mic active hands-free during cooldown so user can say "No" / "Cancel" / "Stop" without touching the phone!
+        if !prefs.provider.isLive && prefs.micMode != .type {
+            transcriber.start(continuous: true, followUpSeconds: nil)
+        }
+
+        // Speak a crisp offline cue without disturbing the live mic audio session.
+        let cleanQ = question.trimmingCharacters(in: CharacterSet(charactersIn: "?\u{061F} "))
+        let cue = autoProceed
+            ? L10n.f("confirm.cue_countdown", lang: lang, cleanQ, Int(cooldown))
+            : question
+        speaker.speakCue(cue)
+
         confirmToken += 1
         let token = confirmToken
-        let result = await withCheckedContinuation { cont in
+        let timeoutSeconds: Double = autoProceed ? cooldown : 30
+        let outcome = await withCheckedContinuation { (cont: CheckedContinuation<ConfirmOutcome, Never>) in
             self.confirmCont = cont
             Task { @MainActor [weak self] in
-                try? await Task.sleep(for: .seconds(30))
-                // Only this question times out, not a later one.
+                try? await Task.sleep(for: .seconds(timeoutSeconds))
+                // Only this confirmation times out, not a later one.
                 guard let self, self.confirmToken == token else { return }
-                self.resolveConfirm(false)
+                if autoProceed {
+                    self.appendLog("confirm cooldown (\(Int(cooldown))s) completed -> auto-proceeding")
+                    self.resolveConfirm(true)
+                } else {
+                    self.resolveConfirm(false)
+                }
             }
         }
         pendingConfirmQuestion = nil
-        return result
+        pendingConfirmDeadline = nil
+        pendingConfirmDuration = nil
+        if !prefs.provider.isLive && prefs.micMode != .live {
+            transcriber.stop()
+        }
+        return outcome
     }
 
     func resolveConfirm(_ yes: Bool) {
         if let cont = confirmCont {
             confirmCont = nil
             pendingConfirmQuestion = nil
-            cont.resume(returning: yes)
+            pendingConfirmDeadline = nil
+            pendingConfirmDuration = nil
+            cont.resume(returning: yes ? .approved : .declined)
+        }
+    }
+
+    private func resolveConfirmSteer(_ text: String) {
+        if let cont = confirmCont {
+            confirmCont = nil
+            pendingConfirmQuestion = nil
+            pendingConfirmDeadline = nil
+            pendingConfirmDuration = nil
+            cont.resume(returning: .steered(text))
         }
     }
 
@@ -961,12 +1280,13 @@ final class PhoneDiveAgent {
         _ newPhase: PhoneDiveAttributes.ContentState.Phase,
         status: String,
         detail: String? = nil,
-        confirm: (String, String, String)? = nil
+        confirm: (String, String, String)? = nil,
+        immediateIsland: Bool = false
     ) {
         if newPhase != phase { phaseSince = Date() }
         phase = newPhase
         statusText = status
-        updateLiveActivity(detail: detail, confirm: confirm)
+        updateLiveActivity(detail: detail, confirm: confirm, immediate: immediateIsland)
     }
 
     private func startLiveActivity() {
@@ -976,11 +1296,17 @@ final class PhoneDiveAgent {
     }
 
     /// Sends the newest state to the island. Several calls in 0.25 s become one update,
-    /// because iOS throttles an activity that updates too often.
-    private func updateLiveActivity(detail: String? = nil, confirm: (String, String, String)? = nil) {
+    /// because iOS throttles an activity that updates too often. Urgent countdown confirms push immediately.
+    private func updateLiveActivity(detail: String? = nil, confirm: (String, String, String)? = nil, immediate: Bool = false) {
         if let confirm { pendingIslandConfirm = confirm }
         if confirm == nil && phase != .waitingConfirm { pendingIslandConfirm = nil }
         if let detail, phase == .answering || phase == .error { answerTextForIsland = detail }
+        if immediate {
+            let state = makeContentState(detail: nil, confirm: pendingIslandConfirm)
+            let box = liveActivityBox
+            Task { await box.update(state: state) }
+            return
+        }
         guard !islandUpdatePending else { return }
         islandUpdatePending = true
         Task { @MainActor [weak self] in
@@ -1037,6 +1363,8 @@ final class PhoneDiveAgent {
             confirmQuestion: confirm?.0,
             confirmYesLabel: confirm?.1,
             confirmNoLabel: confirm?.2,
+            confirmDeadline: phase == .waitingConfirm ? pendingConfirmDeadline : nil,
+            confirmDuration: phase == .waitingConfirm ? pendingConfirmDuration : nil,
             micActive: micOn,
             userText: islandUserText,
             stepText: islandStep,

@@ -271,6 +271,44 @@ patch('Rust/DeviceHubFFI/src/protocol.rs', [
             drop(image_mounter);
             phone_ddi::prepare(provider, handshake, token).await
         }'''),
+    # The picture decides the orientation. An iPhone on its side reports landscape while the screen stays
+    # upright, and a flat iPhone can report no orientation. Before, every picture was dropped in these cases.
+    ('''    if !probe_orientation_matches(dimensions, before, after) {
+        return Ok(());
+    }''',
+     '''    let Some(orientation) = displayed_orientation(dimensions, before, after) else {
+        return Ok(());
+    };'''),
+    ('''    update_geometry_orientation(&mut geometry, after)?;
+    emitter.display_geometry(geometry)?;
+    emitter.screenshot(screenshot, dimensions)?;''',
+     '''    geometry.orientation = orientation as u32;
+    geometry.non_flat_orientation = orientation as u32;
+    geometry.orientation_locked = u8::from(after.locked);
+    emitter.display_geometry(geometry)?;
+    emitter.screenshot(screenshot, dimensions)?;'''),
+    ('''fn probe_orientation_matches(
+    dimensions''',
+     '''/// Returns the orientation of the picture, or `None` when a wide picture has no certain side.
+fn displayed_orientation(
+    dimensions: crate::png::PngDimensions,
+    before: &OrientationState,
+    after: &OrientationState,
+) -> Option<DhOrientation> {
+    if probe_orientation_matches(dimensions, before, after) {
+        return effective_orientation(&after.orientation, &after.non_flat_orientation).ok();
+    }
+    (dimensions.width < dimensions.height).then_some(DhOrientation::Portrait)
+}
+
+fn probe_orientation_matches(
+    dimensions'''),
+    ('''        assert!(!probe_orientation_matches(tall, &right, &right));''',
+     '''        assert!(!probe_orientation_matches(tall, &right, &right));
+        assert_eq!(displayed_orientation(tall, &right, &right), Some(DhOrientation::Portrait));
+        assert_eq!(displayed_orientation(tall, &left, &right), Some(DhOrientation::Portrait));
+        assert_eq!(displayed_orientation(wide, &right, &right), Some(DhOrientation::LandscapeRight));
+        assert_eq!(displayed_orientation(wide, &portrait, &portrait), None);'''),
 ])
 
 # The dependency in this build directory is the verified snapshot with the changes above.
@@ -284,6 +322,17 @@ python3 ../../Scripts/enable-quick-launch.py
 # Backport iOS 27 Cryptex1 DDI support + pair-setup diagnostics in the disposable build tree.
 mkdir -p Vendor/idevice/idevice/src/services/cryptexd
 patch --batch --forward -F 0 -p1 < "$project_root/Patches/idevice-cryptex.patch"
+# Enable DVT RemoteServerClient in idevice (uses already-locked ns-keyed-archive & tokio-macros)
+# for native on-device iOS Accessibility UI Tree (`com.apple.accessibility.axAuditDaemon.remoteAXService`).
+python3 - <<'PY'
+from pathlib import Path
+p = Path('Rust/DeviceHubFFI/Cargo.toml')
+s = p.read_text()
+before = 'features = ["ring", "remote_pairing", "tunnel_tcp_stack", "display_stream", "mobile_image_mounter", "tss"]'
+after = 'features = ["ring", "remote_pairing", "tunnel_tcp_stack", "display_stream", "dvt", "mobile_image_mounter", "tss"]'
+assert s.count(before) == 1, 'Expected idevice features line in DeviceHubFFI/Cargo.toml'
+p.write_text(s.replace(before, after, 1))
+PY
 cp "$project_root/Patches/pair-setup.rs" "$project_root/Patches/phone-ddi.rs" Rust/DeviceHubFFI/src/
 printf '\ninclude!("phone-ddi.rs");\n' >> Rust/DeviceHubFFI/src/protocol.rs
 bash Scripts/build-protocol-xcframework.sh

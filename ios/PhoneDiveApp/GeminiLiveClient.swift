@@ -20,6 +20,12 @@ final class GeminiLiveClient: LiveSessionClient {
     var onLog: ((String) -> Void)?
     var onConfirmRequest: ((String) async -> Bool)?
     var onConfirmSpoken: ((Bool) -> Void)?
+    /// The shared conversation memory as text. Each new connection puts it in the system instruction.
+    var conversationContext: (() -> String)?
+    /// A turn has new content. The same turn can arrive more than one time while it grows.
+    var onTurnRecorded: ((ConversationTurn) -> Void)?
+    private var recorder = LiveTurnRecorder()
+    private var lastPromptTokens = 0
 
     private let prefs: PhoneDivePrefs
     private let controller: PhoneController
@@ -121,6 +127,8 @@ final class GeminiLiveClient: LiveSessionClient {
 
     func sendText(_ text: String) {
         onLog?("live: typed: \"\(text.prefix(200))\"")
+        recorder.begin()
+        recorder.heard(text)
         loopGuard.reset()
         queuedToolCalls.removeAll()
         lastSettledObservation = nil
@@ -147,6 +155,10 @@ final class GeminiLiveClient: LiveSessionClient {
                 ]
             ])
         }
+    }
+
+    private func recordTurn() {
+        if let turn = recorder.turn(appHint: controller.activeAppHint) { onTurnRecorded?(turn) }
     }
 
     func resolveConfirm(_ yes: Bool) {
@@ -381,7 +393,9 @@ final class GeminiLiveClient: LiveSessionClient {
     }
 
     private func buildSetupFrame() -> String {
+        let memory = conversationContext?() ?? ""
         let sys = LivePrompt.systemInstruction(for: .geminiLive, quietAfterActions: prefs.quietAfterActions, languageMode: prefs.languageMode)
+            + (memory.isEmpty ? "" : "\n\n" + memory)
 
         let tools: [[String: Any]] = [[
             "functionDeclarations": [
@@ -456,15 +470,18 @@ final class GeminiLiveClient: LiveSessionClient {
                 "realtimeInputConfig": [
                     "automaticActivityDetection": [
                         "disabled": false,
-                        "startOfSpeechSensitivity": "START_SENSITIVITY_LOW",
-                        "endOfSpeechSensitivity": "END_SENSITIVITY_HIGH",
-                        "silenceDurationMs": 550
+                        "endOfSpeechSensitivity": "END_SENSITIVITY_LOW",
+                        "prefixPaddingMs": 300,
+                        "silenceDurationMs": max(800, min(1800, prefs.pauseMs))
                     ],
                     "activityHandling": "START_OF_ACTIVITY_INTERRUPTS"
                 ],
                 "inputAudioTranscription": [:],
                 "outputAudioTranscription": [:],
-                "contextWindowCompression": ["slidingWindow": [:]],
+                "contextWindowCompression": [
+                    "triggerTokens": String(LiveContextLimit.triggerTokens),
+                    "slidingWindow": ["targetTokens": String(LiveContextLimit.targetTokens)]
+                ],
                 "sessionResumption": resumption
             ]
         ]
@@ -526,6 +543,10 @@ final class GeminiLiveClient: LiveSessionClient {
             return
         }
 
+        if let usage = msg["usageMetadata"] as? [String: Any], let n = usage["promptTokenCount"] as? Int {
+            lastPromptTokens = n
+        }
+
         if let upd = msg["sessionResumptionUpdate"] as? [String: Any],
            let h = upd["newHandle"] as? String, !h.isEmpty,
            (upd["resumable"] as? Bool ?? true) {
@@ -556,6 +577,7 @@ final class GeminiLiveClient: LiveSessionClient {
                     confirmHeardStart = true
                     userTurn = ""
                     turnEnded = false
+                    recorder.begin(confirmAnswer: true)
                 }
             } else if type == "ACTIVITY_END" {
                 userSpeaking = false
@@ -610,12 +632,14 @@ final class GeminiLiveClient: LiveSessionClient {
                 userTurnLogged = false
                 turnEnded = false
                 loopGuard.reset()
+                recorder.begin(confirmAnswer: awaitingConfirm)
                 onNewUserTurn?()
             }
             userTurn += piece
             let clean = userTurn.trimmingCharacters(in: .whitespacesAndNewlines)
             if !clean.isEmpty {
                 onUserTranscript?(clean)
+                recorder.heard(clean)
                 if awaitingConfirm && confirmHeardStart, let ans = Words.strictSpokenConfirm(clean) {
                     resolveConfirm(ans)
                 }
@@ -657,7 +681,10 @@ final class GeminiLiveClient: LiveSessionClient {
                 let tag = !actionMode ? "spoken" : (isQuestion ? "muted, question" : "muted after action")
                 onLog?("live: model (\(tag)): \"\(said.prefix(200))\"")
                 if isQuestion { onAgentTranscript?(said) }
+                if !actionMode || isQuestion { recorder.answered(said) }
             }
+            recordTurn()
+            if lastPromptTokens > 0 { onLog?("live: input tokens of this turn: \(lastPromptTokens)") }
             agentTurn = ""
             if toolsRunning == 0 && !awaitingConfirm {
                 onPhase?(micStreaming ? .listening : .idle, micStreaming ? L10n.t("status.listening") : L10n.t("status.ready"))
@@ -668,6 +695,9 @@ final class GeminiLiveClient: LiveSessionClient {
     private func handleDisconnect(detail: String, sock: Int) {
         guard sock == sockID, !closed else { return }
         let active = micStreaming || modelBusy || toolsRunning > 0
+        // The server refused the setup. The resume handle can be too old, so the next try starts a new session.
+        // The system instruction still holds the conversation memory.
+        if !setupReady { resumptionHandle = nil }
         disconnect()
         guard active else { return }
         onLog?("live: dropped (\(detail))")
@@ -780,6 +810,8 @@ final class GeminiLiveClient: LiveSessionClient {
                     resultText = await Self.withTimeout(45, "Timed out: the phone did not finish this command in 45 s. Read the screen and decide the next step.") {
                         await self.runLiveCommands(args["commands"] as? String ?? "", callID: id)
                     }
+                    recorder.did(args["commands"] as? String ?? "")
+                    recordTurn()
                 default:
                     resultText = "Unknown tool \(name)"
                 }

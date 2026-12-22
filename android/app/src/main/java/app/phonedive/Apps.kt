@@ -14,7 +14,8 @@ class Apps(private val context: Context) {
 
     private val arabic = mapOf(
         "واتساب" to "whatsapp", "واتس" to "whatsapp", "الواتس" to "whatsapp", "الواتساب" to "whatsapp",
-        "يوتيوب" to "youtube", "اليوتيوب" to "youtube", "انستغرام" to "instagram", "انستقرام" to "instagram",
+        "يوتيوب" to "youtube", "اليوتيوب" to "youtube", "يوتيوب ميوزك" to "yt music", "youtube music" to "yt music",
+        "انستغرام" to "instagram", "انستقرام" to "instagram",
         "انستا" to "instagram", "الانستا" to "instagram", "كروم" to "chrome", "جوجل كروم" to "chrome",
         "جوجل" to "google", "قوقل" to "google", "الخرائط" to "maps", "خرائط" to "maps", "خرائط جوجل" to "maps",
         "الكاميرا" to "camera", "كاميرا" to "camera", "الاعدادات" to "settings", "اعدادات" to "settings",
@@ -94,8 +95,11 @@ class Apps(private val context: Context) {
         apps.firstOrNull { it.first.replace(" ", "") == qCompact }?.let { return it.third }
         apps.firstOrNull { it.first.startsWith(q) }?.let { return it.third }
         if (q.length >= 3) apps.firstOrNull { it.first.contains(q) }?.let { return it.third }
+        // Check normalized package name (e.g. "youtube music" -> com.google.android.apps.youtube.music) BEFORE loose single-word substring match.
+        if (qCompact.length >= 3) {
+            apps.firstOrNull { it.third.packageName.lowercase().replace(".", "").contains(qCompact) }?.let { return it.third }
+        }
         if (q.length >= 4) apps.firstOrNull { it.first.length >= 4 && q.contains(it.first) }?.let { return it.third }
-        if (qCompact.length >= 3) apps.firstOrNull { it.third.packageName.lowercase().contains(qCompact) }?.let { return it.third }
 
         // General Arabic<->English consonant-skeleton + concept-word + token-overlap match
         // (e.g. "بن العميد" -> "Al Ameed Coffee", "قهوة ديمتريز" -> "Dimitri's Coffee", "المسافر" -> "Almosafer").

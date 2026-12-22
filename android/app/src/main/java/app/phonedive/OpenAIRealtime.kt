@@ -82,7 +82,13 @@ class OpenAIRealtimeClient(
     private val onRms: (Float) -> Unit,
     private val onMicSleep: () -> Unit,
     private val onError: (String) -> Unit,
+    /** The shared conversation memory as text. Each new connection puts it in the system instruction. */
+    private val conversationContext: () -> String,
+    /** A turn has new content. The same turn can arrive more than one time while it grows. */
+    private val onTurnRecorded: (ConversationTurn) -> Unit,
 ) : LiveSession {
+    private val recorder = LiveTurnRecorder()
+    private fun recordTurn() { recorder.turn(lastObservedTree?.app.orEmpty())?.let(onTurnRecorded) }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val main = Handler(Looper.getMainLooper())
 
@@ -159,6 +165,8 @@ class OpenAIRealtimeClient(
     }
 
     override fun sendText(text: String) {
+        recorder.begin()
+        recorder.heard(text)
         stopPlayback()
         ensureConnected()
         lastActivityAt = SystemClock.uptimeMillis()
@@ -309,7 +317,8 @@ class OpenAIRealtimeClient(
     }
 
     private fun buildSessionUpdate(): String {
-        val sys = LivePrompt.systemInstruction(ModelPromptProfile.OPENAI_REALTIME, svc.prefs.quietAfterActions, svc.prefs.languageMode)
+        val sys = LivePrompt.systemInstruction(ModelPromptProfile.OPENAI_REALTIME, svc.prefs.quietAfterActions, svc.prefs.languageMode) +
+            conversationContext().let { if (it.isEmpty()) "" else "\n\n$it" }
         val tools = JSONArray()
             .put(JSONObject()
                 .put("type", "function")
@@ -417,6 +426,7 @@ class OpenAIRealtimeClient(
                     userSpeakingSince = now
                     stopPlayback()
                     freshUtterance = confirmBox == null
+                    recorder.begin(isConfirmAnswer = confirmBox != null)
                     if (confirmBox != null && now - confirmShownAt > 500) {
                         confirmHeardStart = true
                         userTurn.setLength(0)
@@ -427,7 +437,7 @@ class OpenAIRealtimeClient(
                     userSpeaking = false
                 }
                 "conversation.item.input_audio_transcription.delta" -> {
-                    val delta = ev.optString("delta")
+                    val delta = ev.optStringOrNull("delta").orEmpty()
                     if (delta.isNotEmpty()) {
                         lastActivityAt = now
                         if (freshUtterance) { freshUtterance = false; actionMode = false }
@@ -439,9 +449,11 @@ class OpenAIRealtimeClient(
                 "conversation.item.input_audio_transcription.completed" -> {
                     lastActivityAt = now
                     if (freshUtterance) { freshUtterance = false; actionMode = false }
-                    val transcript = ev.optString("transcript").trim()
+                    val transcript = ev.optStringOrNull("transcript").orEmpty().trim()
                     if (transcript.isNotEmpty()) {
                         onUserTranscript(transcript)
+                        recorder.heard(transcript)
+                        recordTurn()
                         L.i(TAG, "oai-rt: user said: \"${transcript.take(300)}\"")
                         val box = confirmBox
                         if (box != null && confirmHeardStart) spokenAnswer(transcript)?.let { box.complete(it) }
@@ -465,7 +477,7 @@ class OpenAIRealtimeClient(
                 }
                 "response.audio_transcript.delta", "response.output_audio_transcript.delta",
                 "response.text.delta", "response.output_text.delta" -> {
-                    val delta = ev.optString("delta")
+                    val delta = ev.optStringOrNull("delta").orEmpty()
                     if (delta.isNotEmpty()) {
                         agentTurn.append(delta)
                         val clean = agentTurn.toString().trim()
@@ -496,7 +508,9 @@ class OpenAIRealtimeClient(
                         val how = if (!actionMode) "spoken" else if (question) "muted, shown as a question" else "muted after an action"
                         L.i(TAG, "oai-rt: model said ($how): \"${said.take(300)}\"")
                         if (question) { lastActivityAt = now; onAgentTranscript(said) }
+                        if (!actionMode || question) recorder.answered(said)
                     }
+                    recordTurn()
                     agentTurn.setLength(0)
                     if (toolsRunning == 0 && confirmBox == null) {
                         onState(if (micStreaming) AgentState.LISTENING else AgentState.IDLE, null)
@@ -549,7 +563,7 @@ class OpenAIRealtimeClient(
     private fun isPhoneAction(name: String, argsJson: String): Boolean {
         if (name != "run_commands") return false
         val cmds = runCatching { JSONObject(argsJson).optString("commands") }.getOrDefault("")
-        return cmds.lines().any { line -> Grammar.parse(line)?.let { it.verb !in MARK_VERBS } == true }
+        return Grammar.splitCommands(cmds).any { line -> Grammar.parse(line)?.let { it.verb !in MARK_VERBS } == true }
     }
 
     private fun handleToolCall(callId: String, name: String, argsJson: String) {
@@ -575,7 +589,10 @@ class OpenAIRealtimeClient(
                         "clipboard" -> PhoneBrain.readClipboard(svc)
                         else -> PhoneBrain.formatNotifications(12)
                     }
-                    "run_commands" -> runCommands(args.optString("commands"))
+                    "run_commands" -> runCommands(args.optString("commands")).also {
+                        recorder.did(args.optString("commands"))
+                        recordTurn()
+                    }
                     else -> "Unknown tool $name"
                 }
                 L.i(TAG, "oai-rt: tool result: ${resultText.lineSequence().take(4).joinToString(" | ").take(260)}")
@@ -630,7 +647,7 @@ class OpenAIRealtimeClient(
         val t0 = SystemClock.uptimeMillis()
         val parsed = ArrayList<Cmd>()
         val log = ArrayList<String>()
-        for (line in raw.lines()) {
+        for (line in Grammar.splitCommands(raw)) {
             val trimmed = line.trim()
             if (trimmed.isEmpty()) continue
             val cmd = Grammar.parse(trimmed)
@@ -707,6 +724,8 @@ class OpenAIRealtimeClient(
         val riskCategory = Safety.category(risk)
         if (riskCategory == approvedRisk && SystemClock.uptimeMillis() < approvedUntil) return true
         val arabic = svc.prefs.languageMode == "ar" || (svc.prefs.languageMode == "auto" && svc.agent.userArabic)
+        val autoProceed = !Safety.requiresManualApproval(risk)
+        val cooldownSec = if (autoProceed) Safety.AUTO_PROCEED_SEC else 0
         val question = if (risk.startsWith("!")) Prompt.confirmQuestion(svc, arabic, risk.drop(1)) else Prompt.riskyTap(svc, arabic, risk)
         val box = CompletableDeferred<Boolean>()
         confirmHeardStart = false
@@ -714,9 +733,11 @@ class OpenAIRealtimeClient(
         confirmBox = box
         if (!micStreaming) setMicActive(true)
         onState(AgentState.WAITING, null)
-        svc.overlay.showConfirm(question, Prompt.yes(svc, arabic), Prompt.no(svc, arabic))
-        svc.voice.sayCue(question)
-        val ok = withTimeoutOrNull(CONFIRM_TIMEOUT_MS) { box.await() } ?: false
+        svc.overlay.showConfirm(question, Prompt.yes(svc, arabic), Prompt.no(svc, arabic), autoProceedSec = cooldownSec)
+        val cue = if (autoProceed) Strings.of(svc, arabic).getString(R.string.confirm_cue_countdown_fmt, question.trimEnd('?', '؟'), cooldownSec) else question
+        svc.voice.sayCue(cue)
+        val timeoutMs = if (autoProceed) cooldownSec * 1000L else CONFIRM_TIMEOUT_MS
+        val ok = withTimeoutOrNull(timeoutMs) { box.await() } ?: autoProceed
         confirmBox = null
         svc.overlay.hideConfirm()
         lastActivityAt = SystemClock.uptimeMillis()
@@ -731,9 +752,10 @@ class OpenAIRealtimeClient(
         if (audioTrack != null) return
         val sampleRate = 24000
         val minBuf = AudioTrack.getMinBufferSize(sampleRate, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT)
+        val comm = svc.prefs.liveMicSource == "comm"
         val track = AudioTrack.Builder()
             .setAudioAttributes(AudioAttributes.Builder()
-                .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                .setUsage(if (comm) AudioAttributes.USAGE_VOICE_COMMUNICATION else AudioAttributes.USAGE_ASSISTANT)
                 .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                 .build())
             .setAudioFormat(AudioFormat.Builder()
@@ -805,7 +827,7 @@ class OpenAIRealtimeClient(
                     val rms = sqrt(sumSq / (n / 2).coerceAtLeast(1))
                     onRms((rms / 900.0).toFloat().coerceIn(0f, 10f))
                     val now = SystemClock.uptimeMillis()
-                    if (!comm && now < playbackEndsAt + 250) continue
+                    if (!comm && now < playbackEndsAt + 350) continue
                     val b64 = Base64.encodeToString(buf, 0, n, Base64.NO_WRAP)
                     send("{\"type\":\"input_audio_buffer.append\",\"audio\":\"$b64\"}")
                 }

@@ -123,6 +123,9 @@ final class PhoneController {
         providerBundleIdentifier: (Bundle.main.bundleIdentifier ?? "app.phonedive") + ".tunnel"
     )
     let launcher = PairedLauncher()
+    let uiTree = NativeUITreeClient()
+    /// Always-on native iOS Accessibility UI Tree (`remoteAXService`) with automatic OCR gap-fill & fallback.
+    var uiTreeEnabled = true
 
     private(set) var initialized = false
     private(set) var devices: [DeviceSummary] = []
@@ -135,6 +138,8 @@ final class PhoneController {
     private(set) var latestFrame: RemoteDisplayFrame?
     private(set) var receivedFrames = 0
     private(set) var activeAppHint = "iPhone"
+    /// Last non-PhoneDive bundle ID launched during a session, so confirming inside PhoneDive can bounce cleanly back.
+    private(set) var lastTargetBundleID: String?
     private(set) var lastError: String?
     /// Structured diagnostic fault for actionable UI codes (`PD-10`...`PD-50`) and support reports.
     private(set) var lastFault: DiagnosticFault?
@@ -178,6 +183,10 @@ final class PhoneController {
     @ObservationIgnored private var lastDeviceIDKey = "phonedive.lastDeviceID"
     @ObservationIgnored private var vpnObserver: NSObjectProtocol?
     @ObservationIgnored private var timelineEvents: [String] = []
+    @ObservationIgnored private var lastMutationAxMs: UInt64 = 0
+    @ObservationIgnored private var lastAxVisualHash: UInt64 = 0
+    @ObservationIgnored private var lastAxSnapshot: UITreeSnapshot?
+    @ObservationIgnored private var lastLoggedAxMode = ""
 
     var tunnelConnected: Bool { usingSharedVPN || tunnelStatus == .connected }
     var tunnelText: String {
@@ -831,7 +840,24 @@ final class PhoneController {
         return true
     }
 
+    @ObservationIgnored private var lastLoggedPhase = ""
+
+    /// Writes each new connection phase one time. The `ready` phase repeats with every screen picture.
+    private func logSessionChange(_ event: DeviceSessionEvent) {
+        let line: String
+        switch event {
+        case .phaseChanged(let phase): line = "phase \(phase)"
+        case .hidReadinessChanged(let readiness): line = "touch \(readiness)"
+        case .ended(let error): line = "ended \(error.map { String(describing: $0) } ?? "")"
+        default: return
+        }
+        guard line != lastLoggedPhase else { return }
+        lastLoggedPhase = line
+        DiagnosticsLog.shared.write("session: \(line)")
+    }
+
     private func handleSessionUpdate(_ update: SessionUpdate) {
+        logSessionChange(update.event)
         switch update.event {
         case .phaseChanged(let phase):
             statusMessage = phase.title
@@ -861,16 +887,72 @@ final class PhoneController {
         }
         inputReady = false
         connecting = false
+        lastMutationAxMs = 0
+        lastAxVisualHash = 0
+        lastAxSnapshot = nil
+        lastLoggedAxMode = ""
         endBackgroundLease()
     }
 
-    // MARK: - Observation
+    // MARK: - Observation (Native iOS UI Tree + Apple Vision OCR Hybrid)
+
+    /// Marks that an on-screen mutation just occurred and kicks off a debounced `remoteAXService`
+    /// dump immediately so it overlaps with `waitUntilSettled(...)` instead of adding serial latency.
+    func markScreenMutated() {
+        guard uiTreeEnabled, uiTree.isAvailable else { return }
+        lastMutationAxMs = uiTree.nowMs()
+        _ = uiTree.requestRefresh(force: false)
+    }
+
+    private func fetchUITreeSnapshot(for frame: RemoteDisplayFrame, maxWaitMs: Int) async -> UITreeSnapshot? {
+        guard uiTreeEnabled, uiTree.isAvailable else { return nil }
+        let visualHash = ViewportSample.from(frame.image)?.visualHash ?? 0
+        let postMutationMin: UInt64 = lastMutationAxMs > 0 ? (lastMutationAxMs + 150) : 0
+
+        // Fast 0 ms path: exact same visual frame and already newer than our last mutation.
+        if let cached = lastAxSnapshot,
+           visualHash != 0,
+           visualHash == lastAxVisualHash,
+           cached.arrivedMs >= postMutationMin {
+            return cached
+        }
+
+        // Visual frame changed (e.g. manual user tap/scroll) or post-mutation: require a newer dump.
+        let visualChanged = (visualHash != 0 && lastAxVisualHash != 0 && visualHash != lastAxVisualHash)
+        let prevArrived = lastAxSnapshot?.arrivedMs ?? 0
+        let minArrived: UInt64 = visualChanged
+            ? max(postMutationMin, prevArrived + 1)
+            : postMutationMin
+
+        let snap = await uiTree.captureFresh(
+            minArrivedMs: minArrived,
+            maxWaitMs: maxWaitMs,
+            forceRequest: false
+        )
+        if let snap {
+            lastAxSnapshot = snap
+            if visualHash != 0 { lastAxVisualHash = visualHash }
+            if !snap.frontApp.isEmpty { activeAppHint = snap.frontApp }
+            let tag = "ax_tree:\(snap.elements.count)"
+            if lastLoggedAxMode != tag {
+                lastLoggedAxMode = tag
+                DiagnosticsLog.shared.write("ui-tree: native AX (\(snap.elements.count) elems, app=\(snap.frontApp), \(Int(snap.width))x\(Int(snap.height)))")
+            }
+            return snap
+        }
+
+        let fallbackTag = "ocr:\(uiTree.statusSummary)"
+        if lastLoggedAxMode != fallbackTag {
+            lastLoggedAxMode = fallbackTag
+            DiagnosticsLog.shared.write("ui-tree: OCR fallback (\(uiTree.statusSummary))")
+        }
+        return nil
+    }
 
     func observe(includeImage: Bool = true, maxDim: CGFloat = 960, quality: CGFloat = 0.78, annotateSoM: Bool = true) async -> ScreenObservation? {
         guard let frame = latestFrame else { return nil }
-        return await VisionEngine.analyze(
-            cgImage: frame.image,
-            appHint: activeAppHint,
+        return await observe(
+            frame: frame,
             includeImage: includeImage,
             maxDim: maxDim,
             quality: quality,
@@ -878,10 +960,19 @@ final class PhoneController {
         )
     }
 
-    func observe(frame: RemoteDisplayFrame, includeImage: Bool = false, maxDim: CGFloat = 960, quality: CGFloat = 0.78, annotateSoM: Bool = false) async -> ScreenObservation {
-        await VisionEngine.analyze(
+    func observe(
+        frame: RemoteDisplayFrame,
+        includeImage: Bool = false,
+        maxDim: CGFloat = 960,
+        quality: CGFloat = 0.78,
+        annotateSoM: Bool = false,
+        uiTreeWaitMs: Int = 1400
+    ) async -> ScreenObservation {
+        let axSnap = await fetchUITreeSnapshot(for: frame, maxWaitMs: uiTreeWaitMs)
+        return await VisionEngine.analyze(
             cgImage: frame.image,
             appHint: activeAppHint,
+            uiTree: axSnap,
             includeImage: includeImage,
             maxDim: maxDim,
             quality: quality,
@@ -1010,7 +1101,11 @@ final class PhoneController {
 
     func execute(_ cmd: Cmd, observation: ScreenObservation?) async -> ActionOutcome {
         await withHIDLock {
-            await self.executeUnlocked(cmd, observation: observation)
+            let outcome = await self.executeUnlocked(cmd, observation: observation)
+            if outcome.ok && cmd.mutating {
+                self.markScreenMutated()
+            }
+            return outcome
         }
     }
 
@@ -1028,6 +1123,7 @@ final class PhoneController {
                 let url = msg.isEmpty ? "whatsapp://send?phone=\(digits)" : "whatsapp://send?phone=\(digits)&text=\(enc)"
                 if await Teleport.openURL(url) {
                     activeAppHint = "WhatsApp"
+                    lastTargetBundleID = "net.whatsapp.WhatsApp"
                     return ActionOutcome(ok: true, note: msg.isEmpty ? "opened WhatsApp chat for \(digits)" : "opened WhatsApp chat for \(digits) with prefilled draft (not sent)")
                 }
             }
@@ -1089,7 +1185,12 @@ final class PhoneController {
             return ActionOutcome(ok: searchRes.ok, note: "\(openRes.note) -> \(searchRes.note)")
         }
         if let res = await Teleport.executeTeleport(cmd, launcher: launcher) {
-            if res.ok { activeAppHint = cmd.text ?? cmd.verb }
+            if res.ok {
+                activeAppHint = cmd.text ?? cmd.verb
+                if let bundle = Self.teleportBundleID(for: cmd.verb) {
+                    lastTargetBundleID = bundle
+                }
+            }
             return ActionOutcome(ok: res.ok, note: res.note)
         }
 
@@ -1157,8 +1258,11 @@ final class PhoneController {
         func missingTargetNote(verb: String, obs: ScreenObservation?) -> String {
             if let label = cmd.text, !label.isEmpty {
                 let visible = (obs?.elements.prefix(8).map { "\"\($0.label)\"" } ?? []).joined(separator: ", ")
-                let hint = visible.isEmpty ? "" : " Visible text: \(visible)."
-                return "could not find text label \"\(label)\" via OCR (icon-only buttons have no text). Inspect the live screenshot and use `\(verb) X Y` on the 0-1000 grid.\(hint)"
+                let hint = visible.isEmpty ? "" : " Visible elements: \(visible)."
+                let sourceNote = (obs?.hasNativeUITree == true)
+                    ? "could not find \"\(label)\" in the UI tree."
+                    : "could not find text label \"\(label)\" via OCR (icon-only buttons may lack OCR text)."
+                return "\(sourceNote) Inspect the live screenshot and use a listed #N or `\(verb) X Y` on the 0-1000 grid.\(hint)"
             }
             if let ref = cmd.ref {
                 return "element #\(ref) not found on the current screen. Inspect the live screenshot and use a valid #N or `\(verb) X Y`."
@@ -1395,19 +1499,29 @@ final class PhoneController {
     func findElement(named query: String, in obs: ScreenObservation) -> ScreenElement? {
         let rawQ = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !rawQ.isEmpty else { return nil }
+        // Prioritize interactive controls (buttons, switches, fields, tabs, keys) over passive static text
+        // when the UI tree contains both (e.g. header "Settings" vs button "Settings").
+        let ordered = obs.elements.filter(\.isInteractive) + obs.elements.filter { !$0.isInteractive }
         // Raw exact match first so symbol/operator keys ("+", "=", "×", "÷", "-") are not stripped by Words.norm!
-        if let rawExact = obs.elements.first(where: { $0.label.trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare(rawQ) == .orderedSame }) {
+        if let rawExact = ordered.first(where: { $0.label.trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare(rawQ) == .orderedSame }) {
             return rawExact
         }
         let q = Words.norm(rawQ)
         guard !q.isEmpty else { return nil }
-        if let exact = obs.elements.first(where: { Words.norm($0.label) == q }) { return exact }
-        if let starts = obs.elements.first(where: { Words.norm($0.label).hasPrefix(q) }) { return starts }
-        if q.count >= 2, let contains = obs.elements.first(where: { Words.norm($0.label).contains(q) }) { return contains }
+        if let exact = ordered.first(where: { Words.norm($0.label) == q }) { return exact }
+        if let starts = ordered.first(where: { Words.norm($0.label).hasPrefix(q) }) { return starts }
+        if q.count >= 2, let contains = ordered.first(where: { Words.norm($0.label).contains(q) }) { return contains }
+        // Secondary UI-tree fallback: match accessibility identifier or hint when label differs.
+        if q.count >= 2, let byMeta = ordered.first(where: {
+            (!$0.identifier.isEmpty && Words.norm($0.identifier).contains(q))
+                || (!$0.hint.isEmpty && Words.norm($0.hint).contains(q))
+        }) {
+            return byMeta
+        }
         let pq = AppCatalog.phoneticKey(q)
         if pq.count >= 4 {
             let maxDist = pq.count >= 7 ? 2 : 1
-            return obs.elements.first(where: { el in
+            return ordered.first(where: { el in
                 let pe = AppCatalog.phoneticKey(el.label)
                 return pe.count >= 4 && AppCatalog.editDistance(pq, pe) <= maxDist
             })
@@ -1425,19 +1539,28 @@ final class PhoneController {
             obs = await observe(includeImage: false, annotateSoM: false)
         }
         let searchHints = ["search", "find", "بحث", "ابحث", "البحث", "ask meta ai", "explore", "استكشف", "where to", "destination", "الى اين", "وجهه"]
-        if let obs, let searchEl = obs.elements.first(where: { el in
-            let l = Words.norm(el.label)
-            return searchHints.contains(where: { l == $0 || l.hasPrefix($0 + " ") || l.contains("search") || l.contains("بحث") })
-        }) {
+        let searchEl: ScreenElement? = obs.flatMap { current in
+            // Native UI Tree exact role match first (works even for localized or icon-only search controls!)
+            if let field = current.elements.first(where: { $0.role == "search_field" }) {
+                return field
+            }
+            return current.elements.first(where: { el in
+                let l = Words.norm(el.label)
+                return searchHints.contains(where: { l == $0 || l.hasPrefix($0 + " ") || l.contains("search") || l.contains("بحث") })
+            })
+        }
+        if let searchEl {
             do {
                 let p = TargetPixelPoint(x: Double(searchEl.gridX.clamped(to: 10...990)) / 1000.0 * w,
                                          y: Double(searchEl.gridY.clamped(to: 50...950)) / 1000.0 * h)
                 try await session.command(.tap(p))
+                markScreenMutated()
                 try? await Task.sleep(for: .milliseconds(350))
                 // If tapping a Search tab opened a new screen with a search box, tap the top search box too
                 if searchEl.gridY > 820, let obs2 = await observe(includeImage: false, annotateSoM: false),
                    let box = obs2.elements.first(where: { el in
-                       el.gridY < 260 && searchHints.contains(where: { Words.norm(el.label).contains($0) })
+                       el.role == "search_field"
+                           || (el.gridY < 260 && searchHints.contains(where: { Words.norm(el.label).contains($0) }))
                    }) {
                     try await session.command(.tap(TargetPixelPoint(x: Double(box.gridX) / 1000.0 * w, y: Double(box.gridY) / 1000.0 * h)))
                     try? await Task.sleep(for: .milliseconds(250))
@@ -1452,7 +1575,7 @@ final class PhoneController {
                 return ActionOutcome(ok: false, note: "in-app search failed: \(error.localizedDescription)")
             }
         }
-        return ActionOutcome(ok: false, note: "no text-labeled Search bar found on screen (icon-only magnifying-glass buttons are invisible to OCR). Look at the live screenshot, tap the search icon with `tap X Y`, then run `type_enter \"\(query)\"`.")
+        return ActionOutcome(ok: false, note: "no Search bar found on screen. Look at the live screenshot, tap the search icon with `tap #N` or `tap X Y`, then run `type_enter \"\(query)\"`.")
     }
 
     private func performScrollUntil(target: String, direction: String, initialObs: ScreenObservation?) async -> ActionOutcome {
@@ -1515,6 +1638,34 @@ final class PhoneController {
         return ActionOutcome(ok: false, note: "timed out waiting \(timeoutMs)ms for \"\(target)\"")
     }
 
+    /// If the user tapped the Live Activity and brought PhoneDive to the foreground mid-task,
+    /// cleanly return to the target app before capturing the next screenshot or executing taps.
+    func returnToLastTargetAppIfForeground() async {
+        guard UIApplication.shared.applicationState == .active,
+              let bundle = lastTargetBundleID,
+              bundle != Bundle.main.bundleIdentifier,
+              launcher.isAvailable else { return }
+        let before = currentViewportSample()
+        let res = await launcher.launch(bundleID: bundle)
+        if res.ok {
+            _ = await waitUntilSettled(before: before, action: .appLaunch)
+        }
+    }
+
+    private static func teleportBundleID(for verb: String) -> String? {
+        switch verb {
+        case "appstore", "playstore": return "com.apple.AppStore"
+        case "settings": return "com.apple.Preferences"
+        case "maps", "navigate": return "com.apple.Maps"
+        case "yt": return "com.google.ios.youtube"
+        case "whatsapp": return "net.whatsapp.WhatsApp"
+        case "sms": return "com.apple.MobileSMS"
+        case "mail": return "com.apple.mobilemail"
+        case "websearch", "url": return "com.apple.mobilesafari"
+        default: return nil
+        }
+    }
+
     func openApp(named appName: String) async -> ActionOutcome {
         let installed = launcher.installedApps()
         let searchName = AppCatalog.canonicalSearchName(for: appName)
@@ -1525,6 +1676,10 @@ final class PhoneController {
             if res.ok {
                 let matchedName = installed.first(where: { $0.bundleID == bundle })?.name ?? searchName
                 activeAppHint = matchedName
+                if bundle != Bundle.main.bundleIdentifier {
+                    lastTargetBundleID = bundle
+                }
+                markScreenMutated()
                 return ActionOutcome(ok: true, note: "opened \"\(matchedName)\" (\(res.note))")
             }
         }

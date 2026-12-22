@@ -25,4 +25,13 @@ typedef void (*PhoneDiveKeyCallback)(uint64_t id, bool success);
 bool skydive_track_key(uint64_t id, PhoneDiveKeyCallback callback);
 void skydive_cancel_key(uint64_t id);
 
+// Native iOS Accessibility UI Tree over RSD DTX (ax-tree.rs)
+bool phonedive_ax_tree_available(void);
+uint64_t phonedive_ax_tree_now_ms(void);
+uint64_t phonedive_ax_tree_request(bool force);
+uint64_t phonedive_ax_tree_seq(void);
+uint64_t phonedive_ax_tree_arrived_ms(void);
+int32_t phonedive_ax_tree_copy_json(uint8_t *out, size_t cap);
+int32_t phonedive_ax_tree_status_copy(uint8_t *out, size_t cap);
+
 #endif

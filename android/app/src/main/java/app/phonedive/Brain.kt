@@ -24,6 +24,14 @@ interface Planner {
     suspend fun end(task: String) {}
 }
 
+internal fun JSONObject.optStringOrNull(key: String): String? =
+    if (isNull(key)) null else opt(key) as? String
+
+internal fun extractChatDeltaContent(sseJson: String): String? = runCatching {
+    JSONObject(sseJson).optJSONArray("choices")?.optJSONObject(0)
+        ?.optJSONObject("delta")?.optStringOrNull("content")
+}.getOrNull()
+
 private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
 
 private suspend fun executeCancellable(call: Call, handle: suspend (okhttp3.Response) -> Unit) =
@@ -97,11 +105,13 @@ class ChatGptPlanner(
                 val ev = runCatching { JSONObject(data) }.getOrNull() ?: continue
                 when (ev.optString("type")) {
                     "response.output_text.delta" -> {
-                        val delta = ev.optString("delta")
-                        if (delta.isNotEmpty()) onText(delta)
+                        val delta = ev.optStringOrNull("delta")
+                        if (!delta.isNullOrEmpty()) onText(delta)
                     }
                     "error", "response.failed" -> {
-                        val msg = ev.optJSONObject("error")?.optString("message") ?: ev.optString("message", "ChatGPT error")
+                        val msg = ev.optJSONObject("error")?.optStringOrNull("message")
+                            ?: ev.optStringOrNull("message")
+                            ?: "ChatGPT error"
                         throw PlannerError(msg)
                     }
                 }
@@ -119,19 +129,32 @@ class DeepSeekPlanner(private val key: String, private val model: String) : Plan
 
     override suspend fun stream(turn: Turn, onText: (String) -> Unit) {
         val wantImage = turn.image != null && model !in textOnlyModels
+        var emitted = false
+        val tracking: (String) -> Unit = { chunk ->
+            if (chunk.isNotEmpty()) emitted = true
+            onText(chunk)
+        }
         try {
-            streamOnce(turn, includeImage = wantImage, onText = onText)
+            streamOnce(turn, includeImage = wantImage, enableThinking = turn.thinking, onText = tracking)
+            // If reasoning consumed the full token cap and produced zero command output, retry fast with thinking off.
+            if (turn.thinking && !emitted) {
+                L.w("PhoneDive", "DeepSeek thinking turn emitted 0 content -> retrying fast (thinking=false)")
+                streamOnce(turn, includeImage = wantImage && model !in textOnlyModels, enableThinking = false, onText = tracking)
+            }
         } catch (e: PlannerError) {
             val msg = e.message.orEmpty().lowercase()
-            if (wantImage && (msg.contains("image_url") || msg.contains("unknown variant") || msg.contains("vision") || msg.contains("http 400"))) {
+            if (!emitted && wantImage && (msg.contains("image_url") || msg.contains("unknown variant") || msg.contains("vision") || msg.contains("http 400"))) {
                 // Remember text-only endpoint so subsequent turns skip the wasted 400 retry.
                 textOnlyModels.add(model)
-                streamOnce(turn, includeImage = false, onText = onText)
+                streamOnce(turn, includeImage = false, enableThinking = turn.thinking, onText = tracking)
+                if (turn.thinking && !emitted) {
+                    streamOnce(turn, includeImage = false, enableThinking = false, onText = tracking)
+                }
             } else throw e
         }
     }
 
-    private suspend fun streamOnce(turn: Turn, includeImage: Boolean, onText: (String) -> Unit) {
+    private suspend fun streamOnce(turn: Turn, includeImage: Boolean, enableThinking: Boolean, onText: (String) -> Unit) {
         val userContent: Any = if (includeImage && turn.image != null) {
             JSONArray()
                 .put(JSONObject().put("type", "text").put("text", turn.text))
@@ -142,9 +165,9 @@ class DeepSeekPlanner(private val key: String, private val model: String) : Plan
         val body = JSONObject()
             .put("model", model)
             .put("stream", true)
-            .put("max_tokens", if (turn.thinking) 2200 else 700)
-            .put("thinking", JSONObject().put("type", if (turn.thinking) "enabled" else "disabled"))
-            .apply { if (!turn.thinking) put("temperature", 0.15) }
+            .put("max_tokens", if (enableThinking) 3072 else 700)
+            .put("thinking", JSONObject().put("type", if (enableThinking) "enabled" else "disabled"))
+            .apply { if (!enableThinking) put("temperature", 0.15) }
             .put("messages", JSONArray()
                 .put(JSONObject().put("role", "system").put("content", turn.system))
                 .put(JSONObject().put("role", "user").put("content", userContent)))
@@ -169,9 +192,7 @@ class DeepSeekPlanner(private val key: String, private val model: String) : Plan
                 if (!line.startsWith("data:")) continue
                 val data = line.substring(5).trim()
                 if (data == "[DONE]") break
-                val delta = runCatching {
-                    JSONObject(data).getJSONArray("choices").optJSONObject(0)?.optJSONObject("delta")?.optString("content", "")
-                }.getOrNull()
+                val delta = extractChatDeltaContent(data)
                 if (!delta.isNullOrEmpty()) onText(delta)
             }
         }
@@ -229,7 +250,9 @@ class GeminiFlashPlanner(private val key: String, private val model: String) : P
                     buildString {
                         for (i in 0 until partsArr.length()) {
                             val p = partsArr.getJSONObject(i)
-                            if (!p.optBoolean("thought", false)) append(p.optString("text"))
+                            if (!p.optBoolean("thought", false)) {
+                                p.optStringOrNull("text")?.let { append(it) }
+                            }
                         }
                     }
                 }.getOrNull()

@@ -20,6 +20,10 @@ public struct PhoneDiveAttributes: ActivityAttributes, Sendable {
         public var confirmQuestion: String?
         public var confirmYesLabel: String?
         public var confirmNoLabel: String?
+        /// When set during `.waitingConfirm`, the action auto-proceeds at this deadline unless cancelled.
+        public var confirmDeadline: Date?
+        /// Total cooldown seconds for the confirmation progress bar (e.g. 6.0).
+        public var confirmDuration: TimeInterval?
         public var micActive: Bool
         /// What the user said or typed for the current task.
         public var userText: String?
@@ -40,6 +44,8 @@ public struct PhoneDiveAttributes: ActivityAttributes, Sendable {
             confirmQuestion: String? = nil,
             confirmYesLabel: String? = nil,
             confirmNoLabel: String? = nil,
+            confirmDeadline: Date? = nil,
+            confirmDuration: TimeInterval? = nil,
             micActive: Bool = false,
             userText: String? = nil,
             stepText: String? = nil,
@@ -54,6 +60,8 @@ public struct PhoneDiveAttributes: ActivityAttributes, Sendable {
             self.confirmQuestion = confirmQuestion
             self.confirmYesLabel = confirmYesLabel
             self.confirmNoLabel = confirmNoLabel
+            self.confirmDeadline = confirmDeadline
+            self.confirmDuration = confirmDuration
             self.micActive = micActive
             self.userText = userText
             self.stepText = stepText
@@ -64,7 +72,7 @@ public struct PhoneDiveAttributes: ActivityAttributes, Sendable {
 
         enum CodingKeys: String, CodingKey {
             case phase, providerLabel, statusText, detailText, confirmQuestion, confirmYesLabel
-            case confirmNoLabel, micActive, userText, stepText, stepCount, phaseSince, appLanguage
+            case confirmNoLabel, confirmDeadline, confirmDuration, micActive, userText, stepText, stepCount, phaseSince, appLanguage
         }
 
         /// An older saved state has no language. It reads as English.
@@ -77,6 +85,8 @@ public struct PhoneDiveAttributes: ActivityAttributes, Sendable {
             confirmQuestion = try c.decodeIfPresent(String.self, forKey: .confirmQuestion)
             confirmYesLabel = try c.decodeIfPresent(String.self, forKey: .confirmYesLabel)
             confirmNoLabel = try c.decodeIfPresent(String.self, forKey: .confirmNoLabel)
+            confirmDeadline = try c.decodeIfPresent(Date.self, forKey: .confirmDeadline)
+            confirmDuration = try c.decodeIfPresent(TimeInterval.self, forKey: .confirmDuration)
             micActive = try c.decode(Bool.self, forKey: .micActive)
             userText = try c.decodeIfPresent(String.self, forKey: .userText)
             stepText = try c.decodeIfPresent(String.self, forKey: .stepText)

@@ -28,8 +28,9 @@ let package = Package(
                 "VisionEngine.swift", "VoiceIO.swift"
             ],
             sources: [
-                "Commands.swift", "Words.swift", "AppCatalog.swift", "ModelPrompts.swift",
-                "OpenRouter.swift", "Failover.swift", "LoopbackDiscovery.swift", "DiagnosticsReport.swift"
+                "Commands.swift", "Words.swift", "AppCatalog.swift", "ModelPrompts.swift", "ConversationMemory.swift",
+                "OpenRouter.swift", "Failover.swift", "LoopbackDiscovery.swift", "DiagnosticsReport.swift",
+                "UITree.swift"
             ]
         ),
         .testTarget(name: "CellUseTests", dependencies: ["CellUse"]),

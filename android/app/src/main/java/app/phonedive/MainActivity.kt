@@ -70,6 +70,8 @@ class MainActivity : Activity() {
     private lateinit var providerConfig: LinearLayout
     private lateinit var micBar: LinearLayout
     private lateinit var micHint: TextView
+    private lateinit var busyBar: LinearLayout
+    private lateinit var busyHint: TextView
     private lateinit var langBar: LinearLayout
     private lateinit var langHint: TextView
     private lateinit var pauseBar: LinearLayout
@@ -301,6 +303,11 @@ class MainActivity : Activity() {
         voiceCard.addView(micBar, lp(bottom = 6))
         micHint = mutedText("")
         voiceCard.addView(micHint, lp(bottom = 14))
+        voiceCard.addView(rowLabel(getString(R.string.busy_label)), lp(bottom = 6))
+        busyBar = segmentedContainer()
+        voiceCard.addView(busyBar, lp(bottom = 6))
+        busyHint = mutedText("")
+        voiceCard.addView(busyHint, lp(bottom = 14))
 
         voiceCard.addView(rowLabel(getString(R.string.label_voice_language)), lp(bottom = 6))
         langBar = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
@@ -1094,6 +1101,15 @@ class MainActivity : Activity() {
             "type" -> R.string.mic_hint_type
             else -> R.string.mic_hint_smart
         })
+
+        busyBar.removeAllViews()
+        listOf("steer" to getString(R.string.busy_steer), "queue" to getString(R.string.busy_queue)).forEach { (id, label) ->
+            busyBar.addView(segmentBtn(label, prefs.whileBusy == id) {
+                prefs.whileBusy = id
+                renderVoiceControls()
+            })
+        }
+        busyHint.text = getString(if (prefs.whileBusy == "queue") R.string.busy_queue_hint else R.string.busy_steer_hint)
 
         langBar.removeAllViews()
         val autoLabel = getString(R.string.lang_auto)

@@ -341,6 +341,7 @@ class AgentService : AccessibilityService(), Voice.Listener {
             intent.getStringExtra("live_model")?.let { prefs.geminiLiveModel = it }
             intent.getStringExtra("openai_realtime_model")?.let { prefs.openaiRealtimeModel = it }
             intent.getStringExtra("chatgpt_effort")?.let { prefs.setChatGptEffort(prefs.chatGptModel, it) }
+            intent.getStringExtra("while_busy")?.let { prefs.whileBusy = it }
             intent.getStringExtra("live_mic")?.let { prefs.liveMicSource = it }
             intent.getStringExtra("tts_mode")?.let { prefs.ttsMode = it }
             intent.getStringExtra("model")?.let {

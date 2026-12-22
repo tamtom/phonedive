@@ -56,6 +56,26 @@ data class Cmd(
 }
 
 object Grammar {
+    /**
+     * Splits a batch into commands at new lines, and at `|` or `;` outside quotes.
+     * Models often write `back | tap 951 525` on one line.
+     */
+    fun splitCommands(raw: String): List<String> {
+        val out = ArrayList<String>()
+        val current = StringBuilder()
+        var inQuote = false
+        fun flush() {
+            current.toString().trim().takeIf { it.isNotEmpty() }?.let { out += it }
+            current.setLength(0)
+        }
+        for (ch in raw) {
+            if (ch == '"' || ch == '“' || ch == '”') inQuote = !inQuote
+            if (!inQuote && (ch == '\n' || ch == '|' || ch == ';')) flush() else current.append(ch)
+        }
+        flush()
+        return out
+    }
+
     private val aliases = mapOf(
         "click" to "tap", "press" to "tap", "touch" to "tap", "select" to "tap",
         "longpress" to "long", "long_press" to "long", "hold" to "long",

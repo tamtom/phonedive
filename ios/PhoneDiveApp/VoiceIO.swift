@@ -138,6 +138,12 @@ final class SpeechTranscriber {
     private var lastSpeechAt = Date()
     private var waitingSince = Date()
     private var transcriptBuffer = ""
+    /// The newest interim text. It is the fallback when the final text does not arrive in time.
+    private var interimText = ""
+    /// Loud frames that arrive while the app waits for the final text of the sentence before.
+    private var loudFramesWhileFinalizing = 0
+    /// The user already speaks the next sentence, so capture it from the pre-roll.
+    private var carrySpeech = false
     private var recordedPCM = Data()
     private var finalized = false
     private var reconnectFailures = 0
@@ -228,6 +234,10 @@ final class SpeechTranscriber {
         finalized = false
         speechRunFrames = 0
         transcriptBuffer = ""
+        interimText = ""
+        carrySpeech = loudFramesWhileFinalizing >= 2
+        loudFramesWhileFinalizing = 0
+        if !carrySpeech, preRoll.count > 5 { preRoll.removeFirst(preRoll.count - 5) }
         recordedPCM.removeAll(keepingCapacity: true)
         lastSpeechAt = Date()
         waitingSince = Date()
@@ -265,10 +275,17 @@ final class SpeechTranscriber {
                 self.restartMicEngineForGemini()
                 return
             }
-            if self.paused || self.finalized { return }
+            if self.paused { return }
 
             let now = Date()
             let startThreshold = max(0.014, self.noiseFloor * 2.6)
+            if self.finalized {
+                // Keep the sound: the user can start the next sentence before the final text arrives.
+                self.preRoll.append(pcmData)
+                if self.preRoll.count > 30 { self.preRoll.removeFirst() }
+                if rms >= startThreshold { self.loudFramesWhileFinalizing += 1 }
+                return
+            }
             let keepThreshold = max(0.010, self.noiseFloor * 1.9)
 
             if !self.heardSpeech {
@@ -284,7 +301,8 @@ final class SpeechTranscriber {
                 } else {
                     self.speechRunFrames = 0
                 }
-                if self.speechRunFrames >= 2 {
+                if self.speechRunFrames >= 2 || self.carrySpeech {
+                    self.carrySpeech = false
                     self.heardSpeech = true
                     self.lastSpeechAt = now
                     self.idleTimerTask?.cancel(); self.idleTimerTask = nil
@@ -322,7 +340,12 @@ final class SpeechTranscriber {
                 self.finalizeTimerTask?.cancel()
                 self.finalizeTimerTask = Task { @MainActor [weak self] in
                     try? await Task.sleep(for: .milliseconds(900))
-                    guard let self, self.listening, self.finalized else { return }
+                    guard let self, !Task.isCancelled, self.listening, self.finalized else { return }
+                    if self.transcriptBuffer.isEmpty {
+                        // The final text is late. A request that waits is better than a request that is lost.
+                        try? await Task.sleep(for: .milliseconds(1600))
+                        guard !Task.isCancelled, self.listening, self.finalized else { return }
+                    }
                     self.completeGeminiUtterance()
                 }
             }
@@ -414,21 +437,58 @@ final class SpeechTranscriber {
         ws.send(.string(str)) { _ in }
     }
 
+    nonisolated private static let noiseLabels: Set<String> = [
+        "small noise", "noise", "background noise", "static", "silence", "inaudible", "unintelligible",
+        "music", "applause", "cough", "coughing", "sigh", "breathing", "laughter", "clicking"
+    ]
+
+    /// Drops non-speech Gemini STT sound descriptions (e.g. "[music]", "(background noise)", "small noise").
+    nonisolated static func cleanSttNoiseLabel(_ raw: String) -> String {
+        let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty else { return "" }
+        if (t.hasPrefix("[") && t.hasSuffix("]")) || (t.hasPrefix("(") && t.hasSuffix(")")) {
+            let inner = String(t.dropFirst().dropLast()).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if noiseLabels.contains(inner) || inner.contains("noise") || inner.contains("music") || inner.contains("silence") {
+                return ""
+            }
+        }
+        let lower = t.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ".!?"))
+        if noiseLabels.contains(lower) { return "" }
+        return t
+    }
+
     private func completeGeminiUtterance() {
         finalizeTimerTask?.cancel()
         finalizeTimerTask = nil
-        let finalText = transcriptBuffer.trimmingCharacters(in: .whitespacesAndNewlines)
+        let final = transcriptBuffer.trimmingCharacters(in: .whitespacesAndNewlines)
+        let finalText = Self.cleanSttNoiseLabel(final.isEmpty ? interimText : final)
+        DiagnosticsLog.shared.write("stt final: \"\(finalText)\"\(final.isEmpty ? " (no final text, interim used)" : "")")
+        if finalText.isEmpty {
+            // Don't prematurely shut off the mic on a brief background noise/click while follow-up time remains.
+            if continuousMode {
+                resetUtteranceState()
+                return
+            }
+            if let window = followUpWindowSec, Date().timeIntervalSince(waitingSince) < Double(window) {
+                heardSpeech = false
+                finalized = false
+                speechRunFrames = 0
+                transcriptBuffer = ""
+                recordedPCM.removeAll(keepingCapacity: true)
+                armIdleSleepTimerIfNeeded()
+                return
+            }
+            stop()
+            onAutoSleep?()
+            return
+        }
         if continuousMode {
             // Keep AVAudioEngine & WebSocket warm for zero-gap next utterance!
             resetUtteranceState()
         } else {
             stop()
         }
-        if !finalText.isEmpty {
-            onFinal?(finalText)
-        } else if !continuousMode {
-            onAutoSleep?()
-        }
+        onFinal?(finalText)
     }
 
     private func handleGeminiMessage(_ raw: String, sock: Int) {
@@ -447,7 +507,8 @@ final class SpeechTranscriber {
         guard let sc = obj["serverContent"] as? [String: Any] else { return }
         if let interim = sc["interimInputTranscription"] as? [String: Any],
            let text = interim["text"] as? String, !text.isEmpty {
-            onPartial?(text.trimmingCharacters(in: .whitespacesAndNewlines))
+            interimText = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            onPartial?(interimText)
         }
         if let input = sc["inputTranscription"] as? [String: Any],
            let text = input["text"] as? String, !text.isEmpty {
@@ -594,7 +655,9 @@ final class SpeechTranscriber {
         }
     }
 
+    /// Saves the last voice clips for tests. A public build never saves the voice of the user.
     private func saveDebugWav(_ pcm: Data) {
+        #if DEBUG
         guard !pcm.isEmpty else { return }
         let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("stt")
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -620,6 +683,7 @@ final class SpeechTranscriber {
             .sorted(by: { $0.lastPathComponent > $1.lastPathComponent }), files.count > 10 {
             for old in files.dropFirst(10) { try? FileManager.default.removeItem(at: old) }
         }
+        #endif
     }
 }
 

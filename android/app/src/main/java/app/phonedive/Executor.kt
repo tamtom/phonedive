@@ -536,13 +536,14 @@ class Executor(private val svc: AgentService) {
             return Outcome(false, "no installed app matched \"$name\".$hint")
         }
         if (!svc.apps.launch(component)) return Outcome(false, "could not open \"$name\"")
-        if (thenTapLabel.isNullOrBlank()) return Outcome(true, "opened ${component.packageName}")
-
-        // Wait for the target package to come to the front & settle, then tap the requested tab/control.
-        val until = SystemClock.uptimeMillis() + 2600
+        // Wait briefly for the launched app window to actually move to the foreground so the model sees it immediately.
+        val until = SystemClock.uptimeMillis() + if (thenTapLabel.isNullOrBlank()) 1600 else 2600
         while (svc.rootInActiveWindow?.packageName?.toString() != component.packageName && SystemClock.uptimeMillis() < until) {
             delay(50)
         }
+        if (thenTapLabel.isNullOrBlank()) return Outcome(true, "opened ${component.packageName}")
+
+        // Wait for the target package to settle, then tap the requested tab/control.
         svc.awaitIdle(quietMs = 200, maxMs = 1200)
         val fresh = svc.screen.tree()
         val match = fresh.findByLabel(thenTapLabel)

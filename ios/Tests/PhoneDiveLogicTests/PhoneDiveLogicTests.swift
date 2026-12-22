@@ -208,13 +208,13 @@ struct ModelPromptsTests {
 
     @Test("AdaptiveThinking keeps routine turns fast and escalates stuck, sparse, failed, or deep turns")
     func adaptiveThinkingPolicy() {
-        // Routine turn: off for ~300ms TTFT
+        // Routine turns 1..7: off for ~300ms TTFT
         #expect(!AdaptiveThinking.shouldThink(mode: "auto", turnNumber: 1, stuckCount: 0, elementCount: 14, lastLog: nil))
-        #expect(!AdaptiveThinking.shouldThink(mode: "auto", turnNumber: 3, stuckCount: 0, elementCount: 8, lastLog: "open \"Almosafer\" -> opened"))
+        #expect(!AdaptiveThinking.shouldThink(mode: "auto", turnNumber: 4, stuckCount: 0, elementCount: 8, lastLog: "open \"Almosafer\" -> opened"))
 
         // Escalations in auto mode
         #expect(AdaptiveThinking.shouldThink(mode: "auto", turnNumber: 2, stuckCount: 1, elementCount: 12, lastLog: nil))
-        #expect(AdaptiveThinking.shouldThink(mode: "auto", turnNumber: 4, stuckCount: 0, elementCount: 12, lastLog: nil))
+        #expect(AdaptiveThinking.shouldThink(mode: "auto", turnNumber: 8, stuckCount: 0, elementCount: 12, lastLog: nil))
         #expect(AdaptiveThinking.shouldThink(mode: "auto", turnNumber: 1, stuckCount: 0, elementCount: 3, lastLog: nil))
         #expect(AdaptiveThinking.shouldThink(mode: "auto", turnNumber: 2, stuckCount: 0, elementCount: 12, lastLog: "tap #5 -> element #5 not found"))
 
@@ -554,5 +554,231 @@ struct LoopbackAndFaultTests {
         #expect(report.contains("PD-32"))
         #expect(report.contains("58104 (moved)"))
         #expect(report.contains("Developer Mode: on"))
+    }
+}
+
+@Suite("Conversation memory")
+struct ConversationMemoryTests {
+    private let now = Date(timeIntervalSince1970: 1_000_000)
+
+    private func turn(_ i: Int, text: String = "", at: Date) -> ConversationTurn {
+        ConversationTurn(userText: "request \(i)\(text)", appHint: "App", summary: "open \"App\"", agentMessage: "Done", at: at)
+    }
+
+    @Test("Keeps the last 12 turns, oldest first")
+    func keepsTwelve() {
+        var m = ConversationMemory()
+        for i in 1...20 { m.record(turn(i, at: now.addingTimeInterval(Double(i)))) }
+        let block = m.promptBlock(now: now.addingTimeInterval(30))
+        #expect(m.turns.count == 12)
+        #expect(!block.contains("request 8\""))
+        #expect(block.range(of: "request 9\"")!.lowerBound < block.range(of: "request 20\"")!.lowerBound)
+    }
+
+    @Test("Long turns stay under the size limit and the newest one stays")
+    func respectsSize() {
+        var m = ConversationMemory()
+        for i in 1...12 {
+            m.record(ConversationTurn(userText: "\(i) " + String(repeating: "u", count: 900), appHint: "App",
+                                      summary: String(repeating: "a", count: 900), agentMessage: String(repeating: "s", count: 900),
+                                      at: now.addingTimeInterval(Double(i))))
+        }
+        let block = m.promptBlock(now: now.addingTimeInterval(30))
+        #expect(block.count < ConversationMemory.maxChars + 200)
+        #expect(block.contains("\"12 u"))
+    }
+
+    @Test("Old turns are not used")
+    func dropsOld() {
+        var m = ConversationMemory()
+        m.record(turn(1, at: now))
+        #expect(m.promptBlock(now: now.addingTimeInterval(ConversationMemory.maxAge + 1)).isEmpty)
+    }
+
+    @Test("A Live turn grows in place, and a confirm answer stays in its turn")
+    func liveTurn() {
+        var m = ConversationMemory()
+        var r = LiveTurnRecorder()
+        r.begin(now: now)
+        r.heard("install the coffee app")
+        #expect(r.turn(appHint: "") == nil)
+        r.did("open \"App Store\"\ntap \"Search\"")
+        m.record(r.turn(appHint: "App Store")!)
+        r.begin(confirmAnswer: true, now: now.addingTimeInterval(5))
+        r.heard("yes")
+        r.did("tap \"Get\"")
+        m.record(r.turn(appHint: "App Store")!)
+        #expect(m.turns.count == 1)
+        #expect(m.turns[0].userText == "install the coffee app")
+        #expect(m.turns[0].summary == "open \"App Store\"; tap \"Search\"; tap \"Get\"")
+        r.begin(now: now.addingTimeInterval(9))
+        r.heard("open it")
+        r.did("tap \"Open\"")
+        m.record(r.turn(appHint: "")!)
+        #expect(m.turns.count == 2)
+    }
+}
+
+@Suite("Requests during a task")
+struct BusyRequestTests {
+    @Test("The words of the user win over the setting")
+    func routes() {
+        #expect(BusyRequest.route("make it blue", queueByDefault: false) == BusyRequest(queue: false, text: "make it blue"))
+        #expect(BusyRequest.route("make it blue", queueByDefault: true) == BusyRequest(queue: true, text: "make it blue"))
+        #expect(BusyRequest.route("After that, open YouTube", queueByDefault: false) == BusyRequest(queue: true, text: "open YouTube"))
+        #expect(BusyRequest.route("and then open WhatsApp", queueByDefault: false) == BusyRequest(queue: true, text: "open WhatsApp"))
+        #expect(BusyRequest.route("open YouTube when you're done", queueByDefault: false) == BusyRequest(queue: true, text: "open YouTube"))
+        #expect(BusyRequest.route("No, I mean the second one", queueByDefault: true) == BusyRequest(queue: false, text: "No, I mean the second one"))
+        #expect(BusyRequest.route("بعدين افتح يوتيوب", queueByDefault: false) == BusyRequest(queue: true, text: "افتح يوتيوب"))
+        #expect(BusyRequest.route("افتح يوتيوب لما تخلص", queueByDefault: false) == BusyRequest(queue: true, text: "افتح يوتيوب"))
+        #expect(BusyRequest.route("لا، التاني", queueByDefault: true) == BusyRequest(queue: false, text: "لا، التاني"))
+        #expect(BusyRequest.route("then", queueByDefault: false) == BusyRequest(queue: false, text: "then"))
+        #expect(BusyRequest.route("notes app", queueByDefault: true) == BusyRequest(queue: true, text: "notes app"))
+    }
+}
+
+@Suite("Native iOS UI Tree & OCR Hybrid Fusion")
+struct UITreeTests {
+    @Test("Decodes Rust remoteAXService JSON snapshot with roles, values, flags, and keyboard state")
+    func decodesSnapshotJSON() {
+        let json = """
+        {
+          "seq": 4,
+          "arrivedMs": 8250,
+          "width": 430.0,
+          "height": 932.0,
+          "frontApp": "Settings",
+          "keyboard": false,
+          "elements": [
+            {
+              "role": "button",
+              "label": "Back",
+              "x": 16.0, "y": 62.0, "w": 44.0, "h": 44.0,
+              "clickable": true, "editable": false, "enabled": true, "selected": false, "focused": false,
+              "flags": ["back"]
+            },
+            {
+              "role": "search_field",
+              "label": "Search",
+              "value": "Wi-Fi",
+              "x": 20.0, "y": 120.0, "w": 390.0, "h": 36.0,
+              "clickable": true, "editable": true, "enabled": true, "selected": false, "focused": true,
+              "flags": ["editable", "focused"]
+            },
+            {
+              "role": "switch",
+              "label": "Airplane Mode",
+              "value": "0",
+              "identifier": "AIRPLANE_SWITCH",
+              "x": 20.0, "y": 480.0, "w": 390.0, "h": 48.0,
+              "clickable": true, "editable": false, "enabled": true, "selected": false, "focused": false,
+              "flags": ["toggle"]
+            }
+          ]
+        }
+        """
+        let snap = UITreeSnapshot.decode(json: json)
+        #expect(snap != nil)
+        #expect(snap?.seq == 4)
+        #expect(snap?.frontApp == "Settings")
+        #expect(snap?.elements.count == 3)
+        #expect(snap?.elements[1].role == "search_field")
+        #expect(snap?.elements[1].focused == true)
+        #expect(snap?.elements[2].identifier == "AIRPLANE_SWITCH")
+    }
+
+    @Test("Merges native AX UI tree with non-overlapping OCR gap-fill and rejects cross-orientation stale trees")
+    func mergesAXWithOCRGapFill() {
+        let snap = UITreeSnapshot(
+            seq: 2,
+            arrivedMs: 5000,
+            width: 400,
+            height: 800,
+            frontApp: "Settings",
+            keyboard: false,
+            elements: [
+                UITreeNode(role: "button", label: "Back", x: 10, y: 50, w: 40, h: 40, clickable: true, flags: ["back"]),
+                UITreeNode(role: "switch", label: "Airplane Mode", value: "0", x: 20, y: 400, w: 360, h: 48, clickable: true, flags: ["toggle"])
+            ]
+        )
+        let dupOCR = ScreenElement(
+            id: 1, label: "Airplane Mode", gridX: 500, gridY: 530,
+            box: CGRect(x: 0.1, y: 0.51, width: 0.4, height: 0.04), role: "text", source: .ocr
+        )
+        let canvasOCR = ScreenElement(
+            id: 2, label: "Map Pin Cafe", gridX: 500, gridY: 850,
+            box: CGRect(x: 0.35, y: 0.83, width: 0.3, height: 0.04), role: "text", source: .ocr
+        )
+
+        let merged = UITreeFusion.merge(
+            snapshot: snap,
+            ocrElements: [dupOCR, canvasOCR],
+            imageWidth: 1200,
+            imageHeight: 2400
+        )
+        #expect(merged.usedNativeTree == true)
+        #expect(merged.appHint == "Settings")
+        #expect(merged.elements.count == 3)
+        #expect(merged.elements[0].id == 1)
+        #expect(merged.elements[0].role == "button")
+        #expect(merged.elements[0].label == "Back")
+        #expect(merged.elements[0].gridX == 75)
+        #expect(merged.elements[0].gridY == 88)
+        #expect(merged.elements[1].role == "switch")
+        #expect(merged.elements[1].value == "0")
+        #expect(merged.elements[2].label == "Map Pin Cafe")
+        #expect(merged.elements[2].source == .ocr)
+
+        let obs = ScreenObservation(
+            width: 1200, height: 2400, appHint: "Settings",
+            elements: merged.elements, fingerprint: 1,
+            imageBase64: nil, somAnnotated: false, hasNativeUITree: true, keyboard: false
+        )
+        let table = obs.describe()
+        #expect(table.contains("#1 button \"Back\" (75,88) [back]"))
+        #expect(table.contains("#2 switch \"Airplane Mode\" = \"0\" (500,530) [toggle]"))
+        #expect(table.contains("#3 text \"Map Pin Cafe\" (500,850) [ocr]"))
+
+        // Cross-orientation safety: portrait AX tree (400x800) must NOT overlay a landscape image (2400x1200).
+        let mismatch = UITreeFusion.merge(
+            snapshot: snap,
+            ocrElements: [canvasOCR],
+            imageWidth: 2400,
+            imageHeight: 1200
+        )
+        #expect(mismatch.usedNativeTree == false)
+        #expect(mismatch.elements.count == 1)
+        #expect(mismatch.elements[0].label == "Map Pin Cafe")
+    }
+
+    @Test("ScreenObservation.diff detects switch toggles, field edits, keyboard changes, and app transitions")
+    func diffsNativeUITreeChanges() {
+        let before = ScreenObservation(
+            width: 1200, height: 2400, appHint: "Settings",
+            elements: [
+                ScreenElement(id: 1, label: "Airplane Mode", gridX: 500, gridY: 500,
+                              box: CGRect(x: 0.05, y: 0.48, width: 0.9, height: 0.05),
+                              role: "switch", value: "0", clickable: true, flags: ["toggle"], source: .axTree)
+            ],
+            fingerprint: 11, imageBase64: nil, somAnnotated: false, hasNativeUITree: true, keyboard: false
+        )
+        let afterToggle = ScreenObservation(
+            width: 1200, height: 2400, appHint: "Settings",
+            elements: [
+                ScreenElement(id: 1, label: "Airplane Mode", gridX: 500, gridY: 500,
+                              box: CGRect(x: 0.05, y: 0.48, width: 0.9, height: 0.05),
+                              role: "switch", value: "1", clickable: true, flags: ["toggle"], source: .axTree)
+            ],
+            fingerprint: 22, imageBase64: nil, somAnnotated: false, hasNativeUITree: true, keyboard: true
+        )
+        let d1 = ScreenObservation.diff(before, afterToggle)
+        #expect(d1.contains("keyboard opened"))
+        #expect(d1.contains("switch \"Airplane Mode\"=\"1\""))
+
+        let afterApp = ScreenObservation(
+            width: 1200, height: 2400, appHint: "Calculator",
+            elements: [], fingerprint: 33, imageBase64: nil, somAnnotated: false, hasNativeUITree: true, keyboard: false
+        )
+        #expect(ScreenObservation.diff(before, afterApp).contains("app -> Calculator"))
     }
 }

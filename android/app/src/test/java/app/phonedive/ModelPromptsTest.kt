@@ -109,13 +109,13 @@ class ModelPromptsTest {
 
     @Test
     fun adaptiveThinkingKeepsRoutineTurnsFastAndEscalatesTrickyTurns() {
-        // Routine turn: off for fast TTFT
+        // Routine turns 1..7: off for fast TTFT
         assertFalse(AdaptiveThinking.shouldThink("auto", turnNumber = 1, stuckCount = 0, elementCount = 14, lastLog = null))
-        assertFalse(AdaptiveThinking.shouldThink("auto", turnNumber = 3, stuckCount = 0, elementCount = 8, lastLog = """open "Almosafer" -> opened"""))
+        assertFalse(AdaptiveThinking.shouldThink("auto", turnNumber = 4, stuckCount = 0, elementCount = 8, lastLog = """open "Almosafer" -> opened"""))
 
         // Escalations in auto mode
         assertTrue(AdaptiveThinking.shouldThink("auto", turnNumber = 2, stuckCount = 1, elementCount = 12, lastLog = null))
-        assertTrue(AdaptiveThinking.shouldThink("auto", turnNumber = 4, stuckCount = 0, elementCount = 12, lastLog = null))
+        assertTrue(AdaptiveThinking.shouldThink("auto", turnNumber = 8, stuckCount = 0, elementCount = 12, lastLog = null))
         assertTrue(AdaptiveThinking.shouldThink("auto", turnNumber = 1, stuckCount = 0, elementCount = 3, lastLog = null))
         assertTrue(AdaptiveThinking.shouldThink("auto", turnNumber = 2, stuckCount = 0, elementCount = 12, lastLog = "tap #5 -> element #5 not found"))
 

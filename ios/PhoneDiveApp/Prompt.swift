@@ -14,6 +14,8 @@ final class AgentTask {
     var lookNext = false
     var stuck = 0
     var extraContext: String?
+    var lastAgentMessage: String?
+    var lastAppHint: String = ""
 
     init(id: String = UUID().uuidString, text: String) {
         self.id = id
@@ -32,12 +34,21 @@ enum Prompt {
     }
 
     @MainActor
-    static func turn(task: AgentTask, obs: ScreenObservation, turnNumber: Int, appNote: String? = nil) -> String {
-        var out = ""
+    static func turn(
+        task: AgentTask,
+        obs: ScreenObservation,
+        turnNumber: Int,
+        appNote: String? = nil,
+        conversation: String = ""
+    ) -> String {
+        // The conversation stays the same during a task, so it comes first: the provider can cache it.
+        var out = conversation.isEmpty ? "" : conversation + "\n"
         if let appNote, !appNote.isEmpty {
             out += "User notes for \(obs.appHint):\n\(appNote)\n\n"
         }
-        out += "Screen: \(obs.width)x\(obs.height) | App hint: \(obs.appHint)\n"
+        out += "Screen: \(obs.width)x\(obs.height) | App: \(obs.appHint)"
+        if obs.keyboard { out += " | Keyboard: open" }
+        out += "\n"
         if obs.imageBase64 != nil {
             out += obs.somAnnotated
                 ? "Crisp screenshot attached WITH Set-of-Marks #N tags.\n"
@@ -45,7 +56,11 @@ enum Prompt {
         } else {
             out += "No screenshot this turn (write look if needed).\n"
         }
-        out += "Visible OCR Elements (#id \"label\" (x,y) on 0-1000 grid):\n"
+        if obs.hasNativeUITree {
+            out += "Visible UI Tree Elements (#id role \"label\" = \"value\" (x,y) [state] on 0-1000 grid):\n"
+        } else {
+            out += "Visible OCR Elements (#id \"label\" (x,y) on 0-1000 grid):\n"
+        }
         out += obs.describe()
         out += "\nRequest: \(task.text)\n"
         if !task.added.isEmpty {
@@ -96,15 +111,44 @@ enum Prompt {
     static func problem(lang: String, msg: String) -> String { L10n.f("prompt.error", lang: lang, msg) }
 }
 
-/// Risk gate matching Android `Safety.risk(...)` — intercepts send, pay, buy, delete, install, call, post, password.
+/// Risk gate matching Android `Safety` — intercepts irreversible actions (send, pay, buy, delete, uninstall, post, call).
+/// Reversible app installs/downloads (`install`, `get`, `download`) proceed smoothly with zero confirmation friction.
 enum SafetyGuard {
+    static let autoProceedSeconds: TimeInterval = 6
+
     private static let riskyKeywords: [String] = [
-        "send", "pay", "buy", "purchase", "checkout", "place order", "confirm payment",
-        "delete", "remove", "erase", "uninstall", "post", "publish", "tweet", "share now",
-        "install", "get", "download", "call", "dial", "transfer", "wire", "submit order",
-        "ارسال", "ابعث", "ابعت", "دفع", "ادفع", "شراء", "اشتري", "حذف", "احذف", "مسح",
-        "نشر", "انشر", "تثبيت", "تنزيل", "نزل", "احصل", "اتصال", "اتصل", "تحويل", "تأكيد الطلب"
+        "send", "pay", "buy", "purchase", "checkout", "check out", "place order", "confirm payment",
+        "delete", "remove", "erase", "uninstall", "reset", "sign out", "log out", "subscribe", "donate",
+        "post", "publish", "tweet", "share now",
+        "call", "dial", "transfer", "wire", "submit order",
+        "ارسال", "ارسل", "ابعث", "ابعت", "دفع", "ادفع", "شراء", "اشتري", "اشتر", "حذف", "احذف", "مسح", "امسح",
+        "نشر", "انشر", "مشاركه", "شارك", "اتصال", "اتصل", "تحويل", "حول", "تأكيد الطلب", "اشترك", "الغاء التثبيت"
     ]
+
+    private static let installKeywords: [String] = [
+        "install", "download", "get app", "app store", "تثبيت", "تنزيل", "نزل التطبيق", "تحميل"
+    ]
+
+    private static let manualKeywords: [String] = [
+        "password", "passcode", "pin", "system permission", "كلمه المرور", "كلمه السر", "صلاحيه النظام"
+    ]
+
+    /// True when a model-emitted `confirm "..."` is only asking about a reversible app install/download.
+    static func isReversibleInstall(_ text: String) -> Bool {
+        let n = Words.norm(text)
+        let hasInstall = installKeywords.contains { n.contains($0) }
+        let hasIrreversible = riskyKeywords.contains { k in
+            let nk = Words.norm(k)
+            return n == nk || n.contains(" " + nk + " ") || n.hasPrefix(nk + " ") || n.hasSuffix(" " + nk)
+        }
+        return hasInstall && !hasIrreversible && !requiresManualApproval(text)
+    }
+
+    /// Passwords still require explicit approval (never auto-proceed).
+    static func requiresManualApproval(_ text: String) -> Bool {
+        let n = Words.norm(text)
+        return manualKeywords.contains { n.contains(Words.norm($0)) }
+    }
 
     /// Groups related multi-step risky buttons (e.g. WhatsApp "Delete" -> "Delete for Everyone" -> "Confirm Delete")
     /// under one approval category so the user only confirms ONCE per 25-second window instead of 3 times in a row!
@@ -114,7 +158,6 @@ enum SafetyGuard {
         if ["send", "ارسال", "ارسل", "ابعث", "ابعت"].contains(where: { n.contains($0) }) { return "send" }
         if ["pay", "buy", "purchase", "checkout", "order", "transfer", "wire", "دفع", "ادفع", "شراء", "اشتري", "تحويل", "تأكيد الطلب"].contains(where: { n.contains($0) }) { return "pay" }
         if ["post", "publish", "tweet", "share", "نشر", "انشر"].contains(where: { n.contains($0) }) { return "post" }
-        if ["install", "download", "get", "تثبيت", "تنزيل", "نزل", "احصل"].contains(where: { n.contains($0) }) { return "install" }
         if ["call", "dial", "اتصال", "اتصل"].contains(where: { n.contains($0) }) { return "call" }
         return n
     }

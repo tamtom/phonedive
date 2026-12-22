@@ -249,6 +249,9 @@
     <string name="overlay_chip_type">كتابة</string>
     <string name="hint_type_command">اكتب أمراً…</string>
     <string name="confirm_say_yes_no">قل «نعم» أو «لا»</string>
+    <string name="confirm_countdown_fmt">المتابعة خلال %1$d ث — اضغط إلغاء أو قل «لا» للإيقاف</string>
+    <string name="confirm_proceed_now">متابعة الآن</string>
+    <string name="confirm_cue_countdown_fmt">%1$s. المتابعة خلال %2$d ثوانٍ، قل إلغاء للإيقاف.</string>
 
     <!-- Prompts, Confirmations & Runtime Alerts -->
     <string name="prompt_yes">نعم</string>
@@ -321,4 +324,11 @@
     <string name="local_time_fmt">الساعة الآن %1$s</string>
     <string name="local_world_time_fmt">الوقت في %1$s: %2$s</string>
     <string name="text_action_explain_fmt">اشرح أو لخّص هذا النص باختصار: %1$s</string>
+    <string name="busy_label">عندما تتكلم أثناء تنفيذ مهمة</string>
+    <string name="busy_steer">توجيه</string>
+    <string name="busy_queue">انتظار الدور</string>
+    <string name="busy_steer_hint">كلامك الجديد يعدّل المهمة الحالية. قل «بعدين …» لتنفيذ شيء بعدها. نماذج الصوت المباشر تقرر بنفسها.</string>
+    <string name="busy_queue_hint">الطلبات الجديدة تنتظر حتى تنتهي المهمة الحالية. قل «لا، …» لتعديل المهمة الحالية. نماذج الصوت المباشر تقرر بنفسها.</string>
+    <string name="busy_queued">التالي (%1$d): %2$s</string>
+    <string name="busy_cleared">توقفت المهمة، وأُفرغت قائمة الانتظار.</string>
 </resources>

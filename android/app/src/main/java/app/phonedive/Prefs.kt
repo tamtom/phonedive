@@ -51,10 +51,10 @@ class Prefs(context: Context) {
     var geminiFlashModel: String get() = str("gemini_flash_model", "gemini-3.8-flash"); set(v) = put("gemini_flash_model", v)
     var geminiTtsModel: String get() = str("gemini_tts_model", "gemini-3.8-flash-tts"); set(v) = put("gemini_tts_model", v)
     var geminiVoice: String get() = str("gemini_voice", "Kore"); set(v) = put("gemini_voice", v)
-    /** Microphone for Gemini Live: "comm" (echo cancellation) | "mic" (full level; muted while the model speaks). */
     /** Gemini Live: true = no speech after a phone action (speak only for a question). */
     var quietAfterActions: Boolean get() = bool("quiet_after_actions", true); set(v) = put("quiet_after_actions", v)
-    var liveMicSource: String get() = str("live_mic_source", "comm"); set(v) = put("live_mic_source", v)
+    /** Microphone for Live mode: "mic" (default — clean full-gain wideband mic, muted while model speaks) | "comm" (VoIP AEC). */
+    var liveMicSource: String get() = str("live_mic_source", "mic"); set(v) = put("live_mic_source", v)
     var chatGptModel: String get() = str("chatgpt_model", ChatGptAuth.DEFAULT_MODEL); set(v) = put("chatgpt_model", v)
     /** The model list from the last sign-in or refresh, as JSON (see ChatGptModelInfo). */
     var chatGptModelsJson: String get() = str("chatgpt_models_json", ""); set(v) = put("chatgpt_models_json", v)
@@ -84,6 +84,8 @@ class Prefs(context: Context) {
     val openrouterModels: List<OpenRouterModelInfo>
         get() = OpenRouterModelInfo.listFromJson(openrouterModelsJson).ifEmpty { OpenRouterCatalog.curated }
     /** Adaptive reasoning mode for turn-based planners (OpenRouter, DeepSeek, Gemini Flash, ChatGPT): "auto" | "off" | "low". */
+    /** What a new request does while a task runs: "steer" (change the task) or "queue" (wait for its end). */
+    var whileBusy: String get() = str("while_busy", "steer"); set(v) = put("while_busy", v)
     var thinkingMode: String get() = str("thinking_mode", "auto"); set(v) = put("thinking_mode", v)
     var claudeModel: String get() = str("claude_model", "sonnet"); set(v) = put("claude_model", v)
     var claudeEffort: String get() = str("claude_effort", "low"); set(v) = put("claude_effort", v)
@@ -96,11 +98,11 @@ class Prefs(context: Context) {
         set(v) = put("app_language", Strings.normalize(v))
 
     // ---- Speaking & Voice UX ----
-    // "smart" (Tap/Hold PTT + 8s follow-up, mic OFF at rest) | "live" (Skydive Hands-Free) | "type" (Silent)
+    // "live" (default — Skydive Hands-Free across all providers) | "smart" (Tap/Hold PTT + follow-up) | "wake" | "type"
     var micMode: String
-        get() = sp.getString("mic_mode", null) ?: if (provider == "gemini_live" || provider == "openai_realtime") "live" else "smart"
+        get() = sp.getString("mic_mode", null) ?: "live"
         set(v) = put("mic_mode", v)
-    var followUpSeconds: Int get() = int("follow_up_sec", 8); set(v) = put("follow_up_sec", v.coerceIn(0, 30))
+    var followUpSeconds: Int get() = int("follow_up_sec", 20); set(v) = put("follow_up_sec", v.coerceIn(0, 60))
     var volumePtt: Boolean get() = bool("volume_ptt", true); set(v) = put("volume_ptt", v)
     var languages: String get() = str("languages", "en-US,ar-JO"); set(v) = put("languages", v)
     /** Strict spoken/audio-input & reply language mode: "en" (default), "auto", or any preset/custom BCP-47 code. */

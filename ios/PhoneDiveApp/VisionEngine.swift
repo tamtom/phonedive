@@ -3,61 +3,11 @@ import Foundation
 import UIKit
 import Vision
 
-struct ScreenElement: Sendable {
-    let id: Int
-    let label: String
-    /// Normalized 0–1000 center coordinates (top-left origin, matching Android PhoneDive grid).
-    let gridX: Int
-    let gridY: Int
-    let box: CGRect // Normalized 0..1 top-left origin
-}
-
-struct ScreenObservation: Sendable {
-    let width: Int
-    let height: Int
-    let appHint: String
-    let elements: [ScreenElement]
-    let fingerprint: Int
-    let imageBase64: String?
-    let somAnnotated: Bool
-
-    func element(_ id: Int) -> ScreenElement? {
-        elements.first { $0.id == id }
-    }
-
-    func nearestElement(gridX: Int, gridY: Int, maxDist: Int = 75) -> ScreenElement? {
-        elements.min(by: {
-            hypot(Double($0.gridX - gridX), Double($0.gridY - gridY)) <
-            hypot(Double($1.gridX - gridX), Double($1.gridY - gridY))
-        }).flatMap { el in
-            hypot(Double(el.gridX - gridX), Double(el.gridY - gridY)) <= Double(maxDist) ? el : nil
-        }
-    }
-
-    func describe(limit: Int = 65) -> String {
-        guard !elements.isEmpty else { return "(no readable text elements — rely on attached screenshot)" }
-        return elements.prefix(limit).map { el in
-            "#\(el.id) \"\(el.label)\" (\(el.gridX),\(el.gridY))"
-        }.joined(separator: "\n")
-    }
-
-    static func diff(_ before: ScreenObservation, _ after: ScreenObservation) -> String {
-        if before.fingerprint == after.fingerprint { return "no visible text change" }
-        let oldSet = Set(before.elements.map(\.label))
-        let newSet = Set(after.elements.map(\.label))
-        let added = newSet.subtracting(oldSet).prefix(6)
-        let removed = oldSet.subtracting(newSet).prefix(4)
-        var parts: [String] = []
-        if !added.isEmpty { parts.append("appeared: " + added.joined(separator: ", ")) }
-        if !removed.isEmpty { parts.append("gone: " + removed.joined(separator: ", ")) }
-        return parts.isEmpty ? "screen updated" : parts.joined(separator: " | ")
-    }
-}
-
-/// On-device Apple Vision OCR (Arabic + English) + Set-of-Marks (#N) renderer + JPEG encoder.
+/// On-device Apple Vision OCR (Arabic + English) + Native iOS Accessibility UI Tree fusion
+/// + Set-of-Marks (#N) renderer + JPEG encoder.
 enum VisionEngine {
     /// Fraction of viewport height at the top occupied by the Dynamic Island / status bar.
-    /// Masked to solid black in encoded frames and dropped before numbering OCR elements
+    /// Masked to solid black in encoded frames and dropped before numbering elements
     /// so the agent never self-observes its own Live Activity text and IDs always start at #1.
     static let topMaskFraction: CGFloat = 0.062
 
@@ -70,28 +20,39 @@ enum VisionEngine {
     static func analyze(
         cgImage: CGImage,
         appHint: String = "iPhone",
+        uiTree: UITreeSnapshot? = nil,
         includeImage: Bool = true,
         maxDim: CGFloat = 960,
         quality: CGFloat = 0.78,
         annotateSoM: Bool = true
     ) async -> ScreenObservation {
         await Task.detached(priority: .userInitiated) {
-            let elements = recognizeElements(in: cgImage)
-            var hasher = Hasher()
-            hasher.combine(cgImage.width)
-            hasher.combine(cgImage.height)
-            for el in elements.prefix(40) {
-                hasher.combine(el.label)
-                hasher.combine(el.gridX / 20)
-                hasher.combine(el.gridY / 20)
-            }
-            let fp = hasher.finalize()
+            let ocrElements = recognizeElements(in: cgImage)
+            let merged = UITreeFusion.merge(
+                snapshot: uiTree,
+                ocrElements: ocrElements,
+                imageWidth: cgImage.width,
+                imageHeight: cgImage.height,
+                topMaskFraction: topMaskFraction
+            )
+            let finalAppHint = merged.appHint ?? appHint
+            let fp = UITreeFusion.fingerprint(
+                width: cgImage.width,
+                height: cgImage.height,
+                elements: merged.elements,
+                keyboard: merged.keyboard
+            )
 
             var base64: String?
             var didSoM = false
             if includeImage {
-                let useSoM = annotateSoM && !elements.isEmpty
-                if let jpeg = renderJPEG(cgImage: cgImage, maxDim: maxDim, quality: quality, elements: useSoM ? elements : []) {
+                let useSoM = annotateSoM && !merged.elements.isEmpty
+                if let jpeg = renderJPEG(
+                    cgImage: cgImage,
+                    maxDim: maxDim,
+                    quality: quality,
+                    elements: useSoM ? merged.elements : []
+                ) {
                     base64 = jpeg.base64EncodedString()
                     didSoM = useSoM
                 }
@@ -100,11 +61,13 @@ enum VisionEngine {
             return ScreenObservation(
                 width: cgImage.width,
                 height: cgImage.height,
-                appHint: appHint,
-                elements: elements,
+                appHint: finalAppHint,
+                elements: merged.elements,
                 fingerprint: fp,
                 imageBase64: base64,
-                somAnnotated: didSoM
+                somAnnotated: didSoM,
+                hasNativeUITree: merged.usedNativeTree,
+                keyboard: merged.keyboard
             )
         }.value
     }
@@ -149,7 +112,9 @@ enum VisionEngine {
                 label: item.0,
                 gridX: Int(round(item.1.midX * 1000.0)).clamped(to: 0...1000),
                 gridY: Int(round(item.1.midY * 1000.0)).clamped(to: 0...1000),
-                box: item.1
+                box: item.1,
+                role: "text",
+                source: .ocr
             )
         }
     }
@@ -195,15 +160,18 @@ enum VisionEngine {
                 .font: font,
                 .foregroundColor: UIColor.white
             ]
-            for el in elements.prefix(55) {
+            for el in elements.prefix(60) {
                 let rect = CGRect(
                     x: el.box.minX * CGFloat(w),
                     y: el.box.minY * CGFloat(h),
                     width: el.box.width * CGFloat(w),
                     height: el.box.height * CGFloat(h)
                 )
-                g.setStrokeColor(UIColor.systemCyan.withAlphaComponent(0.75).cgColor)
-                g.setLineWidth(1.5)
+                let stroke = el.isInteractive
+                    ? UIColor.systemCyan.withAlphaComponent(0.85)
+                    : UIColor.systemTeal.withAlphaComponent(0.55)
+                g.setStrokeColor(stroke.cgColor)
+                g.setLineWidth(el.isInteractive ? 1.8 : 1.2)
                 g.stroke(rect)
 
                 let tag = "#\(el.id)" as NSString
