@@ -67,10 +67,11 @@ final class SkydiveCaptureAudio {
     }
 }
 
-/// Pooled BGRA CVPixelBuffer renderer with byte-level duplicate skipping for WebRTC screen sharing.
+/// Pooled BGRA CVPixelBuffer renderer with byte-level duplicate skipping and post-scroll inertia motion detection.
 struct SkydivePreparedScreen: @unchecked Sendable {
     let buffer: CVPixelBuffer
     let duplicate: Bool
+    var moving: Bool = false
 }
 
 actor SkydiveScreenRenderer {
@@ -85,7 +86,7 @@ actor SkydiveScreenRenderer {
         self.height = height
     }
 
-    func prepare(_ image: CGImage, time: Date, compareWith: Date?) -> SkydivePreparedScreen? {
+    func prepare(_ image: CGImage, time: Date, compareWith: Date?, scrollEnded: Date? = nil) -> SkydivePreparedScreen? {
         guard !Task.isCancelled else { return nil }
         if pool == nil {
             let format: [CFString: Any] = [
@@ -127,6 +128,51 @@ actor SkydiveScreenRenderer {
             )
         )
         context.flush()
+
+        // Post-scroll inertia detection (adapted from Mobile Dive `SkydiveRenderer`):
+        // Compare two distinct post-lift captures spaced >= 120 ms apart so list momentum finishes
+        // before handing the settled frame to Skydive, while tolerating a small localized fading control.
+        if let lift = scrollEnded, time.timeIntervalSince(lift) < 2.0 {
+            let spacing = 0.12
+            if previousTime > lift, time.timeIntervalSince(previousTime) < spacing {
+                return SkydivePreparedScreen(buffer: pixel, duplicate: false, moving: true)
+            }
+            var moving = true
+            if previousTime > lift, let previous, CVPixelBufferGetBytesPerRow(previous) == stride,
+               CVPixelBufferLockBaseAddress(previous, .readOnly) == kCVReturnSuccess {
+                defer { CVPixelBufferUnlockBaseAddress(previous, .readOnly) }
+                if let last = CVPixelBufferGetBaseAddress(previous) {
+                    var changed = 0
+                    var samples = 0
+                    var firstChanged = height
+                    var lastChanged = -1
+                    let inset = height / 6
+                    for y in Swift.stride(from: inset, to: height - inset / 2, by: max(1, height / 160)) {
+                        let before = changed
+                        for x in Swift.stride(from: width / 32, to: width - width / 32, by: max(1, width / 96)) {
+                            let offset = y * stride + x * 4
+                            for channel in 0..<3 {
+                                let a = Int(base.load(fromByteOffset: offset + channel, as: UInt8.self))
+                                let b = Int(last.load(fromByteOffset: offset + channel, as: UInt8.self))
+                                if abs(a - b) > 24 { changed += 1; break }
+                            }
+                            samples += 1
+                        }
+                        if changed - before >= 2 {
+                            firstChanged = min(firstChanged, y)
+                            lastChanged = y
+                        }
+                    }
+                    let localized = time.timeIntervalSince(lift) >= 0.4
+                        && lastChanged - firstChanged < height / 9
+                        && changed * 100 <= samples * 4
+                    moving = changed * 100 > samples && !localized
+                }
+            }
+            previous = pixel
+            previousTime = time
+            return SkydivePreparedScreen(buffer: pixel, duplicate: false, moving: moving)
+        }
 
         if compareWith == previousTime, let previous, CVPixelBufferGetBytesPerRow(previous) == stride,
            CVPixelBufferLockBaseAddress(previous, .readOnly) == kCVReturnSuccess {
@@ -206,7 +252,8 @@ private final class SkydiveMediaSink: NSObject, SCStreamOutput, SCStreamDelegate
     func stream(_ stream: SCStream, didStopWithError error: Error) {
         let failure = error as NSError
         let stopped = failure.domain == SCStreamErrorDomain && failure.code == SCStreamError.userStopped.rawValue
-        finish(stopped ? nil : "Screen sharing ended. Start again when you're ready.")
+        DiagnosticsLog.shared.write("skydive: SCStream stopped domain=\(failure.domain) code=\(failure.code)")
+        finish(stopped ? nil : "Screen sharing ended (code \(failure.code)). Start again when you're ready.")
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sample: CMSampleBuffer, of type: SCStreamOutputType) {

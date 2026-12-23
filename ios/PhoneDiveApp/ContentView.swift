@@ -33,6 +33,10 @@ struct ContentView: View {
     @State private var openRouterPick: OpenRouterPickTarget?
     @State private var openRouterStatus = ""
     @State private var refreshingOpenRouter = false
+    @State private var testingOpenRouterModel = false
+    @State private var openRouterProbeText = ""
+    @State private var openRouterProbeOK: Bool?
+    @State private var showKeyboardLayoutSheet = false
     @State private var otherLanguageCode = ""
     @Environment(\.scenePhase) private var scenePhase
 
@@ -443,6 +447,15 @@ struct ContentView: View {
         .sheet(item: $openRouterPick) { target in
             openRouterPickerSheet(for: target)
         }
+        .sheet(isPresented: $showKeyboardLayoutSheet) {
+            KeyboardLayoutPickerSheet(
+                selectedID: agent.prefs.keyboardLayoutID,
+                t: { agent.loc($0) },
+                onSelect: { id in
+                    agent.prefs.keyboardLayoutID = id
+                }
+            )
+        }
     }
 
     private var startupSection: some View {
@@ -461,6 +474,14 @@ struct ContentView: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(t("startup.vpn_title")).font(.subheadline)
                         Text(t("startup.vpn_hint"))
+                            .font(.caption2).foregroundStyle(textMuted)
+                    }
+                }
+                Divider().overlay(strokeSubtle)
+                Toggle(isOn: $agent.prefs.quietAutoEnd) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(t("startup.quiet_title")).font(.subheadline)
+                        Text(t("startup.quiet_hint"))
                             .font(.caption2).foregroundStyle(textMuted)
                     }
                 }
@@ -1244,6 +1265,18 @@ struct ContentView: View {
 
                 Divider().overlay(strokeSubtle)
 
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(t("keyboard.title")).font(.caption.weight(.semibold)).foregroundStyle(textPrimary)
+                    Button { showKeyboardLayoutSheet = true } label: {
+                        let chosen = TypingLayout.selected(agent.prefs.keyboardLayoutID)
+                        pickerLabel(chosen.id == TypingLayout.screen.id ? t("keyboard.on_screen") : chosen.name)
+                    }
+                    .buttonStyle(.plain)
+                    Text(t("keyboard.hint")).font(.caption2).foregroundStyle(textMuted)
+                }
+
+                Divider().overlay(strokeSubtle)
+
                 Text(t("voice.pause_title")).font(.caption.weight(.semibold)).foregroundStyle(textPrimary)
                 HStack(spacing: 8) {
                     ForEach([800, 1200, 1800, 2500], id: \.self) { ms in
@@ -1644,29 +1677,83 @@ extension ContentView {
             Text(agent.prefs.thinkingMode.hint).font(.caption2).foregroundStyle(textMuted)
         }
 
-        Button {
-            Task {
-                refreshingOpenRouter = true
-                do {
-                    let list = try await OpenRouterCatalog.fetchModels()
-                    agent.prefs.openrouterModels = list
-                    openRouterStatus = f("openrouter.models_loaded", list.count)
-                } catch {
-                    openRouterStatus = error.localizedDescription
+        HStack(spacing: 12) {
+            Button {
+                Task {
+                    refreshingOpenRouter = true
+                    do {
+                        let list = try await OpenRouterCatalog.fetchModels()
+                        agent.prefs.openrouterModels = list
+                        openRouterStatus = f("openrouter.models_loaded", list.count)
+                    } catch {
+                        openRouterStatus = error.localizedDescription
+                    }
+                    refreshingOpenRouter = false
                 }
-                refreshingOpenRouter = false
+            } label: {
+                HStack(spacing: 6) {
+                    if refreshingOpenRouter { ProgressView().controlSize(.mini) }
+                    Image(systemName: "arrow.triangle.2.circlepath")
+                    Text(refreshingOpenRouter ? t("openrouter.refreshing") : t("openrouter.refresh"))
+                }
+                .font(.caption.weight(.semibold))
             }
-        } label: {
-            HStack(spacing: 6) {
-                if refreshingOpenRouter { ProgressView().controlSize(.mini) }
-                Image(systemName: "arrow.triangle.2.circlepath")
-                Text(refreshingOpenRouter ? t("openrouter.refreshing") : t("openrouter.refresh"))
+            .disabled(refreshingOpenRouter)
+
+            Spacer(minLength: 4)
+
+            Button {
+                Task {
+                    testingOpenRouterModel = true
+                    openRouterProbeOK = nil
+                    openRouterProbeText = t("probe.running")
+                    let outcome = await OpenRouterProbe.run(
+                        apiKey: agent.prefs.openrouterKey,
+                        model: agent.prefs.openrouterModel
+                    )
+                    switch outcome {
+                    case .hit(let sec):
+                        openRouterProbeOK = true
+                        openRouterProbeText = f("probe.hit", sec)
+                    case .wrongScalePixels(let sec):
+                        openRouterProbeOK = false
+                        openRouterProbeText = f("probe.wrong_scale", sec)
+                    case .missed(let raw):
+                        openRouterProbeOK = false
+                        openRouterProbeText = f("probe.missed", raw)
+                    case .failed(let msg):
+                        openRouterProbeOK = false
+                        openRouterProbeText = msg
+                    }
+                    testingOpenRouterModel = false
+                }
+            } label: {
+                HStack(spacing: 5) {
+                    if testingOpenRouterModel { ProgressView().controlSize(.mini) }
+                    Image(systemName: "scope")
+                    Text(testingOpenRouterModel ? t("probe.testing") : t("probe.button"))
+                }
+                .font(.caption.weight(.bold))
+                .padding(.horizontal, 11)
+                .padding(.vertical, 6)
+                .background(accentBlue.opacity(0.20), in: Capsule())
+                .foregroundStyle(accentCyan)
             }
-            .font(.caption.weight(.semibold))
+            .disabled(testingOpenRouterModel || agent.prefs.openrouterKey.isEmpty)
         }
-        .disabled(refreshingOpenRouter)
+        if !openRouterProbeText.isEmpty {
+            Text(openRouterProbeText)
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(openRouterProbeOK == true ? accentGreen : (openRouterProbeOK == false ? accentRed : textMuted))
+        }
         if !openRouterStatus.isEmpty {
             Text(openRouterStatus).font(.caption2).foregroundStyle(textMuted)
+        }
+        let sessionSpend = OpenRouterSpendTracker.shared.total
+        if sessionSpend > 0 {
+            Text(f("openrouter.session_spend", sessionSpend))
+                .font(.caption2.monospacedDigit())
+                .foregroundStyle(textMuted)
         }
     }
 
@@ -1944,5 +2031,137 @@ struct OpenRouterModelPickerSheet: View {
                 }
             }
         }
+    }
+}
+
+// MARK: - Hardware Keyboard Layout Picker Sheet (115 iOS-verified CLDR layouts)
+
+struct KeyboardLayoutPickerSheet: View {
+    let selectedID: String
+    let t: (String) -> String
+    let onSelect: (String) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var query = ""
+
+    private let bgPage = Color(red: 0.035, green: 0.047, blue: 0.071)
+    private let textPrimary = Color(red: 0.973, green: 0.980, blue: 0.988)
+    private let textMuted = Color(red: 0.580, green: 0.639, blue: 0.722)
+    private let accentBlue = Color(red: 0.231, green: 0.510, blue: 0.965)
+    private let accentGreen = Color(red: 0.063, green: 0.725, blue: 0.506)
+
+    private static let quickIDs = [
+        TypingLayout.defaultID,
+        "ar-t-k0-osx",
+        "ar-t-k0-osx-qwerty",
+        TypingLayout.screen.id,
+    ]
+
+    private var allChoices: [TypingLayout] {
+        [TypingLayout.screen] + TypingLayout.layouts
+    }
+
+    private var filtered: [TypingLayout] {
+        let needle = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !needle.isEmpty else { return allChoices }
+        return allChoices.filter {
+            $0.name.lowercased().contains(needle) || $0.id.lowercased().contains(needle)
+        }
+    }
+
+    private var quickChoices: [TypingLayout] {
+        guard query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return [] }
+        return Self.quickIDs.compactMap { id in
+            allChoices.first(where: { $0.id == id })
+        }
+    }
+
+    var body: some View {
+        NavigationStack {
+            ZStack {
+                bgPage.opacity(0.55).ignoresSafeArea()
+                VStack(spacing: 10) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "magnifyingglass").foregroundStyle(textMuted)
+                        TextField(t("keyboard.search"), text: $query)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .foregroundStyle(textPrimary)
+                        if !query.isEmpty {
+                            Button { query = "" } label: {
+                                Image(systemName: "xmark.circle.fill").foregroundStyle(textMuted)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 11)
+                    .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 14))
+
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 8) {
+                            if !quickChoices.isEmpty {
+                                Label(t("keyboard.recommended"), systemImage: "star.fill")
+                                    .font(.caption.weight(.bold))
+                                    .tracking(0.6)
+                                    .foregroundStyle(textMuted)
+                                    .padding(.top, 6)
+                                ForEach(quickChoices) { layoutRow($0) }
+                            }
+                            Label(String(format: t("keyboard.all_layouts"), TypingLayout.layouts.count), systemImage: "keyboard")
+                                .font(.caption.weight(.bold))
+                                .tracking(0.6)
+                                .foregroundStyle(textMuted)
+                                .padding(.top, 8)
+                            ForEach(filtered) { layoutRow($0) }
+                        }
+                        .padding(.bottom, 30)
+                    }
+                    .scrollDismissesKeyboard(.interactively)
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 8)
+            }
+            .navigationTitle(t("keyboard.title"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(t("common.done")) { dismiss() }
+                }
+            }
+        }
+        .presentationDetents([.large])
+        .presentationDragIndicator(.visible)
+        .presentationBackground(.ultraThinMaterial)
+        .preferredColorScheme(.dark)
+    }
+
+    private func layoutRow(_ layout: TypingLayout) -> some View {
+        let isScreen = layout.id == TypingLayout.screen.id
+        let title = isScreen ? t("keyboard.on_screen") : layout.name
+        return Button {
+            onSelect(layout.id)
+            dismiss()
+        } label: {
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(textPrimary)
+                    Text(layout.id)
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(textMuted)
+                }
+                Spacer(minLength: 6)
+                if layout.id == selectedID {
+                    Image(systemName: "checkmark.circle.fill").foregroundStyle(accentGreen)
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 11)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 14))
+        }
+        .buttonStyle(.plain)
     }
 }

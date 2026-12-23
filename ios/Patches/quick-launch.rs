@@ -192,9 +192,11 @@ mod quick_launch {
                     plist::Value::String("CFBundleIdentifier".into()),
                     plist::Value::String("CFBundleDisplayName".into()),
                     plist::Value::String("CFBundleName".into()),
+                    plist::Value::String("CFBundlePackageType".into()),
                     plist::Value::String("ApplicationType".into()),
                     plist::Value::String("SBAppTags".into()),
                     plist::Value::String("IsHidden".into()),
+                    plist::Value::String("IsAppClip".into()),
                 ]),
             );
             let mut req = plist::Dictionary::new();
@@ -237,7 +239,13 @@ mod quick_launch {
                 if app_type != "User" && app_type != "System" {
                     continue;
                 }
-                if info.get("IsHidden").and_then(|v| v.as_boolean()).unwrap_or(false) {
+                if info.get("IsHidden").and_then(|v| v.as_boolean()).unwrap_or(false)
+                    || info.get("IsAppClip").and_then(|v| v.as_boolean()).unwrap_or(false)
+                    || info
+                        .get("CFBundlePackageType")
+                        .and_then(|v| v.as_string())
+                        .is_some_and(|t| t != "APPL")
+                {
                     continue;
                 }
                 let hidden_tag = info
@@ -301,6 +309,7 @@ mod quick_launch {
     async fn fetch_apps_once(
         adapter: &mut super::tcp::handle::AdapterHandle,
         handshake: &mut super::RsdHandshake,
+        budget_ms: u64,
     ) -> bool {
         use idevice::RsdService;
         use tokio::time::timeout;
@@ -311,42 +320,50 @@ mod quick_launch {
         if !handshake.services.contains_key(InstProxyShim::rsd_service_name().as_ref()) {
             return false;
         }
-        let Ok(Ok(mut proxy)) = timeout(
-            Duration::from_millis(1500),
-            InstProxyShim::connect_rsd(adapter, handshake),
-        )
-        .await
-        else {
-            return false;
+        let work = async {
+            let mut proxy = InstProxyShim::connect_rsd(adapter, handshake).await.ok()?;
+            proxy.lookup_apps().await.ok()
         };
-        let Ok(Ok(entries)) = timeout(
-            Duration::from_millis(2500),
-            proxy.lookup_apps(),
-        )
-        .await
-        else {
+        let Ok(Some(entries)) = timeout(Duration::from_millis(budget_ms), work).await else {
             return false;
         };
         store_apps(entries)
+    }
+
+    // Bounded one-retry pattern matching Mobile Dive's Names.rs: try with 2200 ms budget,
+    // and if installation_proxy is transiently unavailable retry once with 1000 ms budget.
+    // Never retries app activation itself.
+    async fn retry_unavailable<F, Fut>(mut attempt: F) -> bool
+    where
+        F: FnMut(u64) -> Fut,
+        Fut: std::future::Future<Output = bool>,
+    {
+        if attempt(2200).await {
+            return true;
+        }
+        attempt(1000).await
+    }
+
+    async fn fetch_apps_with_retry(
+        adapter: &mut super::tcp::handle::AdapterHandle,
+        handshake: &mut super::RsdHandshake,
+    ) -> bool {
+        if fetch_apps_once(adapter, handshake, 2200).await {
+            return true;
+        }
+        fetch_apps_once(adapter, handshake, 1000).await
     }
 
     async fn apps_worker(
         mut adapter: super::tcp::handle::AdapterHandle,
         mut handshake: super::RsdHandshake,
     ) {
-        // Bounded initial discovery: at most 2 quick attempts, never loops forever.
-        for attempt in 0..2 {
-            if fetch_apps_once(&mut adapter, &mut handshake).await {
-                break;
-            }
-            if attempt == 0 {
-                tokio::time::sleep(Duration::from_millis(1000)).await;
-            }
-        }
-        // Only re-fetch when explicitly requested via `phonedive_refresh_apps()`.
+        // Bounded initial discovery: 2200 ms + 1000 ms retry on transient unavailability.
+        let _ = fetch_apps_with_retry(&mut adapter, &mut handshake).await;
+        // Re-fetch with the same bounded retry when explicitly requested via `phonedive_refresh_apps()`.
         loop {
             REFRESH_WAKE.notified().await;
-            let _ = fetch_apps_once(&mut adapter, &mut handshake).await;
+            let _ = fetch_apps_with_retry(&mut adapter, &mut handshake).await;
         }
     }
 
@@ -404,6 +421,42 @@ mod quick_launch {
                 _ = WAKE.notified() => {}
                 _ = &mut discovery => {}
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[tokio::test]
+        async fn retries_once_when_app_list_unavailable() {
+            let mut budgets = Vec::new();
+            let ok = retry_unavailable(|ms| {
+                budgets.push(ms);
+                let succeed = budgets.len() == 2;
+                async move { succeed }
+            })
+            .await;
+            assert!(ok);
+            assert_eq!(budgets, vec![2200, 1000]);
+
+            let mut once = Vec::new();
+            let first_ok = retry_unavailable(|ms| {
+                once.push(ms);
+                async { true }
+            })
+            .await;
+            assert!(first_ok);
+            assert_eq!(once, vec![2200]);
+
+            let mut never = Vec::new();
+            let fail = retry_unavailable(|ms| {
+                never.push(ms);
+                async { false }
+            })
+            .await;
+            assert!(!fail);
+            assert_eq!(never, vec![2200, 1000]);
         }
     }
 }

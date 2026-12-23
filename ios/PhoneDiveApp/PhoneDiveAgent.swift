@@ -82,6 +82,8 @@ final class PhoneDiveAgent {
     @ObservationIgnored private var turnStream: Task<Void, Error>?
     @ObservationIgnored private var runGeneration = 0
     @ObservationIgnored private var quickTask: Task<Void, Never>?
+    @ObservationIgnored private var echoFilter = SelfEchoFilter()
+    @ObservationIgnored private var lockObserver: NSObjectProtocol?
 
     init() {
         let p = PhoneDivePrefs()
@@ -120,8 +122,24 @@ final class PhoneDiveAgent {
             self?.appendLog("island: \(action)")
             self?.handleDeepLink(URL(string: "phonedive://\(action)")!)
         }
+        if lockObserver == nil {
+            lockObserver = NotificationCenter.default.addObserver(
+                forName: UIApplication.protectedDataWillBecomeUnavailableNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self, self.sessionActive else { return }
+                    self.appendLog("system: iPhone locked -> stopping active session")
+                    await self.stopSession()
+                }
+            }
+        }
         transcriber.onPartial = { [weak self] text in
             guard let self else { return }
+            if self.prefs.ttsMode != .off, self.echoFilter.isEcho(text, at: ProcessInfo.processInfo.systemUptime) {
+                return
+            }
             self.liveTranscript = text
             self.islandUserText = text
             self.updateLiveActivity()
@@ -135,6 +153,10 @@ final class PhoneDiveAgent {
         transcriber.onFinal = { [weak self] text in
             guard let self else { return }
             self.earlyOpenedBundle = nil
+            if self.prefs.ttsMode != .off, self.echoFilter.isEcho(text, at: ProcessInfo.processInfo.systemUptime) {
+                self.appendLog("echo-filter: dropped self-echo (\(text.count) chars)")
+                return
+            }
             self.liveTranscript = text
             self.handle(text)
         }
@@ -250,8 +272,18 @@ final class PhoneDiveAgent {
         appendLog("session started (\(prefs.provider.displayName))")
     }
 
+    /// Action Button / Siri toggle: starts a session if idle, or cleanly stops an active session.
+    func toggleSessionFromIntent() async {
+        if sessionActive || starting {
+            await stopSession()
+        } else {
+            await startSession(listenNow: prefs.micMode != .type)
+        }
+    }
+
     func stopSession() async {
         sessionActive = false
+        echoFilter.clear()
         controller.endDisplaySharing()
         clearQueue()
         BackgroundKeepAlive.shared.release("session")
@@ -338,6 +370,7 @@ final class PhoneDiveAgent {
     }
 
     func resumePhoneControl() async {
+        controller.tunnel.renewLease()
         if sessionActive && prefs.provider == .skydive {
             skydiveSpeaker.prepare()
         }
@@ -359,6 +392,9 @@ final class PhoneDiveAgent {
         switch prefs.provider {
         case .skydive:
             let sd = SkydiveClient(prefs: prefs, auth: skydiveAuth, controller: controller)
+            sd.isSpeakingReply = { [weak self] in
+                self?.skydiveSpeaker.isTalking == true
+            }
             sd.onSessionEnded = { [weak self] in
                 Task { @MainActor [weak self] in
                     guard let self, self.sessionActive else { return }
@@ -763,6 +799,8 @@ final class PhoneDiveAgent {
         var loopGuard = LoopProgressGuard(maxNoOpRepeats: 2)
         var turnNum = 0
         var noProgressTurns = 0
+        var midFlightRestarts = 0
+        var tapGuardExcused = false
         let taskStartedAt = Date()
         let maxTurns = 30
         let maxTaskSeconds: TimeInterval = 15 * 60
@@ -784,6 +822,8 @@ final class PhoneDiveAgent {
             if steerPending {
                 steerPending = false
                 noProgressTurns = 0
+                midFlightRestarts = 0
+                tapGuardExcused = false
                 task.stuck = 0
             }
             let prevLogCount = task.log.count
@@ -792,11 +832,14 @@ final class PhoneDiveAgent {
             setPhase(.thinking, status: locf("status.thinking_n", turnNum))
             controller.uiTreeEnabled = prefs.uiTreeEnabled
             let beforeSample = controller.currentViewportSample()
-            // Use one frozen image for the element table and optional JPEG.
+            // Use one frozen image for the element table, pre-tap pixel-patch guard, and optional JPEG.
             guard controller.isReady, let frame = controller.latestFrame else {
                 setPhase(.error, status: loc("status.ready_no_control"))
                 return
             }
+            let lookedImage = frame.image
+            let lookedCapturedAt = frame.metadata.receivedAt
+            let lookedOutline = ScreenPatch.outline(lookedImage)
             let quickObs = await controller.observe(frame: frame)
             let sparse = quickObs.elements.count < 6
             let wantImage: Bool = switch prefs.screenshotsMode {
@@ -840,6 +883,8 @@ final class PhoneDiveAgent {
                 var previousBatchCmd: Cmd?
                 var previousBatchObs: ScreenObservation?
                 var batchCount = 0
+                var receivedAnyChunk = false
+                var restartedForScreenChange = false
                 var finished = false
                 var shouldBreakTurn = false
                 var turnChangedScreen = false
@@ -850,7 +895,7 @@ final class PhoneDiveAgent {
             let voiceRequiredForTurn = (prefs.micMode == .live) && transcriber.listening
             // A streamed final line and a complete line must use the same batch boundary.
             @MainActor func accept(_ line: String) async {
-                guard !progress.finished, !progress.shouldBreakTurn, !steerPending, !Task.isCancelled else { return }
+                guard !progress.finished, !progress.shouldBreakTurn, !progress.restartedForScreenChange, !steerPending, !Task.isCancelled else { return }
                 let health = ExecutionHealthGate.check(
                     screenReady: controller.isReady,
                     inputReady: controller.inputReady,
@@ -863,13 +908,6 @@ final class PhoneDiveAgent {
                     return
                 }
                 var current = progress.previousBatchObs ?? obs
-                if !progress.turnChangedScreen, let cmd = Grammar.parse(line),
-                   ["tap","long","double","drag","swipe"].contains(cmd.verb),
-                   beforeSample?.visualHash != controller.currentViewportSample()?.visualHash {
-                    task.log.append("Screen changed during planning. Re-read before acting.")
-                    progress.shouldBreakTurn = true
-                    return
-                }
                 if let previous = progress.previousBatchCmd {
                     guard let next = Grammar.parse(line),
                           let fresh = await controller.nextBatchObservation(after: previous, next: next, on: current),
@@ -878,6 +916,36 @@ final class PhoneDiveAgent {
                         return
                     }
                     current = fresh
+                }
+                if let cmd = Grammar.parse(line), let liveFrame = controller.latestFrame {
+                    let isCalculatorChainTap = progress.previousBatchCmd != nil && current.calculatorKey(cmd) != nil
+                    let checkTapPatch = ["tap", "long", "double"].contains(cmd.verb)
+                        && (!progress.turnChangedScreen || isCalculatorChainTap)
+                    if checkTapPatch,
+                       let (nx, ny) = Self.resolvedTapNormalized(cmd, in: current),
+                       let delta = ScreenPatch.change(lookedImage, liveFrame.image, x: nx, y: ny) {
+                        let threshold = progress.batchCount == 0 ? 34.0 : 70.0
+                        if delta > threshold {
+                            if !tapGuardExcused {
+                                tapGuardExcused = true
+                                appendLog("pre-tap patch guard: delta=\(Int(delta)) at (\(Int(nx * 1000)),\(Int(ny * 1000))) -> re-observing")
+                                task.log.append("The screen changed there before the tap. Look at the new screen.")
+                                progress.shouldBreakTurn = true
+                                return
+                            }
+                            // Allow one excused retry on animated controls so videos/spinners cannot deadlock a tap.
+                            tapGuardExcused = false
+                        } else {
+                            tapGuardExcused = false
+                        }
+                    } else if !progress.turnChangedScreen,
+                              ["drag", "swipe"].contains(cmd.verb),
+                              liveFrame.metadata.receivedAt > lookedCapturedAt,
+                              ScreenPatch.differs(lookedOutline, ScreenPatch.outline(liveFrame.image)) {
+                        task.log.append("Screen changed during planning. Re-read before acting.")
+                        progress.shouldBreakTurn = true
+                        return
+                    }
                 }
                 commandRunning = true
                 defer {
@@ -910,18 +978,68 @@ final class PhoneDiveAgent {
                 }
             }
 
-            do {
-                let stream = Task { @MainActor in try await planner.stream(turn: turn) { chunk in
+            // Mid-flight stale-screen watcher (adapted from Mobile Dive `RouterCall.ask`):
+            // If the screen meaningfully finishes loading/animating BEFORE the planner emits its first token,
+            // cancel the stale stream and re-observe immediately (at most twice per step so videos don't loop).
+            let watchStale = midFlightRestarts < 2 && !lookedOutline.isEmpty
+            let stream = Task { @MainActor in
+                try await planner.stream(turn: turn) { chunk in
+                    if !chunk.isEmpty { progress.receivedAnyChunk = true }
                     for line in splitter.feed(chunk) { await accept(line) }
-                } }
+                }
+            }
+            let staleWatcher: Task<Void, Never>? = watchStale ? Task { @MainActor [weak self] in
+                var changedSince: Date?
+                var lastCheckedAt = lookedCapturedAt
+                var lastDiffers = false
+                while !Task.isCancelled, !progress.receivedAnyChunk, !progress.finished, self?.steerPending == false {
+                    try? await Task.sleep(for: .milliseconds(40))
+                    guard let self, !Task.isCancelled, !progress.receivedAnyChunk else { return }
+                    if let live = self.controller.latestFrame, live.metadata.receivedAt > lastCheckedAt {
+                        lastCheckedAt = live.metadata.receivedAt
+                        let img = live.image
+                        let nextOutline = await Task.detached(priority: .userInitiated) {
+                            ScreenPatch.outline(img)
+                        }.value
+                        guard !Task.isCancelled, !progress.receivedAnyChunk else { return }
+                        lastDiffers = ScreenPatch.differs(lookedOutline, nextOutline)
+                        if lastDiffers {
+                            if changedSince == nil { changedSince = Date() }
+                        } else {
+                            changedSince = nil
+                        }
+                    }
+                    if lastDiffers, let since = changedSince, Date().timeIntervalSince(since) >= 0.09 {
+                        progress.restartedForScreenChange = true
+                        self.appendLog("turn \(turnNum): screen changed mid-flight before first token -> re-observing")
+                        stream.cancel()
+                        return
+                    }
+                }
+            } : nil
+
+            do {
                 turnStream = stream
-                defer { turnStream = nil }
-                try await withTaskCancellationHandler { try await stream.value } onCancel: { stream.cancel() }
-                if !progress.finished && !progress.shouldBreakTurn && !steerPending && !Task.isCancelled {
+                defer {
+                    staleWatcher?.cancel()
+                    turnStream = nil
+                }
+                try await withTaskCancellationHandler { try await stream.value } onCancel: {
+                    staleWatcher?.cancel()
+                    stream.cancel()
+                }
+                if !progress.finished && !progress.shouldBreakTurn && !progress.restartedForScreenChange && !steerPending && !Task.isCancelled {
                     for line in splitter.flush() { await accept(line) }
                 }
             } catch {
+                staleWatcher?.cancel()
                 if Task.isCancelled { return }
+                if progress.restartedForScreenChange {
+                    midFlightRestarts += 1
+                    turnNum = max(0, turnNum - 1)
+                    try? await Task.sleep(for: .milliseconds(120))
+                    continue
+                }
                 if steerPending { continue }
                 let msg = error.localizedDescription
                 errorBanner = msg
@@ -929,6 +1047,14 @@ final class PhoneDiveAgent {
                 setPhase(.error, status: loc("status.error"), detail: msg)
                 return
             }
+
+            if progress.restartedForScreenChange {
+                midFlightRestarts += 1
+                turnNum = max(0, turnNum - 1)
+                try? await Task.sleep(for: .milliseconds(120))
+                continue
+            }
+            midFlightRestarts = 0
 
             // The user spoke during this turn: look again and plan with the new words.
             if steerPending { continue }
@@ -991,6 +1117,16 @@ final class PhoneDiveAgent {
         await planner.end(taskID: task.id)
         // A cancelled task already has its own status (Stopped or Paused). Do not replace it.
         if !Task.isCancelled { setPhase(.idle, status: loc("status.stopped")) }
+    }
+
+    private static func resolvedTapNormalized(_ cmd: Cmd, in obs: ScreenObservation) -> (Double, Double)? {
+        if let el = obs.target(cmd) {
+            return (Double(el.gridX) / 1000.0, Double(el.gridY) / 1000.0)
+        }
+        if cmd.nums.count >= 2 {
+            return (Double(cmd.nums[0]) / 1000.0, Double(cmd.nums[1]) / 1000.0)
+        }
+        return nil
     }
 
     private func processStreamedLine(_ line: String, task: AgentTask, obs: ScreenObservation, arabic: Bool) async -> (done: Bool, stopTurn: Bool, mutated: Bool, actionKind: ScreenSettleTracker.ActionKind?) {
@@ -1246,6 +1382,7 @@ final class PhoneDiveAgent {
         setPhase(.answering, status: loc("status.answer"), detail: text)
         sessionNotices.answer(text, immediate: true)
         if prefs.ttsMode != .off {
+            echoFilter.recordSpoken(text, at: ProcessInfo.processInfo.systemUptime)
             transcriber.setPaused(true)
         }
         speaker.speak(text)
@@ -1265,6 +1402,9 @@ final class PhoneDiveAgent {
         answerText = question
         setPhase(.answering, status: loc("status.question"), detail: question)
         sessionNotices.answer(question, immediate: true)
+        if prefs.ttsMode != .off {
+            echoFilter.recordSpoken(question, at: ProcessInfo.processInfo.systemUptime)
+        }
         speaker.speakCue(question)
         if !prefs.provider.isLive && prefs.micMode != .type {
             transcriber.start(continuous: true, followUpSeconds: nil)

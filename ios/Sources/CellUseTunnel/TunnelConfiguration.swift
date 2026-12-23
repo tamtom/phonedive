@@ -56,6 +56,7 @@ public enum TunnelError: Error, Equatable, Sendable, LocalizedError {
     case connectionTimedOut
     case connectionStopped
     case packetWriteFailed
+    case leaseExpired
 
     public var errorDescription: String? {
         switch self {
@@ -66,6 +67,7 @@ public enum TunnelError: Error, Equatable, Sendable, LocalizedError {
         case .connectionTimedOut: "The cell-use tunnel did not connect in time."
         case .connectionStopped: "The cell-use tunnel stopped before it connected."
         case .packetWriteFailed: "The system could not receive a tunnel packet."
+        case .leaseExpired: "The cell-use tunnel lease expired because the host app stopped renewing."
         }
     }
 }

@@ -72,8 +72,10 @@ final class SkydiveClient: LiveSessionClient {
     var onConfirmSpoken: ((Bool) -> Void)?
     var conversationContext: (() -> String)?
     var onTurnRecorded: ((ConversationTurn) -> Void)?
-    /// Called when Skydive invokes `computer.hangup` or the user stops system screen sharing.
+    /// Called when Skydive invokes `computer.hangup`, the user stops sharing, or 2m quiet limit triggers.
     var onSessionEnded: (() -> Void)?
+    /// Optional provider indicating local spoken reply playback is currently active (pauses quiet auto-end).
+    var isSpeakingReply: (() -> Bool)?
 
     private(set) var micStreaming = false
 
@@ -89,6 +91,8 @@ final class SkydiveClient: LiveSessionClient {
     private var capture: SkydiveCapture?
     private var sessionTask: Task<Void, Never>?
     private var rejoins = 0
+    private var lineUpAt = 0.0
+    private var lastActivityAt = 0.0
     private var lastAnswer: String?
 
     // Per-connection WebRTC state
@@ -107,6 +111,7 @@ final class SkydiveClient: LiveSessionClient {
 
     private var cursor = SkydiveCursor(width: 720, height: 1280)
     private var receipts = [String: [String: Any]]()
+    private var filedReceiptIDs = [String]()
     private var scene = SkydiveFreshView()
     private var viewRevision: UInt64 = 0
     private var origin = 0.0
@@ -114,6 +119,9 @@ final class SkydiveClient: LiveSessionClient {
     private var fenceAt = 0.0
     private var switchedAt = 0.0
     private var movedAt = 0.0
+    private var scrollEndedDate: Date?
+    private var scrollEndedUptime = 0.0
+    private var screenMoving = false
     private var lastTapAt = 0.0
     private var arrivingUntil = 0.0
     private var currentFrontPID: Int32 = 0
@@ -237,6 +245,7 @@ final class SkydiveClient: LiveSessionClient {
                   "text": words,
               ]) else { return }
         line.moved()
+        lastActivityAt = now
         _ = channel?.sendData(RTCDataBuffer(data: data, isBinary: false))
         onLog?("skydive: sent typed text (\(words.count) chars)")
     }
@@ -310,6 +319,10 @@ final class SkydiveClient: LiveSessionClient {
                 return
             } catch {
                 guard !self.closed else { return }
+                // Streak-only rejoin counter: a long session (>60s up) resets prior isolated drops.
+                if self.now - self.lineUpAt > 60 {
+                    self.rejoins = 0
+                }
                 let canRejoin: Bool = {
                     if let authErr = error as? SkydiveAuthError {
                         if authErr.accountIssue { return false }
@@ -320,6 +333,7 @@ final class SkydiveClient: LiveSessionClient {
                 }()
                 if canRejoin {
                     self.rejoins += 1
+                    self.lineUpAt = .infinity
                     let delayMs = 500 * self.rejoins * self.rejoins
                     self.onLog?("skydive: dropped (\(error.localizedDescription)); rejoining #\(self.rejoins) in \(delayMs)ms")
                     self.teardownConnection()
@@ -417,6 +431,7 @@ final class SkydiveClient: LiveSessionClient {
     private func connectWebRTC(capture: SkydiveCapture, earlier: String?) async throws {
         teardownConnection()
         receipts.removeAll()
+        filedReceiptIDs.removeAll()
         scene = SkydiveFreshView()
         sent.removeAll()
         accepted = false
@@ -425,6 +440,9 @@ final class SkydiveClient: LiveSessionClient {
         trouble = nil
         checking = false
         scrolling = false
+        scrollEndedDate = nil
+        scrollEndedUptime = 0
+        screenMoving = false
         line = SkydiveCallLine()
 
         let local = try await createOffer()
@@ -463,6 +481,8 @@ final class SkydiveClient: LiveSessionClient {
 
         let renderer = SkydiveScreenRenderer(width: w, height: h)
         origin = now
+        lineUpAt = now
+        lastActivityAt = now
         active = true
 
         // Navigate safely to the Home Screen on initial connect and verify PhoneDive actually left
@@ -520,29 +540,42 @@ final class SkydiveClient: LiveSessionClient {
                 guard SkydiveScreenFit.hasContrast(image) else { continue }
 
                 let when = Date()
-                let prepared = await renderer.prepare(image, time: when, compareWith: due ? nil : stamp)
+                let lift = self.scrollEndedDate
+                let liftUptime = self.scrollEndedUptime
+                let hasFreshPostLiftFrame = lift == nil || captured > liftUptime || (t - liftUptime >= 0.25)
+                let activeLift = hasFreshPostLiftFrame ? lift : nil
+                let prepared = await renderer.prepare(image, time: when, compareWith: due ? nil : stamp, scrollEnded: activeLift)
                 guard !Task.isCancelled, self.alive, !self.scrolling else { continue }
                 guard version == self.scene.view, t >= self.fenceAt else { beatSink.yield(); continue }
-                if let prepared, !prepared.duplicate {
-                    let frame = RTCVideoFrame(
-                        buffer: RTCCVPixelBuffer(pixelBuffer: prepared.buffer),
-                        rotation: ._0,
-                        timeStampNs: Int64(t * 1e9)
-                    )
-                    local.source.capturer(local.capturer, didCapture: frame)
-                    self.wanted = false
-                    let area = SkydiveScreenFit.area(
-                        of: CGSize(width: image.width, height: image.height),
-                        in: CGSize(width: w, height: h)
-                    )
-                    if area != self.cursor.area { self.cursor = self.cursor.showing(area) }
-                    self.sentAt = t
-                    self.sent.append((captured, self.now))
-                    if self.sent.count > 48 { self.sent.removeFirst(24) }
-                    self.scene.presented(version, captured: captured, now: self.now)
-                    if self.now - self.switchedAt >= 0.3 { self.scene.still(now: self.now) }
-                    stamp = when
-                    echo = captured > prior ? 0 : echo + 1
+                if let prepared {
+                    if activeLift != nil {
+                        self.screenMoving = prepared.moving
+                        if !prepared.moving {
+                            self.scrollEndedDate = nil
+                            self.scrollEndedUptime = 0
+                        }
+                    }
+                    if !prepared.duplicate {
+                        let frame = RTCVideoFrame(
+                            buffer: RTCCVPixelBuffer(pixelBuffer: prepared.buffer),
+                            rotation: ._0,
+                            timeStampNs: Int64(t * 1e9)
+                        )
+                        local.source.capturer(local.capturer, didCapture: frame)
+                        self.wanted = false
+                        let area = SkydiveScreenFit.area(
+                            of: CGSize(width: image.width, height: image.height),
+                            in: CGSize(width: w, height: h)
+                        )
+                        if area != self.cursor.area { self.cursor = self.cursor.showing(area) }
+                        self.sentAt = t
+                        self.sent.append((captured, self.now))
+                        if self.sent.count > 48 { self.sent.removeFirst(24) }
+                        self.scene.presented(version, captured: captured, now: self.now)
+                        if self.now - self.switchedAt >= 0.3 { self.scene.still(now: self.now) }
+                        stamp = when
+                        echo = captured > prior ? 0 : echo + 1
+                    }
                 }
                 prior = captured
             }
@@ -591,6 +624,17 @@ final class SkydiveClient: LiveSessionClient {
                 do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
                 guard let self, self.active, !self.closed else { return }
                 let t = self.now
+                // 2-minute quiet auto-end (paused during confirmation prompts, spoken replies, or loud mic).
+                if self.pendingConfirmContinuation != nil || self.isSpeakingReply?() == true {
+                    self.lastActivityAt = t
+                } else if self.prefs.quietAutoEnd,
+                          SkydiveQuietLimit.isOver(t - self.lastActivityAt, sound: (self.capture?.level ?? 0) > 0.2) {
+                    self.onLog?("skydive: ended after \(Int(SkydiveQuietLimit.seconds))s of quiet inactivity")
+                    let notify = self.onSessionEnded
+                    self.close()
+                    notify?()
+                    return
+                }
                 let axConnected = self.controller.uiTree.isConnected
                 if axConnected { self.hadAXConnection = true }
                 let pid = self.controller.uiTree.frontPID
@@ -687,12 +731,31 @@ final class SkydiveClient: LiveSessionClient {
     }
 
     private func settleAfterScroll() async throws {
+        defer {
+            scrollEndedDate = nil
+            scrollEndedUptime = 0
+            screenMoving = false
+        }
         try await Task.sleep(for: .milliseconds(20))
         let asked = now
+        scrollEndedUptime = asked
+        scrollEndedDate = Date()
+        screenMoving = true
+        var lastPulse = asked
         wanted = true
         beat?.yield()
-        while sentAt < asked, now - asked < 0.08 {
-            try await Task.sleep(for: .milliseconds(4))
+        // Wait for at least two post-lift captures (>=120 ms apart) to confirm list inertia settled,
+        // pulsing at ~130 ms intervals (never flooding WebRTC) and capping total wait at 1.4 s.
+        while active, now - asked < 1.4 {
+            try await Task.sleep(for: .milliseconds(20))
+            if sentAt >= asked && !screenMoving && now - asked >= 0.14 {
+                break
+            }
+            if now - lastPulse >= 0.13 {
+                lastPulse = now
+                wanted = true
+                beat?.yield()
+            }
         }
     }
 
@@ -818,10 +881,10 @@ final class SkydiveClient: LiveSessionClient {
 
         var fragments = [String]()
         let entryView = scene.view
-        for update in actions {
+        for (index, update) in actions.enumerated() {
             try Task.checkCancellation()
-            guard let id = update["command_id"] as? String, !id.isEmpty, id.utf8.count < 1024, receipts.count < 6000 else {
-                throw SkydiveAuthError("Skydive session limit reached. Start a new session.")
+            guard let id = update["command_id"] as? String, !id.isEmpty, id.utf8.count < 1024 else {
+                throw SkydiveAuthError("Invalid Skydive command ID. Start a new session.")
             }
             if let earlier = receipts[id] {
                 try report(earlier)
@@ -829,6 +892,7 @@ final class SkydiveClient: LiveSessionClient {
             }
             let body = update["command"] as? [String: Any] ?? [:]
             var ok = false
+            var decodeError: SkydiveCursor.Invalid?
             switch body["type"] as? String {
             case "computer.hangup":
                 if line.mayHangUp() {
@@ -838,15 +902,19 @@ final class SkydiveClient: LiveSessionClient {
                     return
                 }
             case "computer.confirm":
+                lastActivityAt = now
                 ok = await askOwnerConfirm(body)
+                lastActivityAt = now
                 try Task.checkCancellation()
                 guard active else { return }
             case "computer.confirm.cancel", "computer.stop":
                 resolveConfirm(false)
+                lastActivityAt = now
                 ok = true
             case "computer.ink":
                 if let text = SkydiveReply.text(body), active {
                     line.said(text, question: SkydiveReply.kind(body, text: text) == .question)
+                    lastActivityAt = now
                     if text != fragments.last { fragments.append(text) }
                     let combined = String(fragments.joined(separator: "\n").prefix(2048))
                     lastAnswer = combined
@@ -861,7 +929,8 @@ final class SkydiveClient: LiveSessionClient {
                    packet.arrival >= fenceAt,
                    !(packet.arrival < movedAt && body["type"] as? String != "computer.scroll"),
                    sentAt > 0, now - sentAt < 2, now - packet.arrival < 5 {
-                    if let command = try? next.decode(body, now: now) {
+                    do {
+                        let command = try next.decode(body, now: now)
                         cursor = next
                         switch command {
                         case .inspect, .position:
@@ -898,6 +967,7 @@ final class SkydiveClient: LiveSessionClient {
                                 if ok {
                                     if case .tap = gesture { lastTapAt = now }
                                     strikes = 0
+                                    lastActivityAt = now
                                     line.moved()
                                     if isDrag {
                                         try await settleAfterScroll()
@@ -914,15 +984,37 @@ final class SkydiveClient: LiveSessionClient {
                                 }
                             }
                         }
+                    } catch let err as SkydiveCursor.Invalid {
+                        decodeError = err
                     }
                 }
             }
 
             if !ok, packet.arrival >= fenceAt {
-                fence()
+                // Out-of-bounds virtual pointer move did not touch the screen: let an adjacent new
+                // explicit `computer.click` proceed from an idle cursor instead of fencing the batch.
+                if body["type"] as? String == "computer.move",
+                   decodeError == .bounds,
+                   !cursor.holding,
+                   index + 1 < actions.count,
+                   let nextID = actions[index + 1]["command_id"] as? String,
+                   nextID != id,
+                   receipts[nextID] == nil,
+                   let nextBody = actions[index + 1]["command"] as? [String: Any],
+                   nextBody["type"] as? String == "computer.click" {
+                    cursor = cursor.idle
+                } else {
+                    fence()
+                }
             }
             let receipt = SkydiveReceipt.result(id: id, success: ok, elapsed: now - origin)
             receipts[id] = receipt
+            filedReceiptIDs.append(id)
+            // Sliding receipt eviction: long sessions never hit a hard command ceiling.
+            if filedReceiptIDs.count > 4000 {
+                for old in filedReceiptIDs.prefix(2000) { receipts[old] = nil }
+                filedReceiptIDs.removeFirst(2000)
+            }
             try report(receipt)
         }
         try postOutbox()

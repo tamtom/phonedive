@@ -77,6 +77,22 @@ struct LocalPacketRouteTests {
         #expect(route.reflect(padded.dropFirst(2)) == route.reflect(packet()))
     }
 
+    @Test func tunnelLeaseRenewsWhileLiveAndCannotResurrectAfterExpiry() {
+        let start = ContinuousClock.now
+        var lease = TunnelLease(from: start, lifetime: .seconds(10))
+        #expect(!lease.isExpired(at: start + .seconds(5)))
+        #expect(lease.remainingSeconds(at: start + .seconds(5)) == 5)
+        let renewed = lease.renew(at: start + .seconds(8), lifetime: .seconds(10))
+        #expect(renewed)
+        #expect(lease.remainingSeconds(at: start + .seconds(12)) == 6)
+        #expect(lease.isExpired(at: start + .seconds(18)))
+        #expect(lease.remainingSeconds(at: start + .seconds(25)) == 0)
+        // Once expired, renewal is refused.
+        let resurrected = lease.renew(at: start + .seconds(18), lifetime: .seconds(10))
+        #expect(!resurrected)
+        #expect(lease.isExpired(at: start + .seconds(18)))
+    }
+
     private func packet(proto: UInt8 = 17, withOptions: Bool = false) -> Data {
         let headerLength = withOptions ? 24 : 20
         let transportLength = proto == 6 ? 24 : 12

@@ -8,6 +8,7 @@ import Foundation
 public final class CellUseTunnelController {
     public let providerBundleIdentifier: String
     private var manager: NETunnelProviderManager?
+    private var leaseTask: Task<Void, Never>?
     private var busy = false
     private var cancelled = false
 
@@ -52,6 +53,7 @@ public final class CellUseTunnelController {
         if state == .connected || state == .connecting || state == .reasserting {
             guard existingConfiguration == configuration else { throw TunnelError.configurationInUse }
             try await waitUntilConnected(manager)
+            startLeaseRenewal()
             return
         }
         guard state != .disconnecting else { throw TunnelError.operationInProgress }
@@ -73,6 +75,7 @@ public final class CellUseTunnelController {
         try manager.connection.startVPNTunnel()
         do {
             try await waitUntilConnected(manager)
+            startLeaseRenewal()
         } catch {
             manager.connection.stopVPNTunnel()
             throw error
@@ -82,7 +85,39 @@ public final class CellUseTunnelController {
     /// Stops only the profile selected by this controller, including pending startup.
     public func disconnect() {
         cancelled = true
+        leaseTask?.cancel()
+        leaseTask = nil
         manager?.connection.stopVPNTunnel()
+    }
+
+    /// Sends an immediate lease renewal pulse to the running tunnel extension.
+    public func renewLease() {
+        guard let session = manager?.connection as? NETunnelProviderSession,
+              session.status == .connected else { return }
+        try? session.sendProviderMessage(TunnelLease.renewMessage) { _ in }
+    }
+
+    private func startLeaseRenewal() {
+        leaseTask?.cancel()
+        renewLease()
+        leaseTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: TunnelLease.renewInterval)
+                guard !Task.isCancelled, let self else { break }
+                let state = self.manager?.connection.status ?? .invalid
+                switch state {
+                case .connected:
+                    self.renewLease()
+                case .connecting, .reasserting:
+                    // Survive transient Wi-Fi <-> 5G reassertion blips without terminating renewal.
+                    continue
+                case .disconnected, .disconnecting, .invalid:
+                    return
+                @unknown default:
+                    return
+                }
+            }
+        }
     }
 
     private func checkCancellation() throws {

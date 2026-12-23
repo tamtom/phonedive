@@ -50,6 +50,12 @@ final class DebugBridge {
                 let obs = await agent.controller.observe(includeImage: false, annotateSoM: false)
                 let out = await agent.controller.execute(cmd, observation: obs)
                 agent.appendLog("debug: \(cmd.raw) -> \(out.ok ? "ok" : "failed"): \(out.note)")
+            case "dump":
+                if let obs = await agent.controller.observe(includeImage: false, annotateSoM: false) {
+                    agent.appendLog("debug: dump\n\(obs.describe())")
+                } else {
+                    agent.appendLog("debug: dump unavailable")
+                }
             case "state":
                 let c = agent.controller
                 agent.appendLog("debug: state phase=\(agent.phase) status=\(agent.statusText) session=\(agent.sessionActive) " +

@@ -35,6 +35,55 @@ extension Planner {
     func end(taskID: String) async {}
 }
 
+/// Shared low-latency session and 2.2-second hedged request runner (adapted from Mobile Dive `RouterCall.first`).
+/// Occasionally an upstream queue stalls for 6–10 s; sending a duplicate idempotent request after 2.2 s
+/// and taking whichever responds with headers first cuts tail latency without doubling normal traffic.
+private enum PlannerHTTP {
+    static let session: URLSession = {
+        let cfg = URLSessionConfiguration.default
+        cfg.timeoutIntervalForRequest = 25
+        cfg.httpMaximumConnectionsPerHost = 4
+        return URLSession(configuration: cfg)
+    }()
+
+    static func hedgedBytes(
+        for request: URLRequest,
+        hedgeAfter: Duration? = .milliseconds(2200)
+    ) async throws -> (URLSession.AsyncBytes, URLResponse) {
+        var req = request
+        req.networkServiceType = .responsiveData
+        let sent = req
+        let http = session
+        guard let hedgeAfter else {
+            return try await http.bytes(for: sent)
+        }
+        return try await withThrowingTaskGroup(of: (URLSession.AsyncBytes, URLResponse).self) { group in
+            group.addTask { try await http.bytes(for: sent) }
+            group.addTask {
+                try await Task.sleep(for: hedgeAfter)
+                return try await http.bytes(for: sent)
+            }
+            defer { group.cancelAll() }
+            return try await group.next()!
+        }
+    }
+}
+
+/// Tracks cumulative OpenRouter spend (`usage.cost` in USD) for the current app run.
+final class OpenRouterSpendTracker: @unchecked Sendable {
+    static let shared = OpenRouterSpendTracker()
+    private let lock = NSLock()
+    private var totalUSD: Double = 0
+
+    func add(_ usd: Double) {
+        guard usd.isFinite, usd > 0 else { return }
+        lock.withLock { totalUSD += usd }
+    }
+
+    var total: Double { lock.withLock { totalUSD } }
+    func reset() { lock.withLock { totalUSD = 0 } }
+}
+
 private func readErrorDetail(from bytes: URLSession.AsyncBytes, limit: Int = 300) async -> String {
     var data = Data()
     do {
@@ -92,12 +141,17 @@ struct ChatGptPlanner: Planner {
 
         var req = URLRequest(url: URL(string: "https://api.openai.com/v1/responses")!)
         req.httpMethod = "POST"
+        req.networkServiceType = .responsiveData
         req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
         req.httpBody = try JSONSerialization.data(withJSONObject: body)
 
-        let (bytes, resp) = try await URLSession.shared.bytes(for: req)
+        let isFastTurn = !turn.thinking && ["none", "minimal", "low"].contains(turnEffort)
+        let (bytes, resp) = try await PlannerHTTP.hedgedBytes(
+            for: req,
+            hedgeAfter: isFastTurn ? .milliseconds(2200) : nil
+        )
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
         guard (200...299).contains(code) else {
             let detail = await readErrorDetail(from: bytes)
@@ -208,12 +262,16 @@ struct DeepSeekPlanner: Planner {
 
         var req = URLRequest(url: URL(string: "https://api.deepseek.com/chat/completions")!)
         req.httpMethod = "POST"
+        req.networkServiceType = .responsiveData
         req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
         req.httpBody = try JSONSerialization.data(withJSONObject: body)
 
-        let (bytes, resp) = try await URLSession.shared.bytes(for: req)
+        let (bytes, resp) = try await PlannerHTTP.hedgedBytes(
+            for: req,
+            hedgeAfter: enableThinking ? nil : .milliseconds(2200)
+        )
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
         guard (200...299).contains(code) else {
             let detail = await readErrorDetail(from: bytes)
@@ -262,11 +320,15 @@ struct GeminiFlashPlanner: Planner {
         let urlStr = "https://generativelanguage.googleapis.com/v1beta/models/\(model):streamGenerateContent?alt=sse&key=\(apiKey)"
         var req = URLRequest(url: URL(string: urlStr)!)
         req.httpMethod = "POST"
+        req.networkServiceType = .responsiveData
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
         req.httpBody = try JSONSerialization.data(withJSONObject: body)
 
-        let (bytes, resp) = try await URLSession.shared.bytes(for: req)
+        let (bytes, resp) = try await PlannerHTTP.hedgedBytes(
+            for: req,
+            hedgeAfter: turn.thinking ? nil : .milliseconds(2200)
+        )
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
         guard (200...299).contains(code) else {
             let detail = await readErrorDetail(from: bytes)
@@ -315,10 +377,11 @@ struct ClaudeBridgePlanner: Planner {
         }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
+        req.networkServiceType = .responsiveData
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try JSONSerialization.data(withJSONObject: payload)
 
-        let (bytes, resp) = try await URLSession.shared.bytes(for: req)
+        let (bytes, resp) = try await PlannerHTTP.session.bytes(for: req)
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
         guard (200...299).contains(code) else {
             let detail = await readErrorDetail(from: bytes)
@@ -477,7 +540,8 @@ struct OpenRouterPlanner: Planner {
             "model": model,
             "stream": true,
             "max_tokens": turn.thinking ? 2200 : 700,
-            "provider": ["sort": "latency"],
+            "provider": ["sort": "latency", "data_collection": "deny"],
+            "usage": ["include": true],
             "messages": [
                 ["role": "system", "content": turn.system],
                 ["role": "user", "content": userContent]
@@ -490,6 +554,7 @@ struct OpenRouterPlanner: Planner {
 
         var req = URLRequest(url: URL(string: "https://openrouter.ai/api/v1/chat/completions")!)
         req.httpMethod = "POST"
+        req.networkServiceType = .responsiveData
         req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
         req.setValue("https://github.com/tamtom/phonedive", forHTTPHeaderField: "HTTP-Referer")
         req.setValue("PhoneDive", forHTTPHeaderField: "X-Title")
@@ -497,7 +562,10 @@ struct OpenRouterPlanner: Planner {
         req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
         req.httpBody = try JSONSerialization.data(withJSONObject: body)
 
-        let (bytes, resp) = try await URLSession.shared.bytes(for: req)
+        let (bytes, resp) = try await PlannerHTTP.hedgedBytes(
+            for: req,
+            hedgeAfter: turn.thinking ? nil : .milliseconds(2200)
+        )
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
         guard (200...299).contains(code) else {
             let detail = await readErrorDetail(from: bytes)
@@ -510,6 +578,9 @@ struct OpenRouterPlanner: Planner {
             if payload == "[DONE]" { break }
             guard let data = payload.data(using: .utf8),
                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
+            if let cost = (obj["usage"] as? [String: Any])?["cost"] as? Double {
+                OpenRouterSpendTracker.shared.add(cost)
+            }
             // A stream can fail after the 200 status. OpenRouter then sends an error object.
             if let err = obj["error"] as? [String: Any] {
                 let msg = err["message"] as? String ?? L10n.t("planner.openrouter_error")

@@ -1672,7 +1672,14 @@ final class PhoneController {
                     coords = nil
                 }
                 guard let (x1, y1, x2, y2) = coords else { return ActionOutcome(ok: false, note: "missing drag coords") }
-                try await performSwipe(session: session, from: pt(x1, y1), to: pt(x2, y2), durationMs: 480, holdStartMs: 220)
+                let slip = ScreenPatch.verticalDragDeadzoneAdjustment(
+                    fromX: Double(x1) / 1000.0,
+                    fromY: Double(y1) / 1000.0,
+                    toX: Double(x2) / 1000.0,
+                    toY: Double(y2) / 1000.0
+                )
+                let adjustedY2 = Int((min(max(Double(y2) / 1000.0 + slip, 0.0), 0.999) * 1000.0).rounded())
+                try await performSwipe(session: session, from: pt(x1, y1), to: pt(x2, adjustedY2), durationMs: 480, holdStartMs: 220)
                 return ActionOutcome(ok: true, note: "dragged (\(x1),\(y1))->(\(x2),\(y2))")
 
             case "swipe":
@@ -2200,13 +2207,42 @@ final class PhoneController {
     }
 
     private func typeText(session: DeviceSession, text: String) async throws {
-        let isPureASCII = text.unicodeScalars.allSatisfy { $0.isASCII && ($0.value >= 32 && $0.value <= 126 || $0.value == 10 || $0.value == 9) }
-        if isPureASCII {
-            // Single native Rust FFI call for the entire ASCII string (8ms hold / 8ms gap, zero per-char FFI overhead — Action #18).
-            if phonedive_fast_input_available(), await NativeFastInput.typeASCII(text, interKeyMs: 8) {
+        let normalized = TypingLayout.plain(text)
+        let layout = TypingLayout.current
+
+        // 1. Native HID hardware-layout typing (works across all 115 CLDR layouts including Arabic,
+        // with modifier-first sequencing and zero clipboard/paste banners).
+        if layout.id != TypingLayout.screen.id,
+           phonedive_fast_input_available(),
+           let chunks = layout.chunkedStrokes(for: normalized, maxChunkStrokes: 128) {
+            for (idx, chunk) in chunks.enumerated() {
+                try Task.checkCancellation()
+                guard isReady else { throw CancellationError() }
+                let ok = await NativeFastInput.typeLayout(chunk, interKeyMs: 8)
+                if !ok {
+                    try Task.checkCancellation()
+                    // Never fall back to re-type or paste after chunk 0 already entered text.
+                    if idx > 0 { throw CancellationError() }
+                    break
+                }
+                if idx + 1 < chunks.count {
+                    try? await Task.sleep(for: .milliseconds(24))
+                } else {
+                    return
+                }
+            }
+        }
+
+        // 2. US-QWERTY ASCII HID fallback ONLY when US English layout is selected.
+        // Never send US-QWERTY HID usages to a non-US layout (e.g., Arabic/AZERTY) — use clipboard paste instead.
+        let isPureASCII = normalized.unicodeScalars.allSatisfy {
+            $0.isASCII && ($0.value >= 32 && $0.value <= 126 || $0.value == 10 || $0.value == 9)
+        }
+        if isPureASCII && layout.id == TypingLayout.defaultID {
+            if phonedive_fast_input_available(), await NativeFastInput.typeASCII(normalized, interKeyMs: 8) {
                 return
             }
-            for ch in text {
+            for ch in normalized {
                 try Task.checkCancellation()
                 guard isReady else { throw CancellationError() }
                 if ch == " " {
@@ -2221,10 +2257,10 @@ final class PhoneController {
                 try await Task.sleep(for: .milliseconds(10))
             }
         } else {
-            // Arabic / Emoji / Unicode: snapshot user's clipboard, paste via Cmd+V, and restore asynchronously!
+            // 3. Emoji / other-script fallback: snapshot user's clipboard, paste via Cmd+V, and restore asynchronously.
             let previousClipboard = UIPasteboard.general.string
             let beforeSample = currentViewportSample()
-            UIPasteboard.general.string = text
+            UIPasteboard.general.string = normalized
             try? await Task.sleep(for: .milliseconds(55))
             try await session.command(.keyTap(.character("v"), modifiers: [.command]))
             // Fast visual check: only run full Vision OCR for iOS's "Allow Paste" alert if the screen actually dimmed/changed.
@@ -2254,8 +2290,8 @@ final class PhoneController {
                 )))
                 try? await Task.sleep(for: .milliseconds(140))
             }
-            if let previousClipboard, previousClipboard != text {
-                let pasted = text
+            if let previousClipboard, previousClipboard != normalized {
+                let pasted = normalized
                 Task { @MainActor in
                     try? await Task.sleep(for: .milliseconds(650))
                     if UIPasteboard.general.string == pasted {
@@ -2361,10 +2397,12 @@ final class PhoneController {
                     return true
                 case let .drag(x1, y1, x2, y2, dur):
                     let ms = max(120, min(650, Int((dur * 1000).rounded())))
+                    let slip = ScreenPatch.verticalDragDeadzoneAdjustment(fromX: x1, fromY: y1, toX: x2, toY: y2)
+                    let adjustedY2 = min(max(y2 + slip, 0.0), 0.999)
                     try await self.performSwipe(
                         session: session,
                         from: mapped(x1, y1),
-                        to: mapped(x2, y2),
+                        to: mapped(x2, adjustedY2),
                         durationMs: ms,
                         holdEndMs: 64
                     )
@@ -2584,6 +2622,16 @@ private enum NativeFastInput {
         await runCancellable {
             text.withCString { ptr in
                 phonedive_type_ascii(ptr, interKeyMs, cCallback)
+            }
+        }
+    }
+
+    static func typeLayout(_ words: [UInt16], interKeyMs: UInt32 = 8) async -> Bool {
+        guard !words.isEmpty else { return false }
+        return await runCancellable {
+            words.withUnsafeBufferPointer { buf in
+                guard let base = buf.baseAddress else { return 0 }
+                return phonedive_type_layout(base, buf.count, interKeyMs, cCallback)
             }
         }
     }

@@ -10,6 +10,8 @@ open class CellUsePacketTunnelProvider: NEPacketTunnelProvider, @unchecked Senda
     private let queue = DispatchQueue(label: "dev.celluse.packet-route")
     private var generation: UUID?
     private var route: LocalPacketRoute?
+    private var lease: TunnelLease?
+    private var pendingStart: StartCompletion?
 
     open override func startTunnel(options: [String: NSObject]?,
                                    completionHandler: @escaping (Error?) -> Void) {
@@ -23,6 +25,9 @@ open class CellUsePacketTunnelProvider: NEPacketTunnelProvider, @unchecked Senda
                 let id = UUID()
                 self.generation = id
                 self.route = LocalPacketRoute(configuration: configuration)
+                self.pendingStart = completion
+                self.lease = TunnelLease(from: .now)
+                self.scheduleLeaseCheck(generation: id)
                 let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: configuration.deviceAddress)
                 let ipv4 = NEIPv4Settings(addresses: [configuration.interfaceAddress],
                                          subnetMasks: ["255.255.255.255"])
@@ -35,41 +40,88 @@ open class CellUsePacketTunnelProvider: NEPacketTunnelProvider, @unchecked Senda
                 self.setTunnelNetworkSettings(settings) { error in
                     self.queue.async {
                         guard self.generation == id else {
-                            completion.call(TunnelError.connectionStopped)
                             return
                         }
                         if let error {
-                            self.generation = nil
-                            self.route = nil
-                            completion.call(error)
+                            self.fail(generation: id, error: error)
                             return
                         }
+                        guard self.inTime(generation: id) else {
+                            return
+                        }
+                        let start = self.pendingStart
+                        self.pendingStart = nil
                         self.readPackets(generation: id)
-                        completion.call(nil)
+                        start?.call(nil)
                     }
                 }
             } catch {
-                self.generation = nil
-                self.route = nil
-                completion.call(error)
+                let start = self.reset() ?? completion
+                start.call(error)
             }
         }
     }
 
-    private func readPackets(generation id: UUID) {
+    open override func handleAppMessage(_ messageData: Data,
+                                        completionHandler: ((Data?) -> Void)? = nil) {
+        let reply = completionHandler.map(DataCompletion.init)
+        queue.async {
+            if messageData == TunnelLease.renewMessage {
+                let alive = self.generation != nil && (self.lease?.renew(at: .now) == true)
+                reply?.call(alive ? TunnelLease.renewReply : TunnelLease.inactiveReply)
+                return
+            }
+            reply?.call(nil)
+        }
+    }
+
+    private func reset() -> StartCompletion? {
+        let start = pendingStart
+        pendingStart = nil
+        generation = nil
+        route = nil
+        lease = nil
+        return start
+    }
+
+    private func fail(generation id: UUID, error: Error) {
         guard generation == id else { return }
+        if let start = reset() {
+            start.call(error)
+        } else {
+            cancelTunnelWithError(error)
+        }
+    }
+
+    private func scheduleLeaseCheck(generation id: UUID) {
+        guard inTime(generation: id), let lease else { return }
+        let wait = lease.remainingSeconds(at: .now) + 0.1
+        queue.asyncAfter(wallDeadline: .now() + wait) { [weak self] in
+            self?.scheduleLeaseCheck(generation: id)
+        }
+    }
+
+    private func inTime(generation id: UUID) -> Bool {
+        guard generation == id, let lease else { return false }
+        guard !lease.isExpired(at: .now) else {
+            fail(generation: id, error: TunnelError.leaseExpired)
+            return false
+        }
+        return true
+    }
+
+    private func readPackets(generation id: UUID) {
+        guard inTime(generation: id) else { return }
         packetFlow.readPackets { packets, families in
             self.queue.async {
-                guard self.generation == id, let route = self.route else { return }
+                guard self.inTime(generation: id), let route = self.route else { return }
                 var reflected: [Data] = []
                 for (packet, family) in zip(packets, families) where family.int32Value == AF_INET {
                     if let output = route.reflect(packet) { reflected.append(output) }
                 }
                 if !reflected.isEmpty && !self.packetFlow.writePackets(
                     reflected, withProtocols: reflected.map { _ in NSNumber(value: AF_INET) }) {
-                    self.generation = nil
-                    self.route = nil
-                    self.cancelTunnelWithError(TunnelError.packetWriteFailed)
+                    self.fail(generation: id, error: TunnelError.packetWriteFailed)
                     return
                 }
                 self.readPackets(generation: id)
@@ -81,8 +133,8 @@ open class CellUsePacketTunnelProvider: NEPacketTunnelProvider, @unchecked Senda
                                   completionHandler: @escaping () -> Void) {
         let completion = StopCompletion(completionHandler)
         queue.async {
-            self.generation = nil
-            self.route = nil
+            let start = self.reset()
+            start?.call(TunnelError.connectionStopped)
             completion.call()
         }
     }
@@ -97,5 +149,9 @@ private final class StartCompletion: @unchecked Sendable {
 private final class StopCompletion: @unchecked Sendable {
     let call: () -> Void
     init(_ call: @escaping () -> Void) { self.call = call }
+}
+private final class DataCompletion: @unchecked Sendable {
+    let call: (Data?) -> Void
+    init(_ call: @escaping (Data?) -> Void) { self.call = call }
 }
 #endif

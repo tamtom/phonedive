@@ -224,7 +224,8 @@ final class SkydiveAuth: NSObject, ASWebAuthenticationPresentationContextProvidi
             deviceLabel: "iPhone",
             earlier: earlier,
             aloud: aloud,
-            languageMode: languageMode
+            languageMode: languageMode,
+            typingLayout: TypingLayout.selected(prefs.keyboardLayoutID)
         )
         let sessionObj: [String: Any] = [
             "type": "skydive",

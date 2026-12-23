@@ -111,3 +111,53 @@ public enum OpenRouterCatalog {
         return id
     }
 }
+
+/// Pure evaluation helper for the synthetic off-center keypad OpenRouter model probe.
+/// Kept in `OpenRouter.swift` (no UIKit) so `PhoneDiveLogicTests` can unit-test every verdict.
+public enum OpenRouterProbeEvaluator {
+    public enum Verdict: Equatable, Sendable {
+        case hit
+        case wrongScalePixels
+        case missed(String)
+    }
+
+    /// Normalized rect (`0...1`) of key `(column, row)` on the 3×4 keypad.
+    /// Key `"6"` sits at `(column: 2, row: 1)` -> `x: 0.68...0.92, y: 0.52...0.62` (off-center so
+    /// 0–1000 grid coordinates and raw pixel coordinates land in distinct regions).
+    public static func spot(column: Int, row: Int) -> CGRect {
+        CGRect(
+            x: 0.08 + 0.30 * Double(column),
+            y: 0.40 + 0.12 * Double(row),
+            width: 0.24,
+            height: 0.10
+        )
+    }
+
+    public static let targetColumn = 2
+    public static let targetRow = 1
+
+    public static func evaluate(replyText: String, imageWidth: Int, imageHeight: Int) -> Verdict {
+        let target = spot(column: targetColumn, row: targetRow)
+        let lines = replyText.split(whereSeparator: \.isNewline).map {
+            String($0).trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "`")))
+        }
+        for line in lines where !line.isEmpty {
+            guard let cmd = Grammar.parse(line), cmd.verb == "tap", cmd.nums.count >= 2 else { continue }
+            let rawX = Double(cmd.nums[0])
+            let rawY = Double(cmd.nums[1])
+            let gridPt = CGPoint(x: rawX / 1000.0, y: rawY / 1000.0)
+            if target.contains(gridPt) {
+                return .hit
+            }
+            if imageWidth > 0 && imageHeight > 0 {
+                let pixelPt = CGPoint(x: rawX / Double(imageWidth), y: rawY / Double(imageHeight))
+                if target.contains(pixelPt) {
+                    return .wrongScalePixels
+                }
+            }
+            return .missed(line)
+        }
+        let preview = replyText.trimmingCharacters(in: .whitespacesAndNewlines)
+        return .missed(preview.isEmpty ? "(empty reply)" : String(preview.prefix(80)))
+    }
+}

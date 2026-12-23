@@ -34,9 +34,10 @@ final class PhoneDiveIntentBridge {
 struct StartPhoneDiveIntent: AppIntent {
     static let title = LocalizedStringResource("intent.start.title", defaultValue: "Start PhoneDive")
     static let description = IntentDescription(
-        LocalizedStringResource("intent.start.description", defaultValue: "Open PhoneDive and start listening to control your iPhone by voice.")
+        LocalizedStringResource("intent.start.description", defaultValue: "Open PhoneDive and start voice control. Run again during a session to stop.")
     )
-    static let openAppWhenRun = true
+    static var supportedModes: IntentModes { .foreground }
+    static let authenticationPolicy: IntentAuthenticationPolicy = .requiresAuthentication
 
     @MainActor
     func perform() async throws -> some IntentResult {
@@ -50,7 +51,8 @@ struct AskPhoneDiveIntent: AppIntent {
     static let description = IntentDescription(
         LocalizedStringResource("intent.ask.description", defaultValue: "Send a command or question directly to PhoneDive.")
     )
-    static let openAppWhenRun = true
+    static var supportedModes: IntentModes { .foreground }
+    static let authenticationPolicy: IntentAuthenticationPolicy = .requiresAuthentication
 
     @Parameter(title: LocalizedStringResource("intent.ask.param", defaultValue: "Command or Question"))
     var command: String

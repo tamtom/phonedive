@@ -24,7 +24,7 @@ struct PhoneDiveApp: App {
                     if let q = PhoneDiveIntentBridge.shared.consumeQuery() {
                         agent.handle(q)
                     } else if PhoneDiveIntentBridge.shared.consumeStart() {
-                        Task { await agent.startSession(listenNow: true) }
+                        Task { await agent.toggleSessionFromIntent() }
                     }
                 }
         }

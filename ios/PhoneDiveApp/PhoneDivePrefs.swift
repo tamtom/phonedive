@@ -269,6 +269,14 @@ final class PhoneDivePrefs {
     var vpnPeerIP: String {
         didSet { defaults.set(vpnPeerIP, forKey: "vpn_peer_ip") }
     }
+    /// Active iOS hardware keyboard layout ID for native HID typing (115 CLDR layouts + "screen").
+    var keyboardLayoutID: String {
+        didSet { defaults.set(keyboardLayoutID, forKey: TypingLayout.preference) }
+    }
+    /// True (default): automatically end a silent open Skydive session after 2 minutes of inactivity.
+    var quietAutoEnd: Bool {
+        didSet { defaults.set(quietAutoEnd, forKey: "quiet_auto_end") }
+    }
     /// False (default): Stop Session also shuts down the local loopback tunnel so the iOS VPN badge disappears.
     var keepTunnelWhenStopped: Bool {
         didSet { defaults.set(keepTunnelWhenStopped, forKey: "keep_tunnel_stopped") }
@@ -430,6 +438,8 @@ final class PhoneDivePrefs {
         self.phoneBrainEnabled = d.object(forKey: "phone_brain") as? Bool ?? true
         self.useEmbeddedTunnel = d.object(forKey: "use_embedded_tunnel") as? Bool ?? true
         self.vpnPeerIP = d.string(forKey: "vpn_peer_ip") ?? "10.7.0.1"
+        self.keyboardLayoutID = d.string(forKey: TypingLayout.preference) ?? TypingLayout.defaultID
+        self.quietAutoEnd = d.object(forKey: "quiet_auto_end") as? Bool ?? true
         self.keepTunnelWhenStopped = d.object(forKey: "keep_tunnel_stopped") as? Bool ?? false
         self.autoStartOnOpen = d.object(forKey: "auto_start_open") as? Bool ?? false
         self.dismissedShortcutTip = d.object(forKey: "dismissed_shortcut_tip") as? Bool ?? false

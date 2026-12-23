@@ -21,7 +21,8 @@ let package = Package(
                 "AppIntents.swift", "BackgroundKeepAlive.swift", "ChatGptAuth.swift",
                 "ContentView.swift", "DDIStaging.swift", "DebugBridge.swift", "DiagnosticsLog.swift",
                 "DirectLoopbackSession.swift", "GeminiLiveClient.swift", "LocalTools.swift",
-                "MemoryStore.swift", "OpenAIRealtimeClient.swift", "PairingBackgroundTask.swift",
+                "MemoryStore.swift", "OpenAIRealtimeClient.swift", "OpenRouterProbe.swift",
+                "PairingBackgroundTask.swift",
                 "PairingSheet.swift", "PhoneController.swift", "PhoneDiveAgent.swift",
                 "PhoneDiveApp.swift", "PhoneDiveBridge.h", "PhoneDivePrefs.swift",
                 "Planners.swift", "Prompt.swift", "ReplyInbox.swift",
@@ -32,7 +33,11 @@ let package = Package(
             sources: [
                 "Commands.swift", "Words.swift", "AppCatalog.swift", "ModelPrompts.swift", "ConversationMemory.swift",
                 "OpenRouter.swift", "Failover.swift", "LoopbackDiscovery.swift", "DiagnosticsReport.swift",
-                "UITree.swift", "SessionNotices.swift", "SkydiveProtocol.swift"
+                "UITree.swift", "SessionNotices.swift", "SkydiveProtocol.swift",
+                "TypingLayout.swift", "ScreenPatch.swift"
+            ],
+            resources: [
+                .copy("KeyboardLayouts.json")
             ]
         ),
         .testTarget(name: "CellUseTests", dependencies: ["CellUse"]),

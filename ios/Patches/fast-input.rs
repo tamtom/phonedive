@@ -34,6 +34,10 @@ mod fast_input {
             keys: Vec<(u16, bool)>,
             inter_key_ms: u32,
         },
+        TypeLayout {
+            strokes: Vec<(u16, bool, bool)>,
+            inter_key_ms: u32,
+        },
         TouchPath {
             steps: Vec<TouchStep>,
             hold_start_ms: u32,
@@ -214,6 +218,164 @@ mod fast_input {
         }
     }
 
+    /// Decodes a 16-bit layout keystroke word (`usage | (shift << 8) | (option << 9)`)
+    /// from an iOS-verified CLDR keyboard layout into `(usage, shift, option)`.
+    pub(super) fn decode_layout_word(word: u16) -> Option<(u16, bool, bool)> {
+        if (word & !0x03FF) != 0 {
+            return None;
+        }
+        let usage = word & 0xFF;
+        let valid_usage = matches!(
+            usage,
+            0x04..=0x27 | 0x28 | 0x2B | 0x2C..=0x38 | 0x64 | 0x87 | 0x89
+        );
+        if !valid_usage {
+            return None;
+        }
+        let shift = (word & 0x0100) != 0;
+        let option = (word & 0x0200) != 0;
+        Some((usage, shift, option))
+    }
+
+    fn modifier_usages(mods: (bool, bool)) -> Vec<u16> {
+        let mut out = Vec::with_capacity(2);
+        if mods.0 {
+            out.push(0xE1); // Left Shift
+        }
+        if mods.1 {
+            out.push(0xE2); // Left Option
+        }
+        out
+    }
+
+    /// Plans ordered `(pressed_usages, sleep_ms)` HID keyboard reports for any
+    /// `(usage, shift, option)` stroke sequence.
+    ///
+    /// iOS `dtuhidd` scans the 240-bit UniversalHID keyboard bitmap in ascending usage order
+    /// (`0x00..0xEF`), so printable keys (`0x04..0x89`, bytes 0..17) are dispatched BEFORE
+    /// modifiers (`0xE0..0xE7`, byte 28) if both transition 0->1 in the same report (which
+    /// caused `:` (`0x33` + `0xE1`) to type `;`). Always send modifiers (`0xE1` Shift and/or
+    /// `0xE2` Option) in their own report first, keep identical modifiers held across
+    /// consecutive strokes, release the key while modifiers remain held, and then release
+    /// modifiers before changing modifier state.
+    pub(super) fn plan_layout_reports(
+        strokes: &[(u16, bool, bool)],
+        inter_key_ms: u32,
+    ) -> Vec<(Vec<u16>, u64)> {
+        let hold_ms: u64 = 10;
+        let modified_hold_ms: u64 = 12;
+        let modifier_settle_ms: u64 = 14;
+        let key_release_before_mod_ms: u64 = 8;
+        let gap_ms = u64::from(inter_key_ms.clamp(4, 40));
+
+        let mut reports: Vec<(Vec<u16>, u64)> = Vec::with_capacity(strokes.len() * 4);
+        let mut held_mods = (false, false);
+
+        for (idx, &(usage, shift, option)) in strokes.iter().enumerate() {
+            let want_mods = (shift, option);
+            if want_mods != held_mods {
+                if want_mods == (false, false) {
+                    reports.push((Vec::new(), gap_ms));
+                } else {
+                    reports.push((modifier_usages(want_mods), modifier_settle_ms));
+                }
+                held_mods = want_mods;
+            }
+
+            if held_mods != (false, false) {
+                let mut down = Vec::with_capacity(3);
+                down.push(usage);
+                down.extend(modifier_usages(held_mods));
+                reports.push((down, modified_hold_ms));
+
+                let next_mods = strokes.get(idx + 1).map(|&(_, s, o)| (s, o));
+                if next_mods == Some(held_mods) {
+                    reports.push((modifier_usages(held_mods), gap_ms));
+                } else {
+                    reports.push((modifier_usages(held_mods), key_release_before_mod_ms));
+                    reports.push((Vec::new(), gap_ms));
+                    held_mods = (false, false);
+                }
+            } else {
+                reports.push((vec![usage], hold_ms));
+                reports.push((Vec::new(), gap_ms));
+            }
+        }
+        if held_mods != (false, false) {
+            reports.push((Vec::new(), 0));
+        }
+        reports
+    }
+
+    /// Plans ordered `(pressed_usages, sleep_ms)` HID keyboard reports for an ASCII string.
+    pub(super) fn plan_ascii_reports(keys: &[(u16, bool)], inter_key_ms: u32) -> Vec<(Vec<u16>, u64)> {
+        let strokes: Vec<(u16, bool, bool)> = keys.iter().map(|&(u, s)| (u, s, false)).collect();
+        plan_layout_reports(&strokes, inter_key_ms)
+    }
+
+    /// Plans ordered `(pressed_usages, sleep_ms)` HID keyboard reports for Cmd+Space Spotlight.
+    pub(super) fn plan_spotlight_reports() -> Vec<(Vec<u16>, u64)> {
+        vec![
+            (vec![0xE3], 16),
+            (vec![0x2C, 0xE3], 55),
+            (vec![0xE3], 10),
+            (Vec::new(), 0),
+        ]
+    }
+
+    async fn run_planned_keyboard_reports(
+        id: u64,
+        reports: &[(Vec<u16>, u64)],
+        universal_hid: &mut super::UniversalHidServiceClient<Box<dyn idevice::ReadWrite>>,
+        keyboard_service_id: u64,
+        cleanup: &mut super::InputCleanupState,
+    ) -> Result<bool, super::PublicFailure> {
+        let mut completed = true;
+        let mut any_down = false;
+        for (usages, sleep_ms) in reports {
+            if is_cancelled(id) {
+                completed = false;
+                break;
+            }
+            let mut pressed = BTreeSet::new();
+            for &u in usages {
+                pressed.insert(
+                    super::KeyboardUsage::new(u)
+                        .map_err(|e| super::classify_hid_error(e.into(), "keyboard_input"))?,
+                );
+            }
+            cleanup.pressed_keys.clear();
+            if !usages.is_empty() {
+                let mut mods: u8 = 0;
+                let mut main_key: Option<u16> = None;
+                for &u in usages {
+                    if (0xE0..=0xE7).contains(&u) {
+                        mods |= 1 << (u - 0xE0);
+                    } else {
+                        main_key = Some(u);
+                    }
+                }
+                cleanup.pressed_keys.insert(main_key.unwrap_or(usages[0]), mods);
+            }
+            universal_hid
+                .set_keyboard_usages(keyboard_service_id, pressed, None)
+                .await
+                .map_err(|e| super::classify_hid_error(e, "keyboard_input"))?;
+            any_down = !usages.is_empty();
+            if *sleep_ms > 0 && !cancellable_sleep(id, Duration::from_millis(*sleep_ms)).await {
+                completed = false;
+                break;
+            }
+        }
+        if any_down {
+            let _ = universal_hid
+                .set_keyboard_usages(keyboard_service_id, BTreeSet::new(), None)
+                .await;
+            cleanup.pressed_keys.clear();
+        }
+        Ok(completed)
+    }
+
     pub(super) async fn execute(
         op: FastOp,
         universal_hid: &mut super::UniversalHidServiceClient<Box<dyn idevice::ReadWrite>>,
@@ -225,42 +387,12 @@ mod fast_input {
         ACTIVE_ID.store(id, Ordering::Release);
         let outcome: Result<bool, super::PublicFailure> = match &op.kind {
             FastOpKind::TypeAscii { keys, inter_key_ms } => {
-                let hold = Duration::from_millis(8);
-                let gap = Duration::from_millis(u64::from((*inter_key_ms).clamp(4, 40)));
-                let mut completed = true;
-                for &(usage, shift) in keys {
-                    if is_cancelled(id) {
-                        completed = false;
-                        break;
-                    }
-                    let mut pressed = BTreeSet::new();
-                    pressed.insert(
-                        super::KeyboardUsage::new(usage)
-                            .map_err(|e| super::classify_hid_error(e.into(), "keyboard_input"))?,
-                    );
-                    if shift {
-                        pressed.insert(
-                            super::KeyboardUsage::new(0xE1)
-                                .map_err(|e| super::classify_hid_error(e.into(), "keyboard_input"))?,
-                        );
-                    }
-                    cleanup.pressed_keys.insert(usage, if shift { 0x02 } else { 0 });
-                    universal_hid
-                        .set_keyboard_usages(keyboard_service_id, pressed, None)
-                        .await
-                        .map_err(|e| super::classify_hid_error(e, "keyboard_input"))?;
-                    let still_ok = cancellable_sleep(id, hold).await;
-                    universal_hid
-                        .set_keyboard_usages(keyboard_service_id, BTreeSet::new(), None)
-                        .await
-                        .map_err(|e| super::classify_hid_error(e, "keyboard_input"))?;
-                    cleanup.pressed_keys.remove(&usage);
-                    if !still_ok || !cancellable_sleep(id, gap).await {
-                        completed = false;
-                        break;
-                    }
-                }
-                Ok(completed)
+                let reports = plan_ascii_reports(keys, *inter_key_ms);
+                run_planned_keyboard_reports(id, &reports, universal_hid, keyboard_service_id, cleanup).await
+            }
+            FastOpKind::TypeLayout { strokes, inter_key_ms } => {
+                let reports = plan_layout_reports(strokes, *inter_key_ms);
+                run_planned_keyboard_reports(id, &reports, universal_hid, keyboard_service_id, cleanup).await
             }
             FastOpKind::TouchPath { steps, hold_start_ms } => {
                 if steps.len() < 2 {
@@ -327,31 +459,13 @@ mod fast_input {
                 }
             }
             FastOpKind::Shortcut(FastShortcut::Spotlight) => {
-                // Native Cmd+Space over HID keyboard (matches RoamRun / Mobile Dive).
+                // Native Cmd+Space over HID keyboard with Left Command pressed BEFORE Space
+                // so iOS UniversalHID applies 0xE3 (byte 28) before 0x2C (byte 5).
                 if is_cancelled(id) {
                     Ok(false)
                 } else {
-                    let mut pressed = BTreeSet::new();
-                    pressed.insert(
-                        super::KeyboardUsage::new(0xE3)
-                            .map_err(|e| super::classify_hid_error(e.into(), "keyboard_input"))?,
-                    );
-                    pressed.insert(
-                        super::KeyboardUsage::new(0x2C)
-                            .map_err(|e| super::classify_hid_error(e.into(), "keyboard_input"))?,
-                    );
-                    cleanup.pressed_keys.insert(0x2C, 0x08);
-                    universal_hid
-                        .set_keyboard_usages(keyboard_service_id, pressed, None)
-                        .await
-                        .map_err(|e| super::classify_hid_error(e, "keyboard_input"))?;
-                    let still_ok = cancellable_sleep(id, Duration::from_millis(65)).await;
-                    universal_hid
-                        .set_keyboard_usages(keyboard_service_id, BTreeSet::new(), None)
-                        .await
-                        .map_err(|e| super::classify_hid_error(e, "keyboard_input"))?;
-                    cleanup.pressed_keys.remove(&0x2C);
-                    Ok(still_ok)
+                    let reports = plan_spotlight_reports();
+                    run_planned_keyboard_reports(id, &reports, universal_hid, keyboard_service_id, cleanup).await
                 }
             }
             FastOpKind::Shortcut(FastShortcut::AppSwitcher) => {
@@ -444,6 +558,45 @@ mod fast_input {
             s.queue.push_back(FastOp {
                 id,
                 kind: FastOpKind::TypeAscii { keys, inter_key_ms },
+                callback: Some(callback),
+            });
+            id
+        });
+        if id != 0 {
+            OP_WAKE.notify_one();
+        }
+        id
+    }
+
+    /// Types an array of 16-bit CLDR layout HID words (`usage | (shift << 8) | (option << 9)`)
+    /// in a single native FFI batch, supporting Arabic and all 115 iOS hardware keyboard layouts.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn phonedive_type_layout(
+        words: *const u16,
+        count: usize,
+        inter_key_ms: u32,
+        callback: FastCallback,
+    ) -> u64 {
+        if words.is_null() || count == 0 || count > 2048 {
+            return 0;
+        }
+        let raw = unsafe { std::slice::from_raw_parts(words, count) };
+        let mut strokes = Vec::with_capacity(count);
+        for &w in raw {
+            let Some(decoded) = decode_layout_word(w) else {
+                return 0;
+            };
+            strokes.push(decoded);
+        }
+        let id = with_state(|s| {
+            if !s.available {
+                return 0;
+            }
+            let id = s.next_id;
+            s.next_id = s.next_id.wrapping_add(1).max(1);
+            s.queue.push_back(FastOp {
+                id,
+                kind: FastOpKind::TypeLayout { strokes, inter_key_ms },
                 callback: Some(callback),
             });
             id
@@ -560,6 +713,8 @@ mod fast_input {
     mod tests {
         use super::*;
 
+        static OWNER_TEST_LOCK: Mutex<()> = Mutex::new(());
+
         #[test]
         fn maps_all_printable_ascii_to_hid_usages() {
             assert_eq!(ascii_to_hid(b'a'), Some((0x04, false)));
@@ -587,6 +742,7 @@ mod fast_input {
 
         #[test]
         fn queue_and_cancel_fire_callback_once() {
+            let _lock = OWNER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             static LAST: AtomicU64 = AtomicU64::new(0);
             extern "C" fn cb(id: u64, ok: bool) {
                 LAST.store(id * 10 + u64::from(ok), Ordering::SeqCst);
@@ -603,6 +759,116 @@ mod fast_input {
             assert!(sid > 0);
             phonedive_cancel_fast_op(sid);
             assert_eq!(LAST.load(Ordering::SeqCst), sid * 10);
+        }
+
+        #[test]
+        fn shifted_keys_and_spotlight_press_modifier_before_key() {
+            // "is:u" -> colon (0x33 + 0xE1) must emit Shift alone BEFORE (0x33, 0xE1),
+            // release 0x33 while keeping 0xE1, then release 0xE1.
+            let keys: Vec<(u16, bool)> = "is:u"
+                .bytes()
+                .map(|b| ascii_to_hid(b).unwrap())
+                .collect();
+            let seq: Vec<Vec<u16>> = plan_ascii_reports(&keys, 8)
+                .into_iter()
+                .map(|(u, _)| u)
+                .collect();
+            assert_eq!(
+                seq,
+                vec![
+                    vec![0x0C],       // i down
+                    vec![],           // i up
+                    vec![0x16],       // s down
+                    vec![],           // s up
+                    vec![0xE1],       // Shift down FIRST
+                    vec![0x33, 0xE1], // ; down while Shift held -> ':'
+                    vec![0xE1],       // ; up while Shift still held
+                    vec![],           // Shift up
+                    vec![0x18],       // u down
+                    vec![],           // u up
+                ]
+            );
+
+            // Consecutive shifted chars ("AB") keep Shift held across both keys.
+            let ab: Vec<(u16, bool)> = "AB".bytes().map(|b| ascii_to_hid(b).unwrap()).collect();
+            let ab_seq: Vec<Vec<u16>> = plan_ascii_reports(&ab, 8)
+                .into_iter()
+                .map(|(u, _)| u)
+                .collect();
+            assert_eq!(
+                ab_seq,
+                vec![
+                    vec![0xE1],
+                    vec![0x04, 0xE1],
+                    vec![0xE1],
+                    vec![0x05, 0xE1],
+                    vec![0xE1],
+                    vec![],
+                ]
+            );
+
+            // Spotlight (Cmd+Space) presses 0xE3 before 0x2C.
+            let spot: Vec<Vec<u16>> = plan_spotlight_reports()
+                .into_iter()
+                .map(|(u, _)| u)
+                .collect();
+            assert_eq!(
+                spot,
+                vec![vec![0xE3], vec![0x2C, 0xE3], vec![0xE3], vec![]]
+            );
+        }
+
+        #[test]
+        fn layout_words_decode_validate_and_sequence_shift_option() {
+            assert_eq!(decode_layout_word(0x0004), Some((0x04, false, false)));
+            assert_eq!(decode_layout_word(0x0133), Some((0x33, true, false)));
+            assert_eq!(decode_layout_word(0x0264), Some((0x64, false, true)));
+            assert_eq!(decode_layout_word(0x0387), Some((0x87, true, true)));
+            assert_eq!(decode_layout_word(0x0404), None); // unknown high modifier bit
+            assert_eq!(decode_layout_word(0x00E1), None); // modifier usage as key rejected
+            assert_eq!(decode_layout_word(0x0000), None); // reserved usage 0 rejected
+
+            let strokes = vec![
+                decode_layout_word(0x0308).unwrap(), // Shift+Option+E
+                decode_layout_word(0x0309).unwrap(), // Shift+Option+F (same mods kept held)
+                decode_layout_word(0x020A).unwrap(), // Option+G (clean release -> Option first)
+                decode_layout_word(0x0004).unwrap(), // plain A
+            ];
+            let seq: Vec<Vec<u16>> = plan_layout_reports(&strokes, 8)
+                .into_iter()
+                .map(|(u, _)| u)
+                .collect();
+            assert_eq!(
+                seq,
+                vec![
+                    vec![0xE1, 0xE2],
+                    vec![0x08, 0xE1, 0xE2],
+                    vec![0xE1, 0xE2],
+                    vec![0x09, 0xE1, 0xE2],
+                    vec![0xE1, 0xE2],
+                    vec![],
+                    vec![0xE2],
+                    vec![0x0A, 0xE2],
+                    vec![0xE2],
+                    vec![],
+                    vec![0x04],
+                    vec![],
+                ]
+            );
+
+            static LAYOUT_CB: AtomicU64 = AtomicU64::new(0);
+            extern "C" fn cb(id: u64, ok: bool) {
+                LAYOUT_CB.store(id * 10 + u64::from(ok), Ordering::SeqCst);
+            }
+            let _lock = OWNER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let _owner = Owner::register().unwrap();
+            let bad = [0x0404u16];
+            assert_eq!(phonedive_type_layout(bad.as_ptr(), bad.len(), 8, cb), 0);
+            let good = [0x0133u16, 0x0204u16, 0x0305u16];
+            let id = phonedive_type_layout(good.as_ptr(), good.len(), 8, cb);
+            assert!(id > 0);
+            phonedive_cancel_fast_op(id);
+            assert_eq!(LAYOUT_CB.load(Ordering::SeqCst), id * 10);
         }
     }
 }

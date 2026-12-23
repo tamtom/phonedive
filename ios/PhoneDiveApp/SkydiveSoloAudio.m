@@ -2,7 +2,8 @@
 #import "SkydiveSoloAudio.h"
 #import <mach/mach_time.h>
 
-enum { SkydiveRate = 48000, SkydivePacket = SkydiveRate / 100, SkydiveCapacity = SkydivePacket * 12 };
+// Keep a 333 ms ScreenCaptureKit capture burst (16,000 samples @ 48 kHz) plus headroom.
+enum { SkydiveRate = 48000, SkydivePacket = SkydiveRate / 100, SkydiveCapacity = SkydivePacket * 48 };
 
 @interface SkydiveInputQueue : NSObject {
 @public
@@ -44,7 +45,10 @@ enum { SkydiveRate = 48000, SkydivePacket = SkydiveRate / 100, SkydiveCapacity =
     if (!enabled || !recording || stopped || !deliver || !pcm.length) return;
     if (pcm.length % sizeof(int16_t)) { status = kAudio_ParamError; return; }
     const double now = NSProcessInfo.processInfo.systemUptime;
-    if (count && now - lastPush > 0.2) {
+    // A 333 ms buffer leaves a fraction of one 10 ms packet (160 samples). Keep that
+    // tail for the next buffer without extending the lifetime of a full-packet backlog.
+    const double expiry = count < SkydivePacket ? 0.5 : 0.2;
+    if (count && now - lastPush > expiry) {
         dropped += count;
         count = head = 0;
     }

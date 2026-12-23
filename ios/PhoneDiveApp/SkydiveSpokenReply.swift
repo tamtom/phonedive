@@ -147,6 +147,7 @@ final class SkydiveSpokenReply {
 
     private var now: Double { ProcessInfo.processInfo.systemUptime }
     private var isSpeaking: Bool { synthesizer.isSpeaking || now < playingUntil }
+    var isTalking: Bool { !voicedText.isEmpty || isSpeaking }
 
     /// Headphones / Bluetooth hands-free don't leak speaker audio back into the microphone.
     private static var usingHeadphones: Bool {

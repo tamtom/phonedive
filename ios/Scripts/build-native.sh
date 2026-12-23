@@ -139,8 +139,99 @@ patch('Vendor/idevice/idevice/src/services/core_device/hid.rs', [
 patch('Rust/DeviceHubFFI/src/protocol.rs', [
     ('use std::{\n    collections::',
      '#[path = "pair-setup.rs"]\nmod setup;\n\nuse std::{\n    collections::'),
-    ('tokio::time::sleep(INPUT_TAP_HOLD).await;',
-     'tokio::time::sleep(Duration::from_millis(15)).await;'),
+    ('''        KeyboardIntent::Tap { usage, modifiers } => {
+            if next.insert(usage, modifiers).is_some() {
+                return Err(invalid_keyboard_transition());
+            }
+            sink.replace(keyboard_usages(&next)?)
+                .await
+                .map_err(|error| classify_hid_error(error, "keyboard_input"))?;
+            cleanup.pressed_keys = next;
+            tokio::time::sleep(INPUT_TAP_HOLD).await;
+            sink.replace(keyboard_usages(&previous)?)
+                .await
+                .map_err(|error| classify_hid_error(error, "keyboard_input"))?;
+            cleanup.pressed_keys = previous;
+        }''',
+     '''        KeyboardIntent::Tap { usage, modifiers } => {
+            if next.insert(usage, modifiers).is_some() {
+                return Err(invalid_keyboard_transition());
+            }
+            let prev_usages = keyboard_usages(&previous)?;
+            let next_usages = keyboard_usages(&next)?;
+            let mod_only = if modifiers != 0 {
+                let mut m = prev_usages.clone();
+                for bit in 0..8 {
+                    if modifiers & (1 << bit) != 0 {
+                        m.insert(
+                            KeyboardUsage::new(0xE0 + bit)
+                                .map_err(|error| classify_hid_error(error.into(), "keyboard_input"))?,
+                        );
+                    }
+                }
+                (m != prev_usages).then_some(m)
+            } else {
+                None
+            };
+            if let Some(ref mod_usages) = mod_only {
+                sink.replace(mod_usages.clone())
+                    .await
+                    .map_err(|error| classify_hid_error(error, "keyboard_input"))?;
+                tokio::time::sleep(Duration::from_millis(14)).await;
+            }
+            if let Err(error) = sink.replace(next_usages).await {
+                if mod_only.is_some() {
+                    let _ = sink.replace(prev_usages).await;
+                }
+                return Err(classify_hid_error(error, "keyboard_input"));
+            }
+            cleanup.pressed_keys = next;
+            tokio::time::sleep(Duration::from_millis(18)).await;
+            if let Some(mod_usages) = mod_only {
+                sink.replace(mod_usages)
+                    .await
+                    .map_err(|error| classify_hid_error(error, "keyboard_input"))?;
+                tokio::time::sleep(Duration::from_millis(8)).await;
+            }
+            sink.replace(prev_usages)
+                .await
+                .map_err(|error| classify_hid_error(error, "keyboard_input"))?;
+            cleanup.pressed_keys = previous;
+        }'''),
+    ('''        assert_eq!(
+            keyboard.attempts,
+            vec![vec![0x04, 0x05, 0xE0, 0xE1], vec![0x05, 0xE1]]
+        );''',
+     '''        assert_eq!(
+            keyboard.attempts,
+            vec![
+                vec![0x05, 0xE0, 0xE1],
+                vec![0x04, 0x05, 0xE0, 0xE1],
+                vec![0x05, 0xE0, 0xE1],
+                vec![0x05, 0xE1],
+            ]
+        );'''),
+    ('''        let mut failed_keyboard = MockKeyboardStateSink {
+            fail_at: Some(2),
+            ..Default::default()
+        };''',
+     '''        let mut failed_keyboard = MockKeyboardStateSink {
+            fail_at: Some(4),
+            ..Default::default()
+        };'''),
+    ('''        assert_eq!(
+            failed_keyboard.attempts,
+            vec![vec![0x04, 0xE0, 0xE7], Vec::new()]
+        );''',
+     '''        assert_eq!(
+            failed_keyboard.attempts,
+            vec![
+                vec![0xE0, 0xE7],
+                vec![0x04, 0xE0, 0xE7],
+                vec![0xE0, 0xE7],
+                Vec::new(),
+            ]
+        );'''),
     ('    emitter.listener_ready(port)?;',
      '''    emitter.listener_ready(port)?;
     let code = PairableHost::<RpPairingSocket<TcpStream>>::new_code();

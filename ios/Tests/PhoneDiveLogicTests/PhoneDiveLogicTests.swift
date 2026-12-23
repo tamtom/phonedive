@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 import Testing
 @testable import PhoneDiveLogic
@@ -888,5 +889,126 @@ struct CanvasDrawingTests {
             return Int16(bitPattern: lo | hi)
         }
         #expect(decoded == [0, 32767, -32767, 32767, -32767, 0, 0])
+    }
+
+    @Test("TypingLayout loads 115 CLDR layouts including Arabic, normalizes smart quotes, and chunks safely")
+    func typingLayoutLoadsAndEncodes() {
+        #expect(TypingLayout.layouts.count == 115)
+        let us = TypingLayout.selected(TypingLayout.defaultID)
+        #expect(us.id == "en-t-k0-osx")
+
+        // "is:unread" -> colon uses 0x0133 (Shift + semicolon usage 0x33)
+        let query = us.strokes(for: "is:unread")
+        #expect(query != nil)
+        #expect(query?.contains(0x0133) == true)
+
+        // Smart punctuation normalizes cleanly before layout lookup
+        let normalized = TypingLayout.plain("it\u{2019}s \u{201C}live\u{201D} \u{2014} ok\u{2026}\u{00A0}now")
+        #expect(normalized == "it's \"live\" - ok... now")
+        #expect(us.strokes(for: normalized) != nil)
+
+        // Arabic CLDR layout encodes Arabic script natively over HID
+        let ar = TypingLayout.selected("ar-t-k0-osx")
+        #expect(ar.id == "ar-t-k0-osx")
+        let arStrokes = ar.strokes(for: "مرحبا")
+        #expect(arStrokes != nil && arStrokes!.count >= 5)
+
+        // Chunking never splits graphemes and stays within maxChunkStrokes
+        let longText = String(repeating: "abc ", count: 50)
+        let chunks = us.chunkedStrokes(for: longText, maxChunkStrokes: 64)
+        #expect(chunks != nil && chunks!.count >= 3)
+        #expect(chunks!.allSatisfy { $0.count <= 64 })
+
+        // Missing characters return nil and produce an actionable refusal naming them
+        #expect(us.strokes(for: "hello 🚀") == nil)
+        #expect(us.refusal("hello 🚀").contains("🚀"))
+
+        // On-screen keyboard mode refuses HID strokes
+        #expect(TypingLayout.screen.strokes(for: "abc") == nil)
+    }
+
+    @Test("ScreenPatch detects local tap changes, ignores tiny cursor blinks, and compensates vertical drags")
+    func screenPatchGuardsAndDragDeadzone() {
+        func makeSolidImage(width: Int, height: Int, gray: UInt8, rect: CGRect? = nil, rectGray: UInt8 = 0) -> CGImage {
+            var buf = [UInt8](repeating: gray, count: width * height)
+            let ctx = CGContext(
+                data: &buf,
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bytesPerRow: width,
+                space: CGColorSpaceCreateDeviceGray(),
+                bitmapInfo: 0
+            )!
+            if let r = rect {
+                ctx.setFillColor(gray: CGFloat(rectGray) / 255.0, alpha: 1.0)
+                ctx.fill(r)
+            }
+            return ctx.makeImage()!
+        }
+
+        let base = makeSolidImage(width: 400, height: 800, gray: 220)
+        let same = makeSolidImage(width: 400, height: 800, gray: 220)
+        // Identical screen -> delta 0 and outline does not differ
+        #expect((ScreenPatch.change(base, same, x: 0.5, y: 0.5) ?? -1) == 0)
+        #expect(ScreenPatch.differs(ScreenPatch.outline(base), ScreenPatch.outline(same)) == false)
+
+        // Button region changes drastically at (0.5, 0.5) -> local delta > 34
+        let changedButton = makeSolidImage(
+            width: 400, height: 800, gray: 220,
+            rect: CGRect(x: 140, y: 360, width: 120, height: 80), rectGray: 20
+        )
+        let deltaAtButton = ScreenPatch.change(base, changedButton, x: 0.5, y: 0.5) ?? 0
+        let deltaFarAway = ScreenPatch.change(base, changedButton, x: 0.1, y: 0.1) ?? 999
+        #expect(deltaAtButton > 34.0)
+        #expect(deltaFarAway < 1.0)
+        #expect(ScreenPatch.differs(ScreenPatch.outline(base), ScreenPatch.outline(changedButton)) == true)
+
+        // Status bar change in top 7% is excluded from outline
+        let statusBarOnly = makeSolidImage(
+            width: 400, height: 800, gray: 220,
+            rect: CGRect(x: 0, y: 760, width: 400, height: 40), rectGray: 0
+        )
+        #expect(ScreenPatch.differs(ScreenPatch.outline(base), ScreenPatch.outline(statusBarOnly)) == false)
+
+        // Vertical drag deadzone compensation applies +/-0.0115 vertically and 0 horizontally
+        #expect(ScreenPatch.verticalDragDeadzoneAdjustment(fromX: 0.5, fromY: 0.3, toX: 0.5, toY: 0.6) == 0.0115)
+        #expect(ScreenPatch.verticalDragDeadzoneAdjustment(fromX: 0.5, fromY: 0.6, toX: 0.5, toY: 0.3) == -0.0115)
+        #expect(ScreenPatch.verticalDragDeadzoneAdjustment(fromX: 0.2, fromY: 0.5, toX: 0.8, toY: 0.5) == 0)
+    }
+
+    @Test("SelfEchoFilter drops speaker echoes within expiry and admits short replies or new commands")
+    func selfEchoFilterBehavior() {
+        var filter = SelfEchoFilter()
+        filter.recordSpoken("The battery is at eighty four percent right now", at: 100.0)
+        // High-overlap echo while recent -> dropped
+        #expect(filter.isEcho("battery is at eighty four percent", at: 102.0) == true)
+        // Short 1-word command ("stop" / "yes") is never dropped
+        #expect(filter.isEcho("stop", at: 102.0) == false)
+        // Unrelated user command -> admitted
+        #expect(filter.isEcho("open WhatsApp and message Omar", at: 102.0) == false)
+        // After expiry window (5 + 0.5*8 = 9s -> expires at 109s) -> admitted
+        #expect(filter.isEcho("battery is at eighty four percent", at: 112.0) == false)
+    }
+
+    @Test("SkydiveQuietLimit respects 120s inactivity and active sound")
+    func skydiveQuietLimitChecks() {
+        #expect(SkydiveQuietLimit.isOver(119.9, sound: false) == false)
+        #expect(SkydiveQuietLimit.isOver(120.0, sound: false) == true)
+        #expect(SkydiveQuietLimit.isOver(180.0, sound: true) == false)
+    }
+
+    @Test("OpenRouterProbeEvaluator detects 0-1000 hit, raw-pixel scale mismatch, and misses")
+    func openRouterProbeVerdicts() {
+        // Key 6 is at normalized x: 0.68...0.92, y: 0.52...0.62 -> center (800, 570)
+        #expect(OpenRouterProbeEvaluator.evaluate(replyText: "tap 800 570", imageWidth: 471, imageHeight: 1024) == .hit)
+        // Markdown backticks around command still parse cleanly
+        #expect(OpenRouterProbeEvaluator.evaluate(replyText: "`tap 800 570`", imageWidth: 471, imageHeight: 1024) == .hit)
+        // Raw pixel coordinates of key 6 on 471x1024 -> (377, 584): misses 0-1000, hits pixel scale!
+        #expect(OpenRouterProbeEvaluator.evaluate(replyText: "tap 377 584", imageWidth: 471, imageHeight: 1024) == .wrongScalePixels)
+        // Wrong key (key 1 at 200, 450)
+        #expect(OpenRouterProbeEvaluator.evaluate(replyText: "tap 200 450", imageWidth: 471, imageHeight: 1024) == .missed("tap 200 450"))
+        // Prose with no command
+        #expect(OpenRouterProbeEvaluator.evaluate(replyText: "I see a keypad.", imageWidth: 471, imageHeight: 1024) == .missed("I see a keypad."))
     }
 }
