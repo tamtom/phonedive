@@ -6,13 +6,17 @@ import android.annotation.SuppressLint
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PixelFormat
+import android.graphics.RadialGradient
 import android.graphics.Rect
 import android.graphics.RectF
+import android.graphics.Shader
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Handler
@@ -40,6 +44,7 @@ import kotlinx.coroutines.withContext
 import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.cos
+import kotlin.math.hypot
 import kotlin.math.sin
 
 /** Minimal, clear pill states — IDLE and WAKE collapse into a sleek 44dp orb with zero text clutter. */
@@ -600,12 +605,34 @@ class Overlay(private val svc: AgentService) {
     private data class ArrowMark(val x1: Float, val y1: Float, val x2: Float, val y2: Float, val label: String?)
     private data class BoxMark(val rect: Rect, val label: String?)
     private data class InkMark(val path: Path, val color: Int, val widthPx: Float)
+    private data class Sparkle(val x: Float, val y: Float, val dx: Float, val dy: Float, val color: Int, val bornAt: Long)
 
     private inner class CanvasView(context: Context) : View(context) {
         private var cx = -1f; private var cy = -1f
         private var cursorAlpha = 0f
         private var cursorScale = 1f
+        private var cursorTilt = 0f
         private var lastMove = 0L
+        private val cursorBitmap: Bitmap? = runCatching {
+            BitmapFactory.decodeResource(context.resources, R.drawable.ic_cursor_glider)
+        }.getOrNull()
+        private val cursorW = dp(CURSOR_W_DP)
+        private val cursorH = dp(CURSOR_W_DP * CURSOR_ASPECT)
+        private val cursorPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+        private val cursorShadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            shader = RadialGradient(
+                cursorW * 0.46f,
+                cursorH * 0.56f,
+                cursorW * 0.42f,
+                intArrayOf(0x3D0F172A, 0x1A0F172A, 0x000F172A),
+                floatArrayOf(0f, 0.55f, 1f),
+                Shader.TileMode.CLAMP,
+            )
+        }
+        private val cursorDest = RectF()
+        private val sparklePath = Path()
+        private val trail = ArrayList<Triple<Float, Float, Long>>()
+        private val sparkles = ArrayList<Sparkle>()
         private val ripples = ArrayList<Triple<Float, Float, Long>>()
         private val marks = ArrayList<Triple<Float, Float, String?>>()
         private val boxes = ArrayList<BoxMark>()
@@ -621,33 +648,102 @@ class Overlay(private val svc: AgentService) {
         private val pillAt = IntArray(2)
         private var animator: ValueAnimator? = null
         private var pressAnim: ValueAnimator? = null
+        private val fadeCursor = Runnable { invalidate() }
 
         fun reset() {
-            cx = -1f; cursorAlpha = 0f; ripples.clear(); marks.clear()
+            animator?.cancel(); pressAnim?.cancel(); removeCallbacks(fadeCursor)
+            cx = -1f; cursorAlpha = 0f; cursorScale = 1f; cursorTilt = 0f
+            trail.clear(); sparkles.clear(); ripples.clear(); marks.clear()
             boxes.clear(); arrows.clear(); inks.clear(); bubbleText = null
         }
 
         fun flyTo(x: Float, y: Float, press: Boolean) {
             animator?.cancel()
-            if (cx < 0) { cx = x; cy = y }
+            removeCallbacks(fadeCursor)
+            val hadPos = cx >= 0f
+            if (!hadPos) { cx = x; cy = y }
             val sx = cx; val sy = cy
+            val dx = x - sx; val dy = y - sy
+            val dist = hypot(dx, dy)
+            val peakTilt = if (dist > dp(14f)) ((dx / dist) * 10f - (dy / dist) * 4f).coerceIn(-12f, 12f) else 0f
             cursorAlpha = 1f
             lastMove = SystemClock.uptimeMillis()
+            if (hadPos && dist > dp(10f)) {
+                recordTrail(sx, sy, lastMove)
+            }
             animator = ValueAnimator.ofFloat(0f, 1f).apply {
-                duration = 130
+                duration = 140
                 interpolator = DecelerateInterpolator()
-                addUpdateListener { cx = sx + (x - sx) * it.animatedFraction; cy = sy + (y - sy) * it.animatedFraction; invalidate() }
+                addUpdateListener {
+                    val f = it.animatedFraction
+                    cx = sx + dx * f
+                    cy = sy + dy * f
+                    cursorTilt = peakTilt * sin(f * Math.PI).toFloat()
+                    if (hadPos && dist > dp(10f)) recordTrail(cx, cy, SystemClock.uptimeMillis())
+                    invalidate()
+                }
                 start()
             }
             if (press) {
                 pressAnim?.cancel()
-                pressAnim = ValueAnimator.ofFloat(0.76f, 1.0f).apply {
-                    duration = 180
-                    interpolator = android.view.animation.OvershootInterpolator(2f)
+                pressAnim = ValueAnimator.ofFloat(0.78f, 1.0f).apply {
+                    duration = 200
+                    interpolator = android.view.animation.OvershootInterpolator(2.3f)
                     addUpdateListener { cursorScale = it.animatedValue as Float; invalidate() }
                     start()
                 }
+                spawnSparkles(x, y, lastMove)
             }
+            postDelayed(fadeCursor, CURSOR_IDLE_MS + 30L)
+        }
+
+        private fun recordTrail(x: Float, y: Float, now: Long) {
+            val fx = if (width > 0 && x + cursorW > width - dp(4f)) -1f else 1f
+            val nearBottom = height > 0 && y + cursorH > height - dp(4f)
+            val tx = x + fx * cursorW * (if (nearBottom) 0.58f else 0.56f)
+            val ty = y + cursorH * (if (nearBottom) -0.34f else 0.58f)
+            val prev = trail.lastOrNull()
+            if (prev == null || hypot(tx - prev.first, ty - prev.second) >= dp(5f)) {
+                trail += Triple(tx, ty, now)
+                while (trail.size > 12) trail.removeAt(0)
+            }
+        }
+
+        private fun spawnSparkles(x: Float, y: Float, now: Long) {
+            val spread = dp(20f)
+            val colors = intArrayOf(0xFFFBBF24.toInt(), 0xFF38BDF8.toInt(), 0xFFFB7185.toInt(), Color.WHITE)
+            val angles = doubleArrayOf(-2.45, -1.35, -0.35, 2.35)
+            for (i in angles.indices) {
+                val r = spread * (0.85f + (i % 2) * 0.3f)
+                sparkles += Sparkle(
+                    x = x,
+                    y = y,
+                    dx = (cos(angles[i]) * r).toFloat(),
+                    dy = (sin(angles[i]) * r).toFloat(),
+                    color = colors[i],
+                    bornAt = now,
+                )
+            }
+            while (sparkles.size > 16) sparkles.removeAt(0)
+        }
+
+        private fun drawSparkle(canvas: Canvas, x: Float, y: Float, r: Float, color: Int, alpha: Int) {
+            val inner = r * 0.32f
+            sparklePath.reset()
+            sparklePath.moveTo(x, y - r)
+            sparklePath.lineTo(x + inner, y - inner)
+            sparklePath.lineTo(x + r, y)
+            sparklePath.lineTo(x + inner, y + inner)
+            sparklePath.lineTo(x, y + r)
+            sparklePath.lineTo(x - inner, y + inner)
+            sparklePath.lineTo(x - r, y)
+            sparklePath.lineTo(x - inner, y - inner)
+            sparklePath.close()
+            stroke.color = Color.argb((alpha * 0.7f).toInt(), 15, 23, 42)
+            stroke.strokeWidth = dp(1.8f)
+            canvas.drawPath(sparklePath, stroke)
+            fill.color = Color.argb(alpha, Color.red(color), Color.green(color), Color.blue(color))
+            canvas.drawPath(sparklePath, fill)
         }
 
         fun ripple(x: Float, y: Float) { ripples += Triple(x, y, SystemClock.uptimeMillis()); invalidate() }
@@ -747,33 +843,83 @@ class Overlay(private val svc: AgentService) {
                 again = true
             }
 
-            // 6. Expressive Skydive Vector Pointer (flips cleanly near right/bottom screen edges)
+            // 6. Cute PhoneDive Sunny Sky Glider Cursor + Soft Contrail Ribbon + Tap Sparkles
+            trail.removeAll { now - it.third > 240 }
+            if (trail.size >= 2) {
+                for (i in 1 until trail.size) {
+                    val p0 = trail[i - 1]
+                    val p1 = trail[i]
+                    val age = ((now - p1.third) / 240f).coerceIn(0f, 1f)
+                    val progress = i / trail.size.toFloat()
+                    val a = ((1f - age) * progress * 155f).toInt()
+                    if (a > 4) {
+                        val w = dp(1.5f + 3.5f * progress * (1f - age))
+                        stroke.color = Color.argb(a, 56, 189, 248)
+                        stroke.strokeWidth = w + dp(2f)
+                        canvas.drawLine(p0.first, p0.second, p1.first, p1.second, stroke)
+                        stroke.color = Color.argb((a * 1.15f).toInt().coerceAtMost(215), 255, 255, 255)
+                        stroke.strokeWidth = w
+                        canvas.drawLine(p0.first, p0.second, p1.first, p1.second, stroke)
+                    }
+                }
+                again = true
+            }
+
+            sparkles.removeAll { now - it.bornAt > 340 }
+            for (s in sparkles) {
+                val t = ((now - s.bornAt) / 340f).coerceIn(0f, 1f)
+                val easeOut = 1f - (1f - t) * (1f - t)
+                val sx = s.x + s.dx * easeOut
+                val sy = s.y + s.dy * easeOut
+                val r = dp(5.5f) * sin(t * Math.PI).toFloat().coerceAtLeast(0f)
+                val alpha = ((1f - t) * 240f).toInt()
+                if (r > 0.5f && alpha > 6) drawSparkle(canvas, sx, sy, r, s.color, alpha)
+                again = true
+            }
+
             if (cx >= 0 && cursorAlpha > 0f) {
-                if (now - lastMove > 4500) cursorAlpha = (cursorAlpha - 0.05f).coerceAtLeast(0f)
-                val flipX = if (cx + dp(36f) > width) -1f else 1f
-                val flipY = if (cy + dp(36f) > height) -1f else 1f
+                if (now - lastMove > CURSOR_IDLE_MS) cursorAlpha = (cursorAlpha - 0.05f).coerceAtLeast(0f)
+                val flipX = if (cx + cursorW > width - dp(4f)) -1f else 1f
+                val bottomDive = if (cy + cursorH > height - dp(4f)) -75f else 0f
+                val a = (255 * cursorAlpha).toInt()
+                val bmp = cursorBitmap
                 canvas.save()
                 canvas.translate(cx, cy)
-                canvas.scale(flipX * cursorScale, flipY * cursorScale)
-                val ptr = Path().apply {
-                    moveTo(0f, 0f)
-                    lineTo(0f, dp(24f))
-                    lineTo(dp(6.5f), dp(18.5f))
-                    lineTo(dp(11.5f), dp(27f))
-                    lineTo(dp(15.5f), dp(25f))
-                    lineTo(dp(10.5f), dp(16.5f))
-                    lineTo(dp(18.5f), dp(16.5f))
-                    close()
+                if (bmp != null) {
+                    canvas.scale(flipX * cursorScale, cursorScale)
+                    canvas.rotate(bottomDive + cursorTilt * flipX)
+                    cursorShadowPaint.alpha = a
+                    canvas.drawCircle(cursorW * 0.46f, cursorH * 0.56f, cursorW * 0.42f, cursorShadowPaint)
+                    cursorDest.set(
+                        -cursorW * CURSOR_TIP_X,
+                        -cursorH * CURSOR_TIP_Y,
+                        cursorW * (1f - CURSOR_TIP_X),
+                        cursorH * (1f - CURSOR_TIP_Y),
+                    )
+                    cursorPaint.alpha = a
+                    canvas.drawBitmap(bmp, null, cursorDest, cursorPaint)
+                } else {
+                    val flipY = if (cy + dp(36f) > height) -1f else 1f
+                    canvas.scale(flipX * cursorScale, flipY * cursorScale)
+                    val ptr = Path().apply {
+                        moveTo(0f, 0f)
+                        lineTo(0f, dp(24f))
+                        lineTo(dp(6.5f), dp(18.5f))
+                        lineTo(dp(11.5f), dp(27f))
+                        lineTo(dp(15.5f), dp(25f))
+                        lineTo(dp(10.5f), dp(16.5f))
+                        lineTo(dp(18.5f), dp(16.5f))
+                        close()
+                    }
+                    stroke.color = Color.argb(a, 15, 23, 42); stroke.strokeWidth = dp(3.5f)
+                    canvas.drawPath(ptr, stroke)
+                    fill.color = Color.argb(a, 59, 130, 246)
+                    canvas.drawPath(ptr, fill)
+                    stroke.color = Color.argb(a, 255, 255, 255); stroke.strokeWidth = dp(1.6f)
+                    canvas.drawPath(ptr, stroke)
                 }
-                val a = (255 * cursorAlpha).toInt()
-                stroke.color = Color.argb(a, 15, 23, 42); stroke.strokeWidth = dp(3.5f)
-                canvas.drawPath(ptr, stroke)
-                fill.color = Color.argb(a, 59, 130, 246)
-                canvas.drawPath(ptr, fill)
-                stroke.color = Color.argb(a, 255, 255, 255); stroke.strokeWidth = dp(1.6f)
-                canvas.drawPath(ptr, stroke)
                 canvas.restore()
-                if (now - lastMove > 4500 && cursorAlpha > 0f) again = true
+                if (now - lastMove > CURSOR_IDLE_MS && cursorAlpha > 0f) again = true
             }
 
             // 7. Live Transcript / Status Bubble
@@ -1030,5 +1176,14 @@ class Overlay(private val svc: AgentService) {
         }
     }
 
-    private companion object { const val PILL_H = 44f; const val ANIM_MS = 240L; const val MIN_DWELL_MS = 280L }
+    private companion object {
+        const val PILL_H = 44f
+        const val ANIM_MS = 240L
+        const val MIN_DWELL_MS = 280L
+        const val CURSOR_W_DP = 40f
+        const val CURSOR_ASPECT = 228f / 256f
+        const val CURSOR_TIP_X = 0.0436f
+        const val CURSOR_TIP_Y = 0.0489f
+        const val CURSOR_IDLE_MS = 4500L
+    }
 }

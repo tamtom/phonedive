@@ -116,8 +116,6 @@ class GeminiLiveClient(
     @Volatile private var confirmBox: CompletableDeferred<Boolean>? = null
     @Volatile private var confirmShownAt = 0L
     @Volatile private var confirmHeardStart = false
-    private var approvedRisk: String? = null
-    private var approvedUntil = 0L
     private val cancelledToolCallIds = java.util.Collections.synchronizedSet(HashSet<String>())
     @Volatile private var activeToolCallId: String? = null
 
@@ -128,6 +126,7 @@ class GeminiLiveClient(
 
     /** Opens or closes the microphone. [hold] keeps it open until [releaseHold] (push-to-talk). */
     override fun setMicActive(active: Boolean, hold: Boolean) {
+        if (active && svc.prefs.micMode == "type") return
         holdOpen = active && hold
         if (micStreaming == active) return
         micStreaming = active
@@ -329,7 +328,7 @@ class GeminiLiveClient(
 
     private fun buildSetupFrame(): String {
         val behavior = if (reasoning == "MINIMAL") "BLOCKING" else "NON_BLOCKING"
-        val sys = LivePrompt.systemInstruction(ModelPromptProfile.GEMINI_LIVE, svc.prefs.quietAfterActions, svc.prefs.languageMode) +
+        val sys = LivePrompt.systemInstruction(ModelPromptProfile.GEMINI_LIVE, svc.prefs.quietAfterActions, svc.prefs.languageMode, svc.prefs.yoloMode) +
             conversationContext().let { if (it.isEmpty()) "" else "\n\n$it" }
 
         val tools = JSONArray().put(JSONObject().put("functionDeclarations", JSONArray()
@@ -770,13 +769,14 @@ class GeminiLiveClient(
                 }
                 "clear" -> { svc.overlay.clearMarks(); log += "cleared" }
                 else -> {
-                    val risk = Safety.risk(cmd, currentObs, svc)
+                    val yolo = svc.prefs.yoloMode
+                    val risk = if (yolo) null else Safety.risk(cmd, currentObs, svc)
                     if (risk != null && !confirmRisk(risk)) {
                         log += "${cmd.raw} -> THE USER DECLINED. Do not try this action again."
                         break
                     }
                     if (interrupted()) break
-                    val out = svc.executor.run(cmd, currentObs, allowSensitive = risk != null)
+                    val out = svc.executor.run(cmd, currentObs, allowSensitive = yolo || risk != null)
                     if (out.ok && !interrupted()) recorder.did(cmd.raw)
                     log += "${cmd.raw} -> ${out.note}"
                     if (!out.ok || interrupted()) break
@@ -832,31 +832,21 @@ class GeminiLiveClient(
      */
     private fun spokenAnswer(text: String): Boolean? = Words.strictSpokenConfirm(text)
 
-    /** 6-second Skydive-style auto-proceed cooldown for irreversible actions (cancel by tap or saying No/Cancel/Stop; passwords still require explicit Yes). */
     private suspend fun confirmRisk(risk: String): Boolean {
-        val riskCategory = Safety.category(risk)
         val arabic = svc.prefs.languageMode == "ar" || (svc.prefs.languageMode == "auto" && svc.agent.userArabic)
-        // Multi-step delete/send confirmation dialogs share one 25-second category approval so it doesn't stall 3x in a row.
-        if (riskCategory == approvedRisk && SystemClock.uptimeMillis() < approvedUntil) return true
-        val autoProceed = !Safety.requiresManualApproval(risk)
-        val cooldownSec = if (autoProceed) Safety.AUTO_PROCEED_SEC else 0
         val question = if (risk.startsWith("!")) Prompt.confirmQuestion(svc, arabic, risk.drop(1)) else Prompt.riskyTap(svc, arabic, risk)
-        L.i(TAG, "live: waiting for user (autoProceed=$autoProceed): $question")
         val box = CompletableDeferred<Boolean>()
         confirmHeardStart = false
         confirmShownAt = SystemClock.uptimeMillis()
         confirmBox = box
-        if (!micStreaming) setMicActive(true)
+        if (!micStreaming && svc.prefs.micMode != "type") setMicActive(true)
         onState(AgentState.WAITING, null)
-        svc.overlay.showConfirm(question, Prompt.yes(svc, arabic), Prompt.no(svc, arabic), autoProceedSec = cooldownSec)
-        val cue = if (autoProceed) Strings.of(svc, arabic).getString(R.string.confirm_cue_countdown_fmt, question.trimEnd('?', '؟'), cooldownSec) else question
-        svc.voice.sayCue(cue)
-        val timeoutMs = if (autoProceed) cooldownSec * 1000L else CONFIRM_TIMEOUT_MS
-        val ok = withTimeoutOrNull(timeoutMs) { box.await() } ?: autoProceed
+        svc.overlay.showConfirm(question, Prompt.yes(svc, arabic), Prompt.no(svc, arabic), autoProceedSec = 0)
+        svc.voice.sayCue(question)
+        val ok = withTimeoutOrNull(CONFIRM_TIMEOUT_MS) { box.await() } ?: false
         confirmBox = null
         svc.overlay.hideConfirm()
         lastActivityAt = SystemClock.uptimeMillis()
-        if (ok) { approvedRisk = riskCategory; approvedUntil = lastActivityAt + 25_000 }
         L.i(TAG, "live: confirm result: ${if (ok) "approved" else "cancelled"}")
         return ok
     }

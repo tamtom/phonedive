@@ -239,6 +239,7 @@ class SkydiveAuth(private val prefs: Prefs) {
             earlier = earlier,
             aloud = aloud,
             languageMode = languageMode,
+            yoloMode = prefs.yoloMode,
         )
         val body = JSONObject()
             .put(

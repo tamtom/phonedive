@@ -117,6 +117,7 @@ class SkydiveClient(
     @Volatile private var viewRevision = 0L
     private var originSec = 0.0
     @Volatile private var sentAtSec = 0.0
+    @Volatile private var captureAtSec = 0.0
     @Volatile private var fenceAtSec = 0.0
     @Volatile private var switchedAtSec = 0.0
     @Volatile private var movedAtSec = 0.0
@@ -133,9 +134,20 @@ class SkydiveClient(
     @Volatile private var confirmBox: CompletableDeferred<Boolean>? = null
     private val confirmWithdrawn = AtomicBoolean(false)
 
+    private var startupMs = 0L
+    private val firstFrame = java.util.concurrent.atomic.AtomicBoolean()
+    private fun frameSent() {
+        if (firstFrame.compareAndSet(false, true)) {
+            L.i(TAG, "PD_METRIC first_frame_ms=${SystemClock.uptimeMillis() - startupMs}")
+        }
+        queued.getAndSet(null)?.let { text -> scope.launch { sendText(text) } }
+    }
+
     private fun nowSec(): Double = SystemClock.uptimeMillis() / 1000.0
 
     override fun start() {
+        startupMs = SystemClock.uptimeMillis()
+        firstFrame.set(false)
         closed = false
         rejoins = 0
         lastAnswer = null
@@ -148,6 +160,7 @@ class SkydiveClient(
     }
 
     override fun setMicActive(active: Boolean, hold: Boolean) {
+        if (active && svc.prefs.micMode == "type") return
         micStreaming = active
         sessionMic.setMuted(!active)
         if (this.active && !sessionMic.connected) {
@@ -157,8 +170,15 @@ class SkydiveClient(
 
     override fun releaseHold() {}
 
+    private val queued = java.util.concurrent.atomic.AtomicReference<String?>(null)
+
     override fun sendText(text: String) {
         val words = text.trim()
+        if (closed || words.isEmpty() || words.toByteArray().size > 4096) return
+        if (!active || !scene.shown) {
+            queued.set(words)
+            return
+        }
         val dc = dataChannel ?: return
         if (!active || words.isEmpty() || words.toByteArray(Charsets.UTF_8).size > 4096 || dc.state() != DataChannel.State.OPEN) {
             return
@@ -194,6 +214,7 @@ class SkydiveClient(
 
     override fun close() {
         closed = true
+        queued.set(null)
         sessionJob?.cancel()
         sessionJob = null
         teardownConnection(releaseProjection = true)
@@ -301,6 +322,9 @@ class SkydiveClient(
         audioDeviceModule = adm
 
         val projectionGrant = svc.pendingProjectionIntent?.also { svc.pendingProjectionIntent = null }
+        if (projectionGrant == null && screenCapturer == null && !svc.prefs.screenshotConsent) {
+            throw SkydiveAuthException(uiRes.getString(R.string.share_failed), accountIssue = true)
+        }
         val useHardwareStream = screenCapturer != null || projectionGrant != null
         val videoEncoderFactory: org.webrtc.VideoEncoderFactory = if (useHardwareStream) {
             StimeVideoEncoderFactory(
@@ -447,16 +471,26 @@ class SkydiveClient(
         }
 
         originSec = nowSec()
-        active = true
+        L.i(TAG, "PD_METRIC channel_ms=${SystemClock.uptimeMillis() - startupMs}")
 
         // Move away from PhoneDive to Home on fresh connect if PhoneDive is currently in front.
-        val departed = nowSec()
         if (earlier == null && svc.rootInActiveWindow?.packageName?.toString() == svc.packageName) {
             svc.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME)
             delay(350)
         }
+        val stable = StableForeground()
+        val verified = withTimeoutOrNull(4000L) {
+            while (true) {
+                val app = svc.rootInActiveWindow?.packageName?.toString()
+                if (stable.sample(app?.takeUnless { it == svc.packageName || it == "com.android.systemui" }, nowSec())) break
+                delay(50)
+            }
+            svc.isDeviceInteractiveAndUnlocked()
+        }
+        if (verified != true) throw SkydiveAuthException(uiRes.getString(R.string.share_failed), accountIssue = true)
         viewRevision += 1
-        changeView(viewRevision, afterSec = if (earlier == null) departed else nowSec() - 0.001)
+        changeView(viewRevision, afterSec = nowSec())
+        active = true
 
         val wantMic = svc.prefs.micMode != "type" && !sessionMic.muted
         micStreaming = wantMic
@@ -475,6 +509,12 @@ class SkydiveClient(
             false
         }
         if (!startedHardware) {
+            if (projectionGrant != null) {
+                onError(uiRes.getString(R.string.share_failed))
+                close()
+                onSessionEnded()
+                return
+            }
             startFramePump(vSource, targetW, targetH)
         }
 
@@ -496,7 +536,7 @@ class SkydiveClient(
         targetH: Int,
     ): Boolean {
         if (!VoiceService.awaitProjectionReady()) {
-            L.w(TAG, "skydive: mediaProjection foreground service not ready in time; falling back to takeScreenshot")
+            L.w(TAG, "skydive: mediaProjection foreground service not ready in time; stopping")
             return false
         }
         if (closed || !active) return false
@@ -547,7 +587,9 @@ class SkydiveClient(
                             sink.onFrameCaptured(frame)
                             val t = nowSec()
                             sentAtSec = t
+                            captureAtSec = t
                             scene.presented(scene.view, t, t)
+                            frameSent()
                             if (t - switchedAtSec >= 0.3) scene.still(t)
                         }
                     }
@@ -610,7 +652,9 @@ class SkydiveClient(
                             lastFrameHash = hash
                             wantedFrame = false
                             sentAtSec = t
+                            captureAtSec = capturedAt
                             scene.presented(scene.view, capturedAt, nowSec())
+                            frameSent()
                             if (nowSec() - switchedAtSec >= 0.3) scene.still(nowSec())
                         }
                     } finally {
@@ -648,14 +692,20 @@ class SkydiveClient(
         }
     }
 
-    private suspend fun settleAfterScroll() {
-        delay(60)
+    private suspend fun settleAfterScroll(chained: Boolean) {
+        val lift = nowSec()
+        delay(if (chained) 20 else 60)
         val asked = nowSec()
         wantedFrame = true
         frameSignal.trySend(Unit)
-        while (sentAtSec < asked && nowSec() - asked < 0.45) {
-            delay(20)
+        while (active && !closed && nowSec() - asked < 0.45) {
+            if (captureAtSec > (if (chained) lift else asked)) {
+                L.i(TAG, "PD_METRIC scroll_wait_ms=${((nowSec() - lift) * 1000).toInt()}")
+                return
+            }
+            delay(10)
         }
+        fence()
     }
 
     private fun partingError(): SkydiveAuthException? {
@@ -698,6 +748,7 @@ class SkydiveClient(
     }
 
     private suspend fun askOwnerConfirm(body: JSONObject): Boolean {
+        if (svc.prefs.yoloMode) return active && !closed
         val req = SkydiveConfirmRequest.parse(body)
         confirmWithdrawn.set(false)
         val arabic = svc.prefs.languageMode == "ar" || (svc.prefs.languageMode == "auto" && svc.agent.userArabic)
@@ -787,7 +838,7 @@ class SkydiveClient(
         val fragments = mutableListOf<String>()
         val entryView = scene.view
         var lastTapAtMs = 0L
-        for (update in actions) {
+        for ((index, update) in actions.withIndex()) {
             val id = update.optString("command_id", "")
             if (id.isEmpty() || id.toByteArray(Charsets.UTF_8).size >= 1024 || receipts.size >= 6000) {
                 throw SkydiveAuthException("Skydive session limit reached. Start a new session.")
@@ -855,11 +906,21 @@ class SkydiveClient(
                                             val sinceTap = SystemClock.uptimeMillis() - lastTapAtMs
                                             if (sinceTap in 0L until 200L) delay(200L - sinceTap)
                                         }
+                                        if (closed || !active || entryView != scene.view || arrival < fenceAtSec) return
                                         val isDrag = g.isDrag
                                         scrolling = isDrag
                                         try {
                                             onState(AgentState.ACTING, g.summary)
-                                            ok = svc.executor.executeSkydiveGesture(g)
+                                            val dispatchAt = SystemClock.uptimeMillis()
+                                            val app = svc.rootInActiveWindow?.packageName?.toString()
+                                            val navAction = g is SkydiveGesture.Home || g is SkydiveGesture.Open ||
+                                                g is SkydiveGesture.Switcher || g is SkydiveGesture.Spotlight
+                                            val targetAllowed = app != null && app != svc.packageName &&
+                                                (navAction || app != "com.android.systemui")
+                                            if (targetAllowed) {
+                                                ok = svc.executor.executeSkydiveGesture(g)
+                                                L.i(TAG, "PD_METRIC dispatch_ms=${SystemClock.uptimeMillis() - dispatchAt} ok=${if (ok) 1 else 0}")
+                                            }
                                         } finally {
                                             scrolling = false
                                         }
@@ -868,7 +929,10 @@ class SkydiveClient(
                                         if (ok) {
                                             strikes = 0
                                             line.moved()
-                                            if (isDrag) settleAfterScroll() else confirmFrameSoon()
+                                            if (isDrag) {
+                                                val next = actions.getOrNull(index + 1)?.optJSONObject("command")
+                                                settleAfterScroll(ScrollSequence.continues(body, next))
+                                            } else confirmFrameSoon()
                                             if (g is SkydiveGesture.Open ||
                                                 g is SkydiveGesture.Home ||
                                                 g is SkydiveGesture.Switcher ||

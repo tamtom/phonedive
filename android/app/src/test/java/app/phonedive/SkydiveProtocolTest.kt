@@ -9,6 +9,73 @@ import org.junit.Test
 class SkydiveProtocolTest {
 
     @Test
+    fun gestureReplay() {
+        fun cmd(name: String) = JSONObject().put("type", "computer.$name")
+        fun move(y: Number) = cmd("move").put("x", 360).put("y", y)
+        val drag = cmd("drag").put("button", "left")
+        val release = cmd("release")
+        val scroll = cmd("scroll").put("dy", -20)
+        fun replay(vararg steps: JSONObject, dt: Double = 0.0): SkydiveAction {
+            val cursor = SkydiveCursor(720, 1280)
+            steps.dropLast(1).forEach { cursor.decode(it, 1.0) }
+            return (cursor.decode(steps.last(), 1.0 + dt) as SkydiveCommand.Action).action
+        }
+        fun stroke(a: Double, b: Double, vararg steps: JSONObject, dt: Double = 0.0) {
+            val result = replay(*steps, dt = dt) as SkydiveAction.Drag
+            assertEquals(a, result.from.y, 0.001)
+            assertEquals(b, result.to.y, 0.001)
+        }
+        stroke(0.85, 0.15, scroll)
+        stroke(0.53, 0.12, move(512), scroll)
+        stroke(0.85, 0.15, move(512), scroll, dt = 2.1)
+        stroke(0.2, 0.2, move(256), cmd("scroll").put("dx", -20))
+        stroke(0.453125, 0.546875, move(640), cmd("scroll").put("dy", 120))
+        stroke(0.84, 0.12, move(915.2), drag, move(293.12), release, dt = 0.05)
+        stroke(0.715, 0.229, move(915.2), drag, move(293.12), release, dt = 0.5)
+        val point = SkydivePoint(0.5, 0.25)
+        assertEquals(SkydiveAction.Hold(point, 1.6), replay(move(320), drag, release, dt = 1.6))
+        assertEquals(SkydiveAction.Hold(point, 1.0), replay(cmd("hold").put("x", 360).put("y", 320), release, dt = 1.0))
+        org.junit.Assert.assertThrows(SkydiveCursorException::class.java) { replay(move(320), drag, release, dt = 7.0) }
+        org.junit.Assert.assertThrows(SkydiveCursorException::class.java) { replay(cmd("click").put("x", 720).put("y", 300)) }
+
+        // Short, diagonal, and bottom-edge drags stay precise and never collapse to zero length.
+        stroke(0.6, 0.4, move(768), drag, move(512), release, dt = 0.05)
+        stroke(0.715, 0.229, cmd("move").put("x", 288).put("y", 915.2), drag, cmd("move").put("x", 432).put("y", 293.12), release, dt = 0.05)
+        stroke(0.955, 0.94, move(1254.4), drag, move(1203.2), release, dt = 0.1)
+        val horizEdge = replay(
+            cmd("move").put("x", 216).put("y", 1254.4), drag,
+            cmd("move").put("x", 504).put("y", 1254.4), release, dt = 0.1,
+        ) as SkydiveAction.Drag
+        assertTrue(horizEdge.phoneGesture!!.valid)
+        assertEquals(0.955, horizEdge.from.y, 0.001)
+        assertEquals(0.955, horizEdge.to.y, 0.001)
+
+        // A hold discarded by reset must never turn into a tap on a later release.
+        val split = SkydiveCursor(720, 1280)
+        split.decode(move(320), 1.0)
+        split.decode(drag, 1.05)
+        split.reset()
+        org.junit.Assert.assertThrows(SkydiveCursorException::class.java) { split.decode(release, 2.0) }
+    }
+
+    @Test
+    fun foregroundAndScrollGuard() {
+        val gate = StableForeground()
+        assertFalse(gate.sample("a", 1.0))
+        assertFalse(gate.sample("a", 1.2))
+        assertFalse(gate.sample("b", 1.3))
+        assertFalse(gate.sample("b", 1.5))
+        assertTrue(gate.sample("b", 1.6))
+        assertFalse(gate.sample("b", 2.0))
+        assertFalse(gate.sample(null, 2.2))
+        val a = JSONObject().put("type", "computer.scroll").put("dy", 4)
+        assertTrue(ScrollSequence.continues(a, a))
+        assertFalse(ScrollSequence.continues(a, null))
+        assertFalse(ScrollSequence.continues(a, JSONObject().put("type", "computer.scroll").put("dy", -2)))
+        assertFalse(ScrollSequence.continues(a, JSONObject().put("type", "computer.click").put("dy", 4)))
+    }
+
+    @Test
     fun clickMoveAndBounds() {
         val cursor = SkydiveCursor(720, 1280)
         val cmd = cursor.decode(JSONObject("""{"type":"computer.click","x":360,"y":640}"""), 1.0)
@@ -114,5 +181,7 @@ class SkydiveProtocolTest {
         assertTrue(prompt.contains("[[skydive:open:App Name]]"))
         assertTrue(prompt.contains("Arabic"))
         assertTrue(prompt.contains("Done"))
+        val shot = SkydiveCursor(720, 1280).decode(JSONObject("""{"type":"computer.hotkey","keys":["screenshot"]}"""), 1.0)
+        assertEquals(SkydiveCommand.Action(SkydiveAction.Screenshot), shot)
     }
 }

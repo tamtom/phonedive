@@ -35,7 +35,7 @@ class Prefs(context: Context) {
 
     /** Automatic backup failover for turn-based providers: "auto" | "off" | provider id. */
     var backupProvider: String
-        get() = str("backup_provider", "auto")
+        get() = str("backup_provider", "off")
         set(v) = put("backup_provider", v)
 
     // ---- Models per provider ----
@@ -141,10 +141,18 @@ class Prefs(context: Context) {
     var teleportEnabled: Boolean get() = bool("teleport", true); set(v) = put("teleport", v)
     var macroReplayEnabled: Boolean get() = bool("macro_replay", true); set(v) = put("macro_replay", v)
     var fastScreenCapture: Boolean get() = bool("fast_screen_capture", false); set(v) = put("fast_screen_capture", v)
+    /** When true, skip all Yes/No confirmation dialogs and execute user commands directly. */
+    var yoloMode: Boolean get() = bool("yolo_mode", false); set(v) = put("yolo_mode", v)
 
     /** Wall-clock time until which a session auto-resumes after vivo pauses Accessibility in Settings. */
     var resumeUntil: Long get() = long("resume_until", 0L); set(v) = put("resume_until", v)
-    /** Hides the 1-time post-setup Quick Settings Tile / Power Button shortcut tip once dismissed. */
+    var verifiedTapMs: Long get() = sp.getLong("verified_tap_ms", -1L); set(v) = put("verified_tap_ms", v)
+    var tapSkipped: Boolean
+        get() = bool("tap_skipped", false)
+        set(v) = put("tap_skipped", v)
+    var tapChecked: Boolean get() = bool("tap_checked", false); set(v) = put("tap_checked", v)
+    var finishedPractice: Boolean get() = bool("finished_practice", false); set(v) = put("finished_practice", v)
+    var screenshotConsent: Boolean get() = bool("screenshot_consent", false); set(v) = put("screenshot_consent", v)
     var dismissedShortcutTip: Boolean get() = bool("dismissed_shortcut_tip", false); set(v) = put("dismissed_shortcut_tip", v)
     var dismissedBatteryTip: Boolean get() = bool("dismissed_battery_tip", false); set(v) = put("dismissed_battery_tip", v)
     /** The time when the setup sent the user to the Accessibility settings. 0 = not waiting. */

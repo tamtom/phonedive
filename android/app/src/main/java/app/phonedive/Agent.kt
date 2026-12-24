@@ -5,6 +5,7 @@ import android.os.Looper
 import android.os.SystemClock
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
@@ -17,6 +18,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.UUID
 
@@ -31,7 +33,8 @@ import java.util.UUID
  *    8s follow-up window in Smart mode, live screen-change guard, loop breaker, and anchored Answer Cards!
  */
 class Agent(private val svc: AgentService) {
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val uncaught = CoroutineExceptionHandler { _, e -> L.w(AgentService.TAG, "uncaught agent coroutine error: ${e.message ?: e.javaClass.simpleName}") }
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate + uncaught)
     private val main = Handler(Looper.getMainLooper())
     private val prefs get() = svc.prefs
     private val chatGptAuth by lazy { ChatGptAuth(prefs) }
@@ -93,6 +96,7 @@ class Agent(private val svc: AgentService) {
             if (prefs.micMode == "wake") svc.armWakeIfEnabled() else svc.overlay.state(AgentState.IDLE)
         }
         val onErrCb: (String) -> Unit = { err ->
+            AgentService.recordFault(providerDisplayName(), err)
             svc.overlay.agentText(err, 6000)
             svc.overlay.state(AgentState.IDLE)
             if (prefs.micMode == "wake") svc.armWakeIfEnabled()
@@ -302,6 +306,7 @@ class Agent(private val svc: AgentService) {
 
     /** Main entry point for spoken, typed, assistant, widget, and text-selection requests. */
     fun handle(text: String) {
+        if (!svc.sessionOn) return
         userArabic = when (prefs.languageMode) {
             "ar" -> true
             "en" -> false
@@ -477,7 +482,7 @@ class Agent(private val svc: AgentService) {
 
     fun warm() {
         planner = makePlanner()
-        scope.launch(Dispatchers.IO) { planner?.warm(Prompt.systemPrompt(prefs.provider, prefs.languageMode)) }
+        scope.launch(Dispatchers.IO) { planner?.warm(Prompt.systemPrompt(prefs.provider, prefs.languageMode, prefs.yoloMode)) }
     }
 
     private fun restState(): AgentState = when {
@@ -606,7 +611,7 @@ class Agent(private val svc: AgentService) {
         taskRunning = true
         taskJob = scope.launch {
             try {
-                if (confirmQuestion != null) {
+                if (confirmQuestion != null && !prefs.yoloMode) {
                     val outcome = confirmWithUser(confirmQuestion)
                     if (outcome != ConfirmOutcome.APPROVED) {
                         svc.overlay.agentText(Prompt.declined(svc, userArabic), 1800)
@@ -734,15 +739,17 @@ class Agent(private val svc: AgentService) {
                         startTask(originalRequest, null)
                         return@launch
                     }
-                    Safety.risk(cmd, obs, svc)?.let { label ->
-                        val decision = confirmWithUser(Prompt.riskyTap(svc, userArabic, label))
-                        if (decision != ConfirmOutcome.APPROVED) {
-                            taskRunning = false
-                            if (prefs.micMode == "wake" && svc.sessionOn) svc.armWakeIfEnabled() else svc.overlay.state(restState())
-                            return@launch
+                    if (!prefs.yoloMode) {
+                        Safety.risk(cmd, obs, svc)?.let { label ->
+                            val decision = confirmWithUser(Prompt.riskyTap(svc, userArabic, label))
+                            if (decision != ConfirmOutcome.APPROVED) {
+                                taskRunning = false
+                                if (prefs.micMode == "wake" && svc.sessionOn) svc.armWakeIfEnabled() else svc.overlay.state(restState())
+                                return@launch
+                            }
                         }
                     }
-                    val out = svc.executor.run(cmd, obs)
+                    val out = svc.executor.run(cmd, obs, allowSensitive = prefs.yoloMode)
                     if (!out.ok) {
                         log("macro step $idx failed (${out.note}) — handing off to AI planner")
                         taskRunning = false
@@ -817,11 +824,15 @@ class Agent(private val svc: AgentService) {
                     val prevLogSize = task.log.size
                     val prevAddedSize = task.added.size
                     val prevExtra = task.extraContext
-                    val job = async { runTurn(task, turn) }
-                    turnJob = job
-                    val end = try { job.await() } catch (e: CancellationException) {
-                        if (!isActive) throw e
-                        End.CONTINUE
+                    val end = supervisorScope {
+                        val job = async { runTurn(task, turn) }
+                        turnJob = job
+                        try { job.await() } catch (e: CancellationException) {
+                            if (!isActive) throw e
+                            End.CONTINUE
+                        } finally {
+                            if (turnJob === job) turnJob = null
+                        }
                     }
                     if (end == End.IGNORED) { ignored = true; break }
                     if (end == End.DONE) finished = true
@@ -842,7 +853,9 @@ class Agent(private val svc: AgentService) {
                 throw e
             } catch (e: Exception) {
                 log("task failed: ${e.message}")
-                svc.overlay.agentText(Prompt.problem(svc, userArabic, e.message ?: e.javaClass.simpleName), 8000)
+                val msg = e.message ?: e.javaClass.simpleName
+                AgentService.recordFault(providerDisplayName(), msg)
+                svc.overlay.agentText(Prompt.problem(svc, userArabic, msg), 8000)
             } finally {
                 // Mark NOT busy BEFORE updating pill or re-arming WakeWord (fixes pill stuck on WAITING & WakeWord not re-arming!).
                 if (current === task) current = null
@@ -886,6 +899,18 @@ class Agent(private val svc: AgentService) {
                 log("task ${task.id.take(8)} ended (finished=$finished, ignored=$ignored) after $turn turns in ${SystemClock.uptimeMillis() - started} ms")
             }
         }
+    }
+
+    private fun providerDisplayName(): String = when (prefs.provider) {
+        "skydive" -> "Skydive"
+        "gemini_live" -> "Gemini Live"
+        "openai_realtime" -> "OpenAI Realtime"
+        "openrouter" -> "OpenRouter"
+        "chatgpt" -> "ChatGPT"
+        "deepseek" -> "DeepSeek"
+        "gemini_flash" -> "Gemini Flash"
+        "claude" -> "Claude"
+        else -> prefs.provider
     }
 
     private suspend fun waitForHands() {
@@ -940,7 +965,7 @@ class Agent(private val svc: AgentService) {
         val producer = launch(Dispatchers.IO) {
             val splitter = LineSplitter()
             try {
-                p.stream(Turn(task.id, Prompt.systemPrompt(prefs.provider, prefs.languageMode), Prompt.turn(task, obs, n, appNote, conversation.promptBlock()), obs.image, thinking = useThinking)) { chunk ->
+                p.stream(Turn(task.id, Prompt.systemPrompt(prefs.provider, prefs.languageMode, prefs.yoloMode), Prompt.turn(task, obs, n, appNote, conversation.promptBlock()), obs.image, thinking = useThinking)) { chunk ->
                     if (tFirstText == 0L) tFirstText = SystemClock.uptimeMillis()
                     splitter.feed(chunk).forEach { lines.trySend(it) }
                 }
@@ -1080,25 +1105,27 @@ class Agent(private val svc: AgentService) {
             "ask" -> {
                 val q = cmd.text ?: return null
                 task.lastAgentMessage = q
-                val answer = askUser(q, confirm = false, autoProceed = false) ?: return End.STOPPED
+                val answer = askUser(q, confirm = false) ?: return End.STOPPED
                 task.added += "Reply to \"$q\": $answer"
                 task.log += "asked ${Observation.quote(q)}"
                 return End.CONTINUE
             }
             "confirm" -> {
                 val what = cmd.text ?: return null
+                if (prefs.yoloMode) {
+                    log("YOLO mode: skipped confirmation for $what")
+                    task.log += "confirm ${Observation.quote(what)} -> auto-approved (YOLO mode)"
+                    return null
+                }
                 // Reversible installs/downloads never need a blocking confirmation.
                 if (Safety.isReversibleInstall(what)) {
                     log("auto-skipped confirmation for reversible install: $what")
                     task.log += "confirm ${Observation.quote(what)} -> auto-approved (reversible install)"
-                    task.approved = true
                     return null
                 }
-                val autoProceed = !Safety.requiresManualApproval(what)
-                when (val outcome = confirmWithUser(Prompt.confirmQuestion(svc, arabic, what), autoProceed = autoProceed)) {
+                when (val outcome = confirmWithUser(Prompt.confirmQuestion(svc, arabic, what))) {
                     is ConfirmOutcome.APPROVED -> {
                         task.log += "confirm ${Observation.quote(what)} -> approved"
-                        task.approved = true
                         return null
                     }
                     is ConfirmOutcome.STEERED -> {
@@ -1151,13 +1178,12 @@ class Agent(private val svc: AgentService) {
             }
         }
 
-        // Device action: run safety check first.
-        var allowSensitive = false
-        Safety.risk(cmd, obs, svc)?.let { label ->
-            if (!task.approved) {
+        // Device action: run safety check first unless YOLO mode is active.
+        var allowSensitive = prefs.yoloMode
+        if (!prefs.yoloMode) {
+            Safety.risk(cmd, obs, svc)?.let { label ->
                 val q = if (label.startsWith("!")) Prompt.confirmQuestion(svc, arabic, label.drop(1)) else Prompt.riskyTap(svc, arabic, label)
-                val autoProceed = !Safety.requiresManualApproval(label)
-                when (val outcome = confirmWithUser(q, autoProceed = autoProceed)) {
+                when (val outcome = confirmWithUser(q)) {
                     is ConfirmOutcome.APPROVED -> {
                         task.log += "safety check for ${Observation.quote(label)} -> approved"
                         allowSensitive = true
@@ -1173,10 +1199,7 @@ class Agent(private val svc: AgentService) {
                         return End.STOPPED
                     }
                 }
-            } else {
-                allowSensitive = true
             }
-            task.approved = false
         }
         svc.overlay.state(AgentState.ACTING)
         svc.overlay.detail(step(cmd, obs))
@@ -1239,47 +1262,29 @@ class Agent(private val svc: AgentService) {
         data class STEERED(val text: String) : ConfirmOutcome
     }
 
-    /**
-     * Hands-free prompt:
-     * - When [confirm] && [autoProceed]: Skydive-style 6-second countdown cooldown — shows live progress bar,
-     *   keeps listening hands-free for "No" / "Cancel" / "Stop" (or "Yes" to skip wait), and auto-proceeds at 0s.
-     * - When [confirm] && ![autoProceed] (passwords / system dialogs) or ![confirm] (`ask`): waits up to 45s.
-     */
-    private suspend fun askUser(question: String, confirm: Boolean, autoProceed: Boolean = false): String? {
-        log("waiting for user (confirm=$confirm, autoProceed=$autoProceed): $question")
+    private suspend fun askUser(question: String, confirm: Boolean): String? {
         svc.overlay.state(AgentState.WAITING)
         val box = CompletableDeferred<String>()
         reply = box
-        val cooldownSec = if (confirm && autoProceed) Safety.AUTO_PROCEED_SEC else 0
-        if (confirm) svc.overlay.showConfirm(question, Prompt.yes(svc, userArabic), Prompt.no(svc, userArabic), autoProceedSec = cooldownSec)
+        if (confirm) svc.overlay.showConfirm(question, Prompt.yes(svc, userArabic), Prompt.no(svc, userArabic), autoProceedSec = 0)
         else svc.overlay.agentText(question, 30000)
         svc.wake.stop()
-        if (confirm && autoProceed) {
-            // Keep mic open immediately during the 6s countdown AND play a short non-blocking cue so user can say "Cancel"/"No".
-            svc.voice.start(oneShot = false)
-            val cue = Strings.of(svc, userArabic).getString(R.string.confirm_cue_countdown_fmt, question.trimEnd('?', '؟'), cooldownSec)
-            svc.voice.sayCue(cue)
-        } else {
-            // Speak question if TTS is on, then ALWAYS start continuous hands-free listening until answered!
+        try {
             svc.voice.say(question) {
-                if (reply === box) svc.voice.start(oneShot = false)
+                if (reply === box && prefs.micMode != "type") svc.voice.start(oneShot = false)
+            }
+            return withTimeoutOrNull(45_000L) { box.await() }
+        } finally {
+            if (reply === box) {
+                reply = null
+                if (prefs.micMode != "live") svc.voice.stop()
+                svc.overlay.hideConfirm()
             }
         }
-        val timeoutMs = if (confirm && autoProceed) cooldownSec * 1000L else 45_000L
-        val answer = withTimeoutOrNull(timeoutMs) { runCatching { box.await() }.getOrNull() }
-        if (reply === box) reply = null
-        if (prefs.micMode != "live") svc.voice.stop()
-        svc.overlay.hideConfirm()
-        if (answer == null && confirm && autoProceed) {
-            log("confirm cooldown (${cooldownSec}s) completed -> auto-proceeding")
-            return "yes"
-        }
-        log("user answered: ${answer ?: "(no answer)"}")
-        return answer
     }
 
-    private suspend fun confirmWithUser(question: String, autoProceed: Boolean = true): ConfirmOutcome {
-        val answer = askUser(question, confirm = true, autoProceed = autoProceed) ?: return ConfirmOutcome.DECLINED
+    private suspend fun confirmWithUser(question: String): ConfirmOutcome {
+        val answer = askUser(question, confirm = true) ?: return ConfirmOutcome.DECLINED
         return when (Words.yesNo(answer)) {
             true -> ConfirmOutcome.APPROVED
             false -> ConfirmOutcome.DECLINED
@@ -1295,9 +1300,8 @@ class Agent(private val svc: AgentService) {
     }
 }
 
-/** Pauses with a 6s auto-proceed cooldown before irreversible actions (send, pay, delete, post, call, uninstall). Reversible app installs proceed smoothly without confirmation. */
+/** Requires explicit approval before irreversible actions (send, pay, delete, post, call, uninstall). Reversible app installs proceed smoothly without confirmation. */
 object Safety {
-    const val AUTO_PROCEED_SEC = 6
 
     private val risky = Regex(
         "\\b(send|pay|buy|purchase|order|checkout|check out|delete|remove|post|publish|share|transfer|submit|" +
@@ -1331,18 +1335,6 @@ object Safety {
         "com.google.android.gm", "com.instagram.android", "com.facebook.orca", "com.twitter.android",
         "com.snapchat.android", "com.linkedin.android", "com.microsoft.teams", "com.slack"
     )
-
-    fun category(risk: String): String {
-        val n = Words.norm(risk)
-        return when {
-            listOf("delete", "remove", "erase", "uninstall", "حذف", "احذف", "امسح", "مسح").any { it in n } -> "delete"
-            listOf("send", "ارسال", "ارسل", "ابعث", "ابعت").any { it in n } -> "send"
-            listOf("pay", "buy", "purchase", "checkout", "order", "transfer", "دفع", "ادفع", "شراء", "اشتري", "تحويل", "طلب").any { it in n } -> "pay"
-            listOf("post", "publish", "share", "نشر", "انشر", "مشاركه", "شارك").any { it in n } -> "post"
-            listOf("call", "اتصل").any { it in n } -> "call"
-            else -> n
-        }
-    }
 
     fun risk(cmd: Cmd, obs: Observation, svc: AgentService): String? {
         val res = Strings.of(svc, svc.agent.userArabic)

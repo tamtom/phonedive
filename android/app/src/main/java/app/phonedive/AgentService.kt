@@ -15,6 +15,7 @@ import android.view.KeyEvent
 import android.view.accessibility.AccessibilityEvent
 import android.view.inputmethod.EditorInfo
 import android.widget.Toast
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -41,7 +42,8 @@ class AgentService : AccessibilityService(), Voice.Listener {
     lateinit var agent: Agent
     lateinit var apps: Apps
     lateinit var projectionStream: MediaProjectionStream
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val uncaught = CoroutineExceptionHandler { _, e -> L.w(TAG, "uncaught service coroutine error: ${e.message ?: e.javaClass.simpleName}") }
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate + uncaught)
 
     @Volatile var lastEventAt = 0L
     @Volatile var windowSerial = 0
@@ -58,6 +60,7 @@ class AgentService : AccessibilityService(), Voice.Listener {
             if (sessionOn) endSession("screen locked")
         }
     }
+    private var sessionId = 0L
     var sessionOn = false
         private set
 
@@ -106,6 +109,7 @@ class AgentService : AccessibilityService(), Voice.Listener {
         wake = WakeWord(this) { onWakeWordDetected() }
         agent = Agent(this)
         instance = this
+        onStateChanged?.invoke()
         if (BuildConfig.DEBUG) {
             registerReceiver(debug, IntentFilter(DEBUG_ACTION), "android.permission.DUMP", null, Context.RECEIVER_EXPORTED)
         }
@@ -249,6 +253,7 @@ class AgentService : AccessibilityService(), Voice.Listener {
 
     override fun onDestroy() {
         instance = null
+        onStateChanged?.invoke()
         if (BuildConfig.DEBUG) runCatching { unregisterReceiver(debug) }
         if (::agent.isInitialized) {
             if (sessionOn) {
@@ -272,12 +277,23 @@ class AgentService : AccessibilityService(), Voice.Listener {
      * Skydive gets 30 FPS hardware WebRTC video and all other providers get ~5 ms GPU screenshots.
      */
     fun startSession(listenNow: Boolean = false, projectionIntent: Intent? = null) {
+        if (!prefs.hasActiveCredentials || (prefs.provider == "skydive" && projectionIntent == null &&
+            pendingProjectionIntent == null && !prefs.screenshotConsent)) {
+            if (sessionOn) endSession("sharing permission needed")
+            val intent = Intent(this, MainActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            startActivity(intent)
+            return
+        }
         if (projectionIntent != null) {
             pendingProjectionIntent = projectionIntent
         }
         val withProjection = pendingProjectionIntent != null || projectionStream.isActive
         if (!sessionOn) {
+            sessionId++
             sessionOn = true
+            lastFault = null
+            onStateChanged?.invoke()
             overlay.show()
             if (!screenOffRegistered) {
                 runCatching {
@@ -305,12 +321,16 @@ class AgentService : AccessibilityService(), Voice.Listener {
             if (grant != null) {
                 val (w, h) = screen.size()
                 val dpi = resources.displayMetrics.densityDpi
+                val id = sessionId
                 scope.launch {
-                    if (VoiceService.awaitProjectionReady() && sessionOn && !projectionStream.isActive) {
-                        projectionStream.start(grant, w, h, dpi) {
-                            L.i(TAG, "MediaProjection stream stopped by system")
+                    val ready = VoiceService.awaitProjectionReady()
+                    if (!sessionOn || sessionId != id || projectionStream.isActive) return@launch
+                    val started = ready && projectionStream.start(grant, w, h, dpi) {
+                        scope.launch {
+                            if (sessionId == id && sessionOn) endSession("screen sharing stopped")
                         }
                     }
+                    if (!started) endSession("screen sharing failed")
                 }
             }
         }
@@ -402,6 +422,7 @@ class AgentService : AccessibilityService(), Voice.Listener {
         if (reason != "service destroyed") prefs.resumeUntil = 0
         if (!sessionOn) return
         sessionOn = false
+        onStateChanged?.invoke()
         if (screenOffRegistered) {
             runCatching { unregisterReceiver(screenOffReceiver) }
             screenOffRegistered = false
@@ -487,7 +508,8 @@ class AgentService : AccessibilityService(), Voice.Listener {
             intent.getStringExtra("effort")?.let { prefs.claudeEffort = it }
             intent.getStringExtra("screenshots")?.let { prefs.screenshots = it }
             if (intent.hasExtra("speak")) prefs.speakReplies = intent.getBooleanExtra("speak", false)
-            if (relisten) applySettings()
+            if (intent.hasExtra("yolo_mode")) prefs.yoloMode = intent.getBooleanExtra("yolo_mode", false)
+            if (relisten || intent.hasExtra("yolo_mode")) applySettings()
             when (intent.getStringExtra("session")) {
                 "start" -> startSession(listenNow = false)
                 "listen" -> startSession(listenNow = true)
@@ -521,5 +543,19 @@ class AgentService : AccessibilityService(), Voice.Listener {
         const val DEBUG_ACTION = "app.phonedive.DEBUG"
         const val RESUME_WINDOW_MS = 15 * 60_000L
         @Volatile var instance: AgentService? = null
+        @Volatile var onStateChanged: (() -> Unit)? = null
+        @Volatile var lastFault: SessionFault? = null
+
+        fun recordFault(provider: String, message: String) {
+            lastFault = SessionFault.classify(provider, message)
+            onStateChanged?.invoke()
+        }
+
+        fun clearFault() {
+            if (lastFault != null) {
+                lastFault = null
+                onStateChanged?.invoke()
+            }
+        }
     }
 }

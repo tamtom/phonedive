@@ -181,6 +181,12 @@ object Instant {
         for (p in listOf("notifications", "show notifications", "الاشعارات", "افتح الاشعارات", "نزل الاشعارات"))
             put(p, "notifications")
         for (p in listOf("quick settings", "الاعدادات السريعه")) put(p, "quicksettings")
+        for (p in listOf(
+            "screenshot", "screen shot", "take screenshot", "take a screenshot",
+            "capture screen", "capture the screen",
+            "لقطه شاشه", "خذ لقطه شاشه", "صور الشاشه", "صورلي الشاشه",
+            "سكرين شوت", "خذ سكرين شوت", "اعمل سكرين شوت",
+        )) put(p, "screenshot")
         for (p in listOf("scroll down", "down", "go down", "انزل", "نزل", "لتحت", "انزل لتحت", "نزل لتحت", "سكرول لتحت"))
             put(p, "scroll down")
         for (p in listOf("scroll up", "up", "go up", "اطلع", "طلع", "لفوق", "اطلع لفوق", "طلع لفوق", "سكرول لفوق"))

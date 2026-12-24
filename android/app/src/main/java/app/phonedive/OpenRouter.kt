@@ -58,6 +58,48 @@ data class OpenRouterModelInfo(
     }
 }
 
+/** Three simple speed-vs-accuracy presets for OpenRouter (matching iOS & Mobile Dive). */
+enum class OpenRouterPreset(val modelId: String, val backupModelId: String) {
+    FASTEST("deepseek/deepseek-v4.1-flash-1214", "google/gemini-2.5-flash"),
+    BALANCED("google/gemini-2.5-flash", "openai/gpt-4o-mini"),
+    CAREFUL("anthropic/claude-sonnet-4", "google/gemini-2.5-flash");
+
+    companion object {
+        fun matching(modelId: String): OpenRouterPreset? = entries.firstOrNull { it.modelId == modelId }
+    }
+}
+
+/** Tracks OpenRouter session requests, step latency, spend (`usage.cost`), and remaining credit. */
+object OpenRouterStats {
+    @Volatile var requests: Int = 0
+        private set
+    @Volatile var totalMs: Long = 0L
+        private set
+    @Volatile var totalUsd: Double = 0.0
+        private set
+    @Volatile var remainingCreditUsd: Double? = null
+        private set
+
+    @Synchronized fun recordStep(durationMs: Long) {
+        if (durationMs < 0) return
+        requests += 1
+        totalMs += durationMs
+    }
+
+    @Synchronized fun addCost(usd: Double) {
+        if (!usd.isFinite() || usd <= 0.0) return
+        totalUsd += usd
+    }
+
+    fun setCredit(usd: Double?) { remainingCreditUsd = usd }
+
+    val avgStepSeconds: Double? get() = if (requests > 0) (totalMs / 1000.0) / requests else null
+
+    @Synchronized fun reset() {
+        requests = 0; totalMs = 0L; totalUsd = 0.0
+    }
+}
+
 /** Curated fast vision presets + live catalog fetcher from `GET https://openrouter.ai/api/v1/models`. */
 object OpenRouterCatalog {
     const val DEFAULT_MODEL = "deepseek/deepseek-v4.1-flash-1214"
@@ -188,6 +230,27 @@ class OpenRouterPlanner(private val key: String, private val model: String) : Pl
         throw lastError ?: PlannerError("OpenRouter failed")
     }
 
+    override suspend fun warm(system: String) {
+        val trimmed = key.trim()
+        if (trimmed.isEmpty()) return
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val req = Request.Builder()
+                    .url("https://openrouter.ai/api/v1/key")
+                    .header("Authorization", "Bearer $trimmed")
+                    .build()
+                Http.cloud.newCall(req).execute().use { res ->
+                    if (!res.isSuccessful) return@use
+                    val data = JSONObject(res.body?.string().orEmpty()).optJSONObject("data") ?: return@use
+                    if (!data.isNull("limit_remaining")) {
+                        val rem = data.optDouble("limit_remaining", Double.NaN)
+                        if (rem.isFinite() && rem >= 0.0) OpenRouterStats.setCredit(rem)
+                    }
+                }
+            }
+        }
+    }
+
     private suspend fun streamOnce(turn: Turn, includeImage: Boolean, onText: (String) -> Unit) {
         val userContent: Any = if (includeImage && turn.image != null) {
             JSONArray()
@@ -201,7 +264,8 @@ class OpenRouterPlanner(private val key: String, private val model: String) : Pl
             .put("stream", true)
             .put("max_tokens", if (turn.thinking) 1800 else 650)
             .put("temperature", 0.1)
-            .put("provider", JSONObject().put("sort", "latency"))
+            .put("provider", JSONObject().put("sort", "latency").put("data_collection", "deny"))
+            .put("usage", JSONObject().put("include", true))
             .apply {
                 if (turn.thinking) {
                     put("reasoning", JSONObject().put("effort", "low").put("exclude", true))
@@ -224,6 +288,7 @@ class OpenRouterPlanner(private val key: String, private val model: String) : Pl
             .post(body.toRequestBody(jsonMedia))
             .build()
 
+        val startedMs = android.os.SystemClock.uptimeMillis()
         withContext(Dispatchers.IO) {
             val call = Http.cloud.newCall(req)
             val reg = coroutineContext.job.invokeOnCompletion { runCatching { call.cancel() } }
@@ -234,20 +299,26 @@ class OpenRouterPlanner(private val key: String, private val model: String) : Pl
                         throw PlannerError("OpenRouter HTTP ${res.code} $err".trim())
                     }
                     val reader = res.body?.charStream()?.buffered() ?: return@use
-                    while (true) {
-                        coroutineContext.ensureActive()
-                        val line = reader.readLine() ?: break
-                        if (!line.startsWith("data:")) continue
-                        val data = line.substring(5).trim()
-                        if (data == "[DONE]") break
-                        val obj = runCatching { JSONObject(data) }.getOrNull() ?: continue
-                        val errObj = obj.optJSONObject("error")
-                        if (errObj != null) {
-                            throw PlannerError("OpenRouter ${errObj.optStringOrNull("message") ?: "error"}")
+                    try {
+                        while (true) {
+                            coroutineContext.ensureActive()
+                            val line = reader.readLine() ?: break
+                            if (!line.startsWith("data:")) continue
+                            val data = line.substring(5).trim()
+                            if (data == "[DONE]") break
+                            val obj = runCatching { JSONObject(data) }.getOrNull() ?: continue
+                            val cost = obj.optJSONObject("usage")?.optDouble("cost", Double.NaN)
+                            if (cost != null && cost.isFinite() && cost > 0.0) OpenRouterStats.addCost(cost)
+                            val errObj = obj.optJSONObject("error")
+                            if (errObj != null) {
+                                throw PlannerError("OpenRouter ${errObj.optStringOrNull("message") ?: "error"}")
+                            }
+                            val delta = obj.optJSONArray("choices")?.optJSONObject(0)
+                                ?.optJSONObject("delta")?.optStringOrNull("content")
+                            if (!delta.isNullOrEmpty()) onText(delta)
                         }
-                        val delta = obj.optJSONArray("choices")?.optJSONObject(0)
-                            ?.optJSONObject("delta")?.optStringOrNull("content")
-                        if (!delta.isNullOrEmpty()) onText(delta)
+                    } finally {
+                        OpenRouterStats.recordStep(android.os.SystemClock.uptimeMillis() - startedMs)
                     }
                 }
             } finally {

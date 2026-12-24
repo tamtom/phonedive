@@ -64,6 +64,7 @@ class Executor(private val svc: AgentService) {
         "recents" -> global(AccessibilityService.GLOBAL_ACTION_RECENTS, "opened recent apps")
         "notifications" -> global(AccessibilityService.GLOBAL_ACTION_NOTIFICATIONS, "opened notifications")
         "quicksettings" -> global(AccessibilityService.GLOBAL_ACTION_QUICK_SETTINGS, "opened quick settings")
+        "screenshot" -> takeSystemScreenshot()
         "open" -> open(cmd.text ?: "", cmd.word)
         "settings" -> Teleport.openSettings(svc, cmd.text ?: cmd.word ?: "")
         "default" -> Teleport.openDefaultApp(svc, cmd.text ?: cmd.word ?: "")
@@ -437,6 +438,16 @@ class Executor(private val svc: AgentService) {
         return Outcome(ok, if (ok) "pressed enter" else "enter failed")
     }
 
+    private suspend fun takeSystemScreenshot(): Outcome {
+        if (!svc.isDeviceInteractiveAndUnlocked()) return Outcome(false, "screen is locked or off")
+        val ok = svc.overlay.hiddenWhile {
+            val dispatched = svc.performGlobalAction(AccessibilityService.GLOBAL_ACTION_TAKE_SCREENSHOT)
+            if (dispatched) delay(350)
+            dispatched
+        }
+        return Outcome(ok, if (ok) "took screenshot" else "screenshot failed")
+    }
+
     private fun global(action: Int, note: String): Outcome {
         val ok = svc.performGlobalAction(action)
         return Outcome(ok, if (ok) note else "$note failed")
@@ -645,7 +656,7 @@ class Executor(private val svc: AgentService) {
         val match = fresh.findByLabel(thenTapLabel)
             ?: return Outcome(false, "opened ${component.packageName}, no unique enabled target")
         val cmd = Cmd("tap", ref = match.id, raw = "tap #${match.id}")
-        if (Safety.risk(cmd, fresh, svc) != null) return Outcome(false, "request the tap separately for confirmation")
+        if (!svc.prefs.yoloMode && Safety.risk(cmd, fresh, svc) != null) return Outcome(false, "request the tap separately for confirmation")
         val tapRes = pointer(cmd, fresh)
         return Outcome(tapRes.ok, "opened ${component.packageName}, ${tapRes.note}")
     }
@@ -740,6 +751,12 @@ class Executor(private val svc: AgentService) {
         if (!svc.isDeviceInteractiveAndUnlocked()) return false
         val (w, h) = svc.screen.size()
         return when (gesture) {
+            is SkydiveGesture.Hold -> {
+                val x = (gesture.x.toFloat() * (w - 1)).coerceIn(1f, w - 2f)
+                val y = (gesture.y.toFloat() * (h - 1)).coerceIn(1f, h - 2f)
+                svc.overlay.cursorTo(x, y, press = true)
+                stroke(x, y, x, y, (gesture.seconds * 1000).toLong())
+            }
             is SkydiveGesture.Tap -> {
                 val x = (gesture.x.toFloat() * (w - 1)).coerceIn(1f, w - 2f)
                 val y = (gesture.y.toFloat() * (h - 1)).coerceIn(1f, h - 2f)
@@ -765,6 +782,7 @@ class Executor(private val svc: AgentService) {
             SkydiveGesture.Home -> svc.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME)
             SkydiveGesture.Spotlight -> openAppDrawer() || svc.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME)
             SkydiveGesture.Switcher -> svc.performGlobalAction(AccessibilityService.GLOBAL_ACTION_RECENTS)
+            SkydiveGesture.Screenshot -> takeSystemScreenshot().ok
             is SkydiveGesture.Open -> open(gesture.appName, null).ok
         }
     }
@@ -819,6 +837,22 @@ class Executor(private val svc: AgentService) {
             lastGestureEnd = SystemClock.uptimeMillis()
             withContext(NonCancellable) { svc.overlay.passThrough(false) }
         }
+    }
+
+    suspend fun testTap(x: Float, y: Float): Boolean {
+        if (svc.sessionOn || !svc.isDeviceInteractiveAndUnlocked() ||
+            svc.rootInActiveWindow?.packageName != svc.packageName) return false
+        val path = Path().apply { moveTo(x, y) }
+        return send(GestureDescription.Builder()
+            .addStroke(GestureDescription.StrokeDescription(path, 0, 45)).build())
+    }
+
+    suspend fun testDrag(x1: Float, y1: Float, x2: Float, y2: Float, ms: Long): Boolean {
+        if (svc.sessionOn || !svc.isDeviceInteractiveAndUnlocked() ||
+            svc.rootInActiveWindow?.packageName != svc.packageName) return false
+        val path = Path().apply { moveTo(x1, y1); lineTo(x2, y2) }
+        return send(GestureDescription.Builder()
+            .addStroke(GestureDescription.StrokeDescription(path, 0, ms.coerceIn(80L, 1200L))).build())
     }
 
     private suspend fun send(gesture: GestureDescription): Boolean = suspendCancellableCoroutine { cont ->

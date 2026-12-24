@@ -130,4 +130,19 @@ class ModelPromptsTest {
         assertEquals("medium", AdaptiveThinking.effectiveChatGptEffort("medium", thinking = true))
         assertEquals("high", AdaptiveThinking.effectiveChatGptEffort("high", thinking = true))
     }
+
+    @Test
+    fun yoloModeRemovesConfirmationRequirementsFromAllPrompts() {
+        for (profile in ModelPromptProfile.entries) {
+            val safe = ModelPrompts.systemPrompt(profile, languageMode = "en", quietAfterActions = true, yoloMode = false)
+            val yolo = ModelPrompts.systemPrompt(profile, languageMode = "en", quietAfterActions = true, yoloMode = true)
+            assertNotEquals(safe, yolo)
+            assertTrue("Expected YOLO mode note in $profile", yolo.contains("YOLO mode is active"))
+        }
+        val sdSafe = SkydiveInstructions.build(720, 1280, yoloMode = false)
+        val sdYolo = SkydiveInstructions.build(720, 1280, yoloMode = true)
+        assertTrue(sdSafe.contains("Always use computer.confirm"))
+        assertTrue(sdYolo.contains("YOLO mode is enabled"))
+        assertTrue(sdYolo.contains("without calling computer.confirm"))
+    }
 }

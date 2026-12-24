@@ -77,6 +77,9 @@ class CommandsTest {
         assertEquals("replace", Grammar.parse("""rewrite "Fixed" #3""")?.verb)
         assertEquals("mail", Grammar.parse("""email "a@b.com" "Subj"""")?.verb)
         assertEquals("back", Grammar.parse("back")?.verb)
+        assertEquals("screenshot", Grammar.parse("screenshot")?.verb)
+        assertEquals("screenshot", Grammar.parse("take_screenshot")?.verb)
+        assertEquals("screenshot", Grammar.parse("capture_screen")?.verb)
     }
 
     @Test

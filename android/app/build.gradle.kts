@@ -17,10 +17,17 @@ android {
         applicationId = "app.phonedive"
         minSdk = 33
         targetSdk = 36
-        versionCode = 3
-        versionName = "1.0.1"
+        versionCode = 4
+        versionName = "1.0.2"
+        // Phones only. The x86 libraries are for emulators and added more than 110 MB.
+        ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
         buildConfigField("String", "SEED_GEMINI_KEY", "\"${localStr("phonedive.gemini.key")}\"")
         buildConfigField("String", "SEED_DEEPSEEK_KEY", "\"${localStr("phonedive.deepseek.key")}\"")
+    }
+    // People download the APK directly, so compress the libraries and the code inside it.
+    packaging {
+        jniLibs.useLegacyPackaging = true
+        dex.useLegacyPackaging = true
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
@@ -39,7 +46,12 @@ android {
     }
     buildTypes {
         release {
-            isMinifyEnabled = false
+            // Never package developer credentials in a distributable build.
+            buildConfigField("String", "SEED_GEMINI_KEY", "\"\"")
+            buildConfigField("String", "SEED_DEEPSEEK_KEY", "\"\"")
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
             signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
         }
     }

@@ -36,7 +36,7 @@ class MediaProjectionStream(private val context: Context) {
     val isActive: Boolean get() = !stopped.get() && projection != null && imageReader != null
 
     /** Starts the ImageReader virtual display using a single-use MediaProjection grant Intent. */
-    fun start(permissionData: Intent, screenWidth: Int, screenHeight: Int, densityDpi: Int, onStop: () -> Unit = {}): Boolean {
+    fun start(permissionData: Intent, screenWidth: Int, screenHeight: Int, densityDpi: Int, onRevoked: () -> Unit = {}): Boolean {
         stop()
         val mgr = context.getSystemService(MediaProjectionManager::class.java) ?: return false
         val mp = runCatching { mgr.getMediaProjection(Activity.RESULT_OK, permissionData) }.getOrNull() ?: return false
@@ -51,7 +51,7 @@ class MediaProjectionStream(private val context: Context) {
             override fun onStop() {
                 val shouldNotify = !stopped.get() && stopNotified.compareAndSet(false, true)
                 stop()
-                if (shouldNotify) onStop()
+                if (shouldNotify) onRevoked()
             }
         }
         mp.registerCallback(callback, handler)

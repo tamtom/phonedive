@@ -4,6 +4,7 @@ import java.util.Locale
 import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
+import android.app.StatusBarManager
 import android.app.role.RoleManager
 import android.content.ComponentName
 import android.content.Context
@@ -12,13 +13,14 @@ import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.Icon
 import android.net.Uri
 import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
 import android.service.quicksettings.TileService
 import android.text.Editable
-import android.text.InputType
+import android.text.TextUtils
 import android.text.TextWatcher
 import android.view.Gravity
 import android.view.View
@@ -26,11 +28,16 @@ import android.view.inputmethod.EditorInfo
 import android.widget.Button
 import android.widget.EditText
 import android.widget.HorizontalScrollView
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
+import android.view.HapticFeedbackConstants
+import android.view.WindowInsets
+import android.window.OnBackInvokedCallback
+import android.window.OnBackInvokedDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -38,9 +45,8 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 
 /**
- * Clean, minimal Dark Control Hub.
- * Contextual config (shows only the active provider), segmented controls, instant auto-save,
- * full runtime EN/AR localization (defaulting to EN), zero clutter.
+ * Sunlit Sky & Origami Control Hub combining Mobile Dive's airy gradients and glass craft
+ * with PhoneDive's own App Icon sky-blue, sunlit gold, and coral-amber styling.
  */
 class MainActivity : Activity() {
     private lateinit var prefs: Prefs
@@ -49,19 +55,31 @@ class MainActivity : Activity() {
     private lateinit var skydiveAuth: SkydiveAuth
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
+    private lateinit var skyDrawable: DiveSkyDrawable
+    private lateinit var heroCloud: DiveCloudView
+    private lateinit var heroHeadline: TextView
     private lateinit var statusDot: View
     private lateinit var statusBadge: TextView
-    private lateinit var settingsToggleBtn: TextView
+    private lateinit var settingsToggleBtn: ImageView
+    private lateinit var settingsDoneBtn: TextView
     private lateinit var cockpitPage: LinearLayout
     private lateinit var settingsPage: LinearLayout
-    private lateinit var heroSummary: TextView
+    private lateinit var heroChips: LinearLayout
+    private lateinit var statusPill: LinearLayout
+    private lateinit var dock: LinearLayout
+    private lateinit var suggestionRow: LinearLayout
+    private lateinit var privacyLine: TextView
+    private var practiceStarted = false
     private lateinit var setupBanner: LinearLayout
     private lateinit var cockpitMain: LinearLayout
     private var showKeyEntry = false
+    private var pendingRequest: String? = null
     private var showRestrictedHelp = false
-    private lateinit var quickModelStrip: LinearLayout
+    private lateinit var faultCardBox: LinearLayout
+    private lateinit var pageScroll: ScrollView
+    private val settingsBackCallback = OnBackInvokedCallback { setSettingsVisible(false) }
+    private var backCallbackRegistered = false
     private lateinit var shortcutTipBox: LinearLayout
-    private lateinit var starterChipsBox: LinearLayout
     private lateinit var startButton: Button
     private lateinit var permList: LinearLayout
     private lateinit var optionalPermList: LinearLayout
@@ -90,16 +108,19 @@ class MainActivity : Activity() {
     private val d get() = resources.displayMetrics.density
     private fun dp(v: Float) = (v * d).toInt()
 
-    // Palette
-    private val bgPage = 0xFF090C12.toInt()
-    private val bgCard = 0xFF111622.toInt()
-    private val bgField = 0xFF0B0F19.toInt()
-    private val strokeSubtle = 0xFF1F2937.toInt()
-    private val textPrimary = 0xFFF8FAFC.toInt()
-    private val textMuted = 0xFF94A3B8.toInt()
-    private val accentBlue = 0xFF3B82F6.toInt()
-    private val accentGreen = 0xFF10B981.toInt()
-    private val accentRed = 0xFFEF4444.toInt()
+    // PhoneDive AppIcon-derived sunlit Sky & Origami Palette
+    private val bgPage = DivePalette.SKY_SHEET
+    private val bgCard = DivePalette.CARD_FILL
+    private val bgField = DivePalette.FIELD_FILL
+    private val strokeSubtle = DivePalette.HAIRLINE
+    private val textPrimary = DivePalette.INK
+    private val textMuted = DivePalette.DETAIL
+    private val textHint = DivePalette.MUTED
+    private val accentBlue = DivePalette.SKY_BLUE
+    private val accentBlueDeep = DivePalette.SKY_DEEP
+    private val accentGreen = DivePalette.SEA
+    private val accentRed = DivePalette.CORAL_DEEP
+    private val dialogTheme = android.R.style.Theme_DeviceDefault_Light_Dialog_Alert
 
     override fun attachBaseContext(newBase: Context) {
         val lang = Prefs(newBase).appLanguage
@@ -113,6 +134,7 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        applyLightEdgeToEdge(this)
         prefs = Prefs(this)
         memory = Memory(this)
         chatGptAuth = ChatGptAuth(prefs)
@@ -122,100 +144,189 @@ class MainActivity : Activity() {
         val isRtl = Strings.isRtl(prefs.appLanguage)
         window.decorView.layoutDirection = if (isRtl) View.LAYOUT_DIRECTION_RTL else View.LAYOUT_DIRECTION_LTR
 
+        skyDrawable = DiveSkyDrawable(calm = showingSettings)
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             layoutDirection = if (isRtl) View.LAYOUT_DIRECTION_RTL else View.LAYOUT_DIRECTION_LTR
-            setBackgroundColor(bgPage)
+            clipChildren = false
+            clipToPadding = false
             setPadding(dp(20f), dp(48f), dp(20f), dp(36f))
         }
 
-        // ---- Top Minimal Header ----
+        // ---- Top Airy Header ----
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            clipChildren = false
+            clipToPadding = false
         }
-        header.addView(TextView(this).apply {
-            text = getString(R.string.app_name)
-            textSize = 26f
-            setTextColor(textPrimary)
-            setTypeface(typeface, Typeface.BOLD)
-            layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
-        })
-        val badgeWrap = LinearLayout(this).apply {
+        val brandRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(10f), dp(5f), dp(12f), dp(5f))
-            background = rounded(bgCard, 20f, strokeSubtle)
+            layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+        }
+        brandRow.addView(DiveGliderView(this), LinearLayout.LayoutParams(dp(30f), dp(30f)).apply { marginEnd = dp(8f) })
+        brandRow.addView(TextView(this).apply {
+            text = getString(R.string.app_name)
+            textSize = 22f
+            letterSpacing = -0.025f
+            setTextColor(textPrimary)
+            setTypeface(typeface, Typeface.BOLD)
+        })
+        header.addView(brandRow)
+
+        statusPill = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(11f), dp(6f), dp(13f), dp(6f))
+            background = diveCardDrawable(d, 999f)
+            applySkyElevation(3f)
         }
         statusDot = View(this).apply {
             background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(accentGreen) }
         }
         statusBadge = TextView(this).apply {
             textSize = 12f
-            setTextColor(textMuted)
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(textPrimary)
             setPaddingRelative(dp(7f), 0, 0, 0)
         }
-        badgeWrap.addView(statusDot, LinearLayout.LayoutParams(dp(8f), dp(8f)))
-        badgeWrap.addView(statusBadge)
-        header.addView(badgeWrap, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(8f) })
+        statusPill.addView(statusDot, LinearLayout.LayoutParams(dp(8f), dp(8f)))
+        statusPill.addView(statusBadge)
+        header.addView(statusPill, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(8f) })
 
-        settingsToggleBtn = TextView(this).apply {
-            text = "⚙"
-            textSize = 16f
-            setTextColor(textPrimary)
+        settingsDoneBtn = TextView(this).apply {
+            text = getString(R.string.action_done)
+            textSize = 14f
             gravity = Gravity.CENTER
-            setPadding(dp(10f), dp(4f), dp(10f), dp(5f))
-            background = rounded(bgCard, 20f, strokeSubtle)
-            setOnClickListener { setSettingsVisible(!showingSettings) }
+            minHeight = dp(44f)
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(accentBlueDeep)
+            setPadding(dp(18f), 0, dp(18f), 0)
+            background = diveCardDrawable(d, 999f)
+            applySkyElevation(3f)
+            setOnClickListener { setSettingsVisible(false) }
+        }
+        header.addView(settingsDoneBtn)
+        settingsToggleBtn = iconView(R.drawable.ic_settings, textPrimary).apply {
+            contentDescription = getString(R.string.action_settings)
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
+            setPadding(dp(11f), dp(11f), dp(11f), dp(11f))
+            background = diveCardDrawable(d, 999f)
+            applySkyElevation(3f)
+            layoutParams = LinearLayout.LayoutParams(dp(44f), dp(44f))
+            setOnClickListener { setSettingsVisible(true) }
         }
         header.addView(settingsToggleBtn)
-        root.addView(header, lp(bottom = 16))
+        root.addView(header, lp(bottom = 14))
 
-        // ==================== PAGE 1: CLEAN 1-SCREEN SKYDIVE COCKPIT ====================
-        cockpitPage = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        // ==================== PAGE 1: CLEAN 1-SCREEN SUNLIT COCKPIT ====================
+        cockpitPage = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_VERTICAL
+            clipChildren = false
+            clipToPadding = false
+        }
 
         // Compact Setup Card (ONLY shown while required permissions or keep-alive need attention)
-        setupBanner = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        setupBanner = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            clipChildren = false
+            clipToPadding = false
+        }
         cockpitPage.addView(setupBanner, lp(bottom = 14))
         // The main controls show only after the required setup steps.
-        cockpitMain = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-
-        // Hero Cockpit Card
-        val heroCard = card()
-        heroSummary = TextView(this).apply {
-            textSize = 13f
-            setTextColor(textMuted)
-            setPaddingRelative(dp(2f), 0, 0, dp(12f))
+        cockpitMain = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            clipChildren = false
+            clipToPadding = false
         }
-        heroCard.addView(heroSummary)
-        startButton = pillButton(getString(R.string.btn_start_diving), accentBlue) { handleStartOrStopTap() }
-        heroCard.addView(startButton)
-        cockpitMain.addView(heroCard, lp(bottom = 14))
 
-        // Quick Run Bar (instant typed command)
+        // Airy Hero Stage (floating DiveCloud + Origami Glider + crisp headline + capsule CTA)
+        val heroStage = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            clipChildren = false
+            clipToPadding = false
+            setPadding(0, dp(4f), 0, dp(4f))
+        }
+        heroCloud = DiveCloudView(this)
+        heroStage.addView(heroCloud, LinearLayout.LayoutParams(dp(184f), dp(184f)).apply { bottomMargin = dp(6f) })
+
+        heroHeadline = TextView(this).apply {
+            text = getString(R.string.hero_headline_ready)
+            textSize = 28f
+            letterSpacing = -0.03f
+            gravity = Gravity.CENTER
+            setTextColor(textPrimary)
+            setTypeface(typeface, Typeface.BOLD)
+        }
+        heroStage.addView(heroHeadline, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(16f) })
+
+        // What the next session uses. Each chip changes its own setting.
+        heroChips = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            clipChildren = false
+            clipToPadding = false
+        }
+        heroStage.addView(heroChips, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(22f) })
+
+        startButton = pillButton(getString(R.string.btn_start_diving), accentBlue, large = true) { handleStartOrStopTap() }
+        heroStage.addView(startButton, LinearLayout.LayoutParams(-1, -2))
+        cockpitMain.addView(heroStage, lp(bottom = 14))
+
+        // Actionable Coded Session Fault Card (PD-60..PD-65)
+        faultCardBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
+        cockpitMain.addView(faultCardBox, lp(bottom = 14))
+
+        // Slim one-time tip: adds the Quick Settings tile
+        shortcutTipBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; clipChildren = false; clipToPadding = false }
+        cockpitMain.addView(shortcutTipBox, lp())
+
+        // Dock at the bottom of the screen: suggestions and the command field
+        dock = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutDirection = root.layoutDirection
+            clipChildren = false
+            clipToPadding = false
+            setPadding(0, dp(4f), 0, 0)
+        }
+        suggestionRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            clipChildren = false
+            clipToPadding = false
+            setPaddingRelative(dp(20f), dp(4f), dp(12f), dp(6f))
+        }
+        dock.addView(HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            clipChildren = false
+            clipToPadding = false
+            addView(suggestionRow)
+        }, lp(bottom = 8))
         val runWrap = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPaddingRelative(dp(12f), dp(6f), dp(6f), dp(6f))
-            background = rounded(bgCard, 16f, strokeSubtle)
+            setPaddingRelative(dp(20f), dp(6f), dp(6f), dp(6f))
+            background = diveCardDrawable(d, 999f, Color.WHITE, bgField)
+            applySkyElevation(6f)
         }
         val quickInput = EditText(this).apply {
             hint = getString(R.string.hint_quick_command)
-            setHintTextColor(0xFF64748B.toInt())
+            setHintTextColor(textHint)
             setTextColor(textPrimary)
             textSize = 14.5f
             isSingleLine = true
             imeOptions = EditorInfo.IME_ACTION_GO
             background = null
-            setPaddingRelative(dp(4f), dp(8f), dp(8f), dp(8f))
+            setPaddingRelative(0, dp(9f), dp(8f), dp(9f))
         }
-        val runBtn = TextView(this).apply {
-            text = getString(R.string.btn_run)
-            textSize = 13.5f
-            setTypeface(typeface, Typeface.BOLD)
-            setTextColor(Color.WHITE)
-            setPadding(dp(16f), dp(9f), dp(16f), dp(9f))
-            background = rounded(accentBlue, 12f)
+        val runBtn = iconView(R.drawable.ic_send, Color.WHITE).apply {
+            contentDescription = getString(R.string.btn_run)
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
+            setPadding(dp(11f), dp(11f), dp(11f), dp(11f))
+            background = diveGradientPill(d, DivePalette.SKY_START, DivePalette.SKY_DEEP, 999f)
+            alpha = 0.4f
             setOnClickListener {
                 val t = quickInput.text.toString().trim()
                 if (t.isEmpty()) return@setOnClickListener
@@ -224,57 +335,39 @@ class MainActivity : Activity() {
                     return@setOnClickListener
                 }
                 quickInput.setText("")
-                if (!svc.sessionOn) svc.startSession(listenNow = false)
-                moveTaskToBack(true)
-                svc.agent.handle(t)
+                submitRequest(svc, t)
             }
         }
+        quickInput.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+            override fun afterTextChanged(s: Editable?) { runBtn.alpha = if (s.isNullOrBlank()) 0.4f else 1f }
+        })
         quickInput.setOnEditorActionListener { _, id, _ ->
             if (id == EditorInfo.IME_ACTION_GO || id == EditorInfo.IME_ACTION_DONE) { runBtn.performClick(); true } else false
         }
         runWrap.addView(quickInput, LinearLayout.LayoutParams(0, -2, 1f))
-        runWrap.addView(runBtn)
-        cockpitMain.addView(runWrap, lp(bottom = 14))
-
-        // Compact 1-row Quick Model Switcher
-        quickModelStrip = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        val modelScroller = HorizontalScrollView(this).apply {
-            isHorizontalScrollBarEnabled = false
-            addView(quickModelStrip)
+        runWrap.addView(runBtn, LinearLayout.LayoutParams(dp(44f), dp(44f)))
+        dock.addView(runWrap, LinearLayout.LayoutParams(-1, -2).apply { marginStart = dp(16f); marginEnd = dp(16f) })
+        privacyLine = TextView(this).apply {
+            textSize = 11.5f
+            setTextColor(textMuted)
+            gravity = Gravity.CENTER
+            setPadding(dp(16f), dp(8f), dp(16f), dp(8f))
         }
-        cockpitMain.addView(modelScroller, lp(bottom = 16))
-
-        // Dismissible 1-time Quick Settings Tile / Power Button tip (shown once setup is complete)
-        shortcutTipBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        cockpitMain.addView(shortcutTipBox, lp(bottom = 14))
-
-        // 1-Tap "Try Saying…" starter chips
-        starterChipsBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        cockpitMain.addView(starterChipsBox, lp(bottom = 12))
+        dock.addView(privacyLine)
 
         cockpitPage.addView(cockpitMain)
-        root.addView(cockpitPage)
+        // The hero sits in the middle of the free space on a tall screen.
+        root.addView(cockpitPage, LinearLayout.LayoutParams(-1, 0, 1f))
 
         // ==================== PAGE 2: SETTINGS (ALL CONFIG, KEYS, VOICE, PERMISSIONS) ====================
         settingsPage = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             visibility = View.GONE
+            clipChildren = false
+            clipToPadding = false
         }
-        val backRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, 0, 0, dp(12f))
-        }
-        backRow.addView(TextView(this).apply {
-            text = getString(R.string.action_back_cockpit)
-            textSize = 14f
-            setTypeface(typeface, Typeface.BOLD)
-            setTextColor(0xFF60A5FA.toInt())
-            setPaddingRelative(dp(2f), dp(4f), dp(12f), dp(4f))
-            setOnClickListener { setSettingsVisible(false) }
-        })
-        settingsPage.addView(backRow)
-
         // ---- Section 0: App Language ----
         settingsPage.addView(sectionLabel(getString(R.string.section_app_language)), lp(bottom = 8))
         val appLangCard = card()
@@ -337,7 +430,13 @@ class MainActivity : Activity() {
             prefs.nativeAecEnabled = it
             AgentService.instance?.applySettings()
         })
-        voiceCard.addView(mutedText(getString(R.string.hint_native_aec)), lp(bottom = 6))
+        voiceCard.addView(mutedText(getString(R.string.hint_native_aec)), lp(bottom = 8))
+        voiceCard.addView(switchRow(getString(R.string.switch_yolo_mode), prefs.yoloMode) {
+            prefs.yoloMode = it
+            AgentService.instance?.applySettings()
+            refresh()
+        })
+        voiceCard.addView(mutedText(getString(R.string.hint_yolo_mode)), lp(bottom = 6))
         settingsPage.addView(voiceCard, lp(bottom = 18))
 
         // ---- Section 3: Access (Required + Keep Alive) ----
@@ -379,7 +478,17 @@ class MainActivity : Activity() {
         capCard.addView(switchRow(getString(R.string.cap_macro), prefs.macroReplayEnabled) { prefs.macroReplayEnabled = it })
         capCard.addView(switchRow(getString(R.string.cap_brain), prefs.phoneBrainEnabled) { prefs.phoneBrainEnabled = it })
         capCard.addView(switchRow(getString(R.string.cap_fast_capture), prefs.fastScreenCapture) { prefs.fastScreenCapture = it })
-        capCard.addView(mutedText(getString(R.string.hint_fast_capture)), lp(bottom = 4))
+        capCard.addView(mutedText(getString(R.string.hint_fast_capture)), lp(bottom = 8))
+        capCard.addView(setupLink(getString(R.string.test_repeat)) {
+            setSettingsVisible(false, sync = false)
+            repeatTap = true
+            refresh()
+            setupBanner.post { setupBanner.requestRectangleOnScreen(android.graphics.Rect(0, 0, setupBanner.width, setupBanner.height)) }
+        }, lp(bottom = 2))
+        capCard.addView(setupLink(getString(R.string.speedcheck_open)) {
+            startActivity(Intent(this, SpeedCheckActivity::class.java))
+        }, lp(bottom = 2))
+        capCard.addView(setupLink(getString(R.string.setup_help)) { showHelpDialog() }, lp(bottom = 8))
         val langField = cleanInput(getString(R.string.hint_speech_languages), prefs.languages)
         langField.setOnFocusChangeListener { _, has ->
             if (!has) prefs.languages = langField.text.toString().replace(" ", "").ifEmpty { "en-US,ar-JO" }
@@ -441,19 +550,50 @@ class MainActivity : Activity() {
         settingsPage.addView(advancedBody)
         root.addView(settingsPage)
 
-        setContentView(ScrollView(this).apply {
-            setBackgroundColor(bgPage)
+        pageScroll = ScrollView(this).apply {
+            isFillViewport = true
+            clipChildren = false
+            clipToPadding = false
             addView(root)
-        })
-        setSettingsVisible(showingSettings)
+        }
+        val frame = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = skyDrawable
+            addView(pageScroll, LinearLayout.LayoutParams(-1, 0, 1f))
+            addView(dock, LinearLayout.LayoutParams(-1, -2))
+        }
+        frame.setOnApplyWindowInsetsListener { v, insets ->
+            val bars = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
+            val keyboard = insets.getInsets(WindowInsets.Type.ime()).bottom
+            root.setPadding(dp(20f), dp(12f), dp(20f), dp(16f))
+            v.setPadding(0, bars.top, 0, maxOf(bars.bottom, keyboard))
+            insets
+        }
+        setContentView(frame)
+        setSettingsVisible(showingSettings, sync = false)
     }
 
-    private fun setSettingsVisible(show: Boolean) {
+    private fun setSettingsVisible(show: Boolean, sync: Boolean = true) {
         showingSettings = show
+        skyDrawable.setCalmMode(show)
         cockpitPage.visibility = if (show) View.GONE else View.VISIBLE
         settingsPage.visibility = if (show) View.VISIBLE else View.GONE
-        settingsToggleBtn.text = if (show) getString(R.string.action_done) else "⚙"
-        settingsToggleBtn.textSize = if (show) 13f else 16f
+        settingsToggleBtn.visibility = if (show) View.GONE else View.VISIBLE
+        settingsDoneBtn.visibility = if (show) View.VISIBLE else View.GONE
+        if (show && !backCallbackRegistered) {
+            onBackInvokedDispatcher.registerOnBackInvokedCallback(
+                OnBackInvokedDispatcher.PRIORITY_DEFAULT,
+                settingsBackCallback,
+            )
+            backCallbackRegistered = true
+        } else if (!show && backCallbackRegistered) {
+            onBackInvokedDispatcher.unregisterOnBackInvokedCallback(settingsBackCallback)
+            backCallbackRegistered = false
+        }
+        if (sync) {
+            refresh()
+            pageScroll.post { pageScroll.scrollTo(0, 0) }
+        }
     }
 
     @Deprecated("Deprecated in Java")
@@ -484,10 +624,26 @@ class MainActivity : Activity() {
         val hasMic = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
         if (wantVoice && !hasMic) {
             pendingStartAfterMicGrant = true
-            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.POST_NOTIFICATIONS), REQ_MIC_AND_START)
+            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQ_MIC_AND_START)
             return
         }
         launchSessionWithOptionalProjection(svc, wantVoice)
+    }
+
+    private fun submitRequest(svc: AgentService, text: String) {
+        if (!svc.sessionOn) {
+            pendingRequest = text
+            launchSessionWithOptionalProjection(svc, false)
+        } else {
+            moveTaskToBack(true)
+            svc.agent.handle(text)
+        }
+    }
+
+    private fun deliverPending(svc: AgentService) {
+        val text = pendingRequest ?: return
+        pendingRequest = null
+        if (svc.sessionOn) svc.agent.handle(text)
     }
 
     private fun launchSessionWithOptionalProjection(svc: AgentService, wantVoice: Boolean) {
@@ -495,14 +651,20 @@ class MainActivity : Activity() {
             !svc.projectionStream.isActive && svc.pendingProjectionIntent == null
         if (wantProjection) {
             val mgr = getSystemService(android.media.projection.MediaProjectionManager::class.java)
-            if (mgr != null) {
-                pendingProjectionVoice = wantVoice
-                startActivityForResult(mgr.createScreenCaptureIntent(), REQ_MEDIA_PROJECTION)
-                return
+            val request = pendingRequest
+            pendingRequest = null
+            if (!shareRequest.begin(prefs.provider, wantVoice, request)) return
+            if (mgr == null || runCatching {
+                    startActivityForResult(mgr.createScreenCaptureIntent(), REQ_MEDIA_PROJECTION)
+                }.isFailure) {
+                shareRequest.finish(prefs.provider, false, false)
+                Toast.makeText(this, R.string.share_failed, Toast.LENGTH_LONG).show()
             }
+            return
         }
         svc.startSession(listenNow = wantVoice)
         moveTaskToBack(true)
+        deliverPending(svc)
         refresh()
     }
 
@@ -510,10 +672,16 @@ class MainActivity : Activity() {
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode == REQ_MEDIA_PROJECTION) {
-            val svc = AgentService.instance ?: return
-            val grant = if (resultCode == RESULT_OK) data else null
-            svc.startSession(listenNow = pendingProjectionVoice, projectionIntent = grant)
+            val request = shareRequest.finish(prefs.provider, resultCode == RESULT_OK, data != null)
+            val svc = AgentService.instance
+            if (request == null || data == null || svc == null || svc.sessionOn || !prefs.hasActiveCredentials) {
+                Toast.makeText(this, R.string.share_cancelled, Toast.LENGTH_LONG).show()
+                return
+            }
+            pendingRequest = request.text
+            svc.startSession(listenNow = request.voice && prefs.micMode != "type", projectionIntent = data)
             moveTaskToBack(true)
+            deliverPending(svc)
             refresh()
         }
     }
@@ -523,8 +691,9 @@ class MainActivity : Activity() {
         if (requestCode == REQ_MIC_AND_START && pendingStartAfterMicGrant) {
             pendingStartAfterMicGrant = false
             val granted = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+            if (!granted) { refresh(); return }
             AgentService.instance?.let { svc ->
-                launchSessionWithOptionalProjection(svc, granted && prefs.micMode != "type")
+                launchSessionWithOptionalProjection(svc, prefs.micMode != "type")
             }
         }
         if (requestCode == REQ_SETUP_MIC &&
@@ -568,11 +737,21 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        AgentService.onStateChanged = { runOnUiThread { refresh() } }
         memory.load()
         refresh()
     }
 
+    override fun onPause() {
+        AgentService.onStateChanged = null
+        super.onPause()
+    }
+
     override fun onDestroy() {
+        if (backCallbackRegistered) {
+            onBackInvokedDispatcher.unregisterOnBackInvokedCallback(settingsBackCallback)
+            backCallbackRegistered = false
+        }
         scope.cancel()
         super.onDestroy()
     }
@@ -584,51 +763,50 @@ class MainActivity : Activity() {
 
         (statusDot.background as GradientDrawable).setColor(when {
             on -> accentGreen
-            access && mic -> accentBlue
+            !setupRequired(access, mic) -> accentBlue
             else -> accentRed
         })
         statusBadge.text = getString(when {
             on -> R.string.status_active
-            access && mic -> R.string.status_ready
+            !setupRequired(access, mic) -> R.string.status_ready
             else -> R.string.status_setup
         })
+        // "Ready" is already the headline, so the pill shows only the other states.
+        statusPill.visibility = if (on || setupRequired(access, mic)) View.VISIBLE else View.GONE
 
-        val providerTitle = when (prefs.provider) {
-            "skydive" -> "Skydive"
-            "gemini_live" -> "Gemini Live"
-            "openai_realtime" -> "OpenAI Realtime"
-            "openrouter" -> "OpenRouter"
-            "chatgpt" -> "ChatGPT"
-            "deepseek" -> "DeepSeek"
-            "gemini_flash" -> "Gemini Flash"
-            "claude" -> "Claude"
-            else -> prefs.provider
-        }
-        val micTitle = getString(when (prefs.micMode) {
-            "live" -> R.string.mic_live_full
-            "wake" -> R.string.mic_wake
-            "type" -> R.string.mic_type_full
-            else -> R.string.mic_smart_full
+        heroCloud.live = on
+        heroCloud.alert = AgentService.lastFault != null
+        heroHeadline.text = getString(when {
+            !access -> R.string.btn_enable_controls
+            on -> R.string.hero_headline_active
+            else -> R.string.hero_headline_ready
         })
-        val langTitle = VoiceLanguages.displayName(prefs.languageMode, getString(R.string.lang_auto))
-        heroSummary.text = "$providerTitle · $micTitle · $langTitle"
+        renderHeroChips()
 
         startButton.text = getString(when {
             !access -> R.string.btn_enable_controls
             on -> R.string.btn_stop_session
             else -> R.string.btn_start_diving
         })
-        startButton.background = rounded(when {
-            !access -> 0xFF334155.toInt()
-            on -> accentRed
-            else -> accentBlue
-        }, 16f)
+        startButton.background = when {
+            !access -> diveGradientPill(d, 0xFF47607F.toInt(), 0xFF2E425B.toInt())
+            on -> diveGradientPill(d, DivePalette.CORAL, DivePalette.CORAL_DEEP)
+            else -> diveGradientPill(d, DivePalette.SKY_START, DivePalette.SKY_DEEP)
+        }
+        startButton.applySkyElevation(6f, when {
+            !access -> 0x260C1E38
+            on -> 0x48D93F41
+            else -> 0x52218DFA
+        })
 
         renderSetupBanner(access, mic)
-        cockpitMain.visibility = if (on || !setupRequired(access, mic)) View.VISIBLE else View.GONE
-        renderQuickModelStrip()
+        val homeReady = on || !setupRequired(access, mic)
+        cockpitMain.visibility = if (homeReady) View.VISIBLE else View.GONE
+        dock.visibility = if (homeReady && !showingSettings) View.VISIBLE else View.GONE
+        renderFaultCard()
         renderShortcutTip(access, mic)
-        renderStarterChips()
+        renderSuggestions()
+        privacyLine.text = getString(R.string.privacy_short_fmt, Assistants.provider(prefs.provider).title)
         renderAppLanguageControls()
         renderProviders()
         renderVoiceControls()
@@ -657,16 +835,20 @@ class MainActivity : Activity() {
     }
 
     private enum class SetupStep(val titleRes: Int) {
+        TEST(R.string.test_title),
         MIC(R.string.setup_step_mic),
         AI(R.string.setup_step_ai),
         ACCESS(R.string.setup_step_access),
     }
 
     /** The required steps in order, easiest first. Type Only mode needs no microphone. */
+    private var repeatTap = false
+
     private fun setupSteps(access: Boolean, mic: Boolean): List<Pair<SetupStep, Boolean>> = buildList {
-        if (prefs.micMode != "type") add(SetupStep.MIC to mic)
-        add(SetupStep.AI to prefs.hasActiveCredentials)
         add(SetupStep.ACCESS to access)
+        add(SetupStep.TEST to (!repeatTap && (prefs.tapChecked || prefs.tapSkipped)))
+        add(SetupStep.AI to prefs.hasActiveCredentials)
+        if (prefs.micMode != "type") add(SetupStep.MIC to mic)
     }
 
     private fun setupRequired(access: Boolean, mic: Boolean) = setupSteps(access, mic).any { !it.second }
@@ -677,6 +859,7 @@ class MainActivity : Activity() {
         val steps = setupSteps(access, mic)
         val current = steps.indexOfFirst { !it.second }
         if (current < 0) {
+            if (!prefs.finishedPractice) { setupBanner.visibility = View.GONE; return }
             if (isBatteryUnrestricted() || prefs.dismissedBatteryTip) {
                 setupBanner.visibility = View.GONE
             } else {
@@ -688,18 +871,27 @@ class MainActivity : Activity() {
         if (mic) micBlocked = false
         setupBanner.visibility = View.VISIBLE
         val box = card()
-        box.addView(TextView(this).apply {
+        val setupHead = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        setupHead.addView(DiveCloudView(this), LinearLayout.LayoutParams(dp(64f), dp(64f)).apply { marginEnd = dp(12f) })
+        val setupTitles = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; layoutParams = LinearLayout.LayoutParams(0, -2, 1f) }
+        setupTitles.addView(TextView(this).apply {
             text = getString(R.string.setup_title); textSize = 19f; setTextColor(textPrimary); setTypeface(typeface, Typeface.BOLD)
         })
-        box.addView(TextView(this).apply {
+        setupTitles.addView(TextView(this).apply {
             text = getString(R.string.setup_step_of, current + 1, steps.size); textSize = 12.5f; setTextColor(textMuted)
             setTypeface(typeface, Typeface.BOLD)
-        }, lp(top = 2, bottom = 10))
+        }, lp(top = 2))
+        setupHead.addView(setupTitles)
+        box.addView(setupHead, lp(bottom = 12))
         val bar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         steps.forEachIndexed { i, (_, done) ->
             bar.addView(View(this).apply {
-                background = rounded(if (done) accentGreen else if (i == current) accentBlue else strokeSubtle, 2f)
-            }, LinearLayout.LayoutParams(0, dp(4f), 1f).apply { if (i < steps.size - 1) marginEnd = dp(6f) })
+                background = when {
+                    done -> rounded(accentGreen, 999f)
+                    i == current -> diveGradientPill(d, DivePalette.SKY_START, DivePalette.SKY_DEEP)
+                    else -> rounded(strokeSubtle, 999f)
+                }
+            }, LinearLayout.LayoutParams(0, dp(5f), 1f).apply { if (i < steps.size - 1) marginEnd = dp(6f) })
         }
         box.addView(bar, lp(bottom = 12))
         steps.forEachIndexed { i, (step, done) ->
@@ -719,23 +911,70 @@ class MainActivity : Activity() {
 
     private fun currentStepView(step: SetupStep) = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
-        setPadding(dp(14f), dp(12f), dp(14f), dp(12f))
-        background = rounded(bgField, 14f, accentBlue)
+        setPadding(dp(15f), dp(14f), dp(15f), dp(14f))
+        background = diveFieldDrawable(d, 18f, 0x45218DFA)
         addView(TextView(this@MainActivity).apply {
             text = getString(step.titleRes); textSize = 16f; setTextColor(textPrimary); setTypeface(typeface, Typeface.BOLD)
         }, lp(bottom = 4))
         when (step) {
+            SetupStep.TEST -> {
+                addView(setupDetail(getString(R.string.test_note)), lp(bottom = 10))
+                val target = Button(this@MainActivity).apply {
+                    text = getString(R.string.test_target); isAllCaps = false; textSize = 14.5f
+                    setTextColor(accentBlueDeep); setTypeface(typeface, Typeface.BOLD); gravity = Gravity.CENTER
+                    background = diveQuietPill(d, 16f)
+                    setPadding(dp(16f), dp(13f), dp(16f), dp(13f))
+                }
+                var touchedAt: Long? = null
+                target.setOnClickListener { touchedAt = android.os.SystemClock.uptimeMillis() }
+                addView(target)
+                val run = pillButton(getString(R.string.test_title), accentBlue) {}
+                run.setOnClickListener {
+                    val svc = AgentService.instance ?: return@setOnClickListener
+                    val rect = android.graphics.Rect()
+                    if (!hasWindowFocus() || !target.getGlobalVisibleRect(rect) ||
+                        rect.height() != target.height || rect.width() != target.width) {
+                        Toast.makeText(this@MainActivity, R.string.test_visible, Toast.LENGTH_SHORT).show()
+                        return@setOnClickListener
+                    }
+                    val origin = IntArray(2).also { target.getLocationOnScreen(it) }
+                    val x = origin[0] + target.width / 2f
+                    val y = origin[1] + target.height / 2f
+                    run.isEnabled = false
+                    touchedAt = null
+                    val began = android.os.SystemClock.uptimeMillis()
+                    scope.launch {
+                        val sent = kotlinx.coroutines.withTimeoutOrNull(2500L) {
+                            svc.executor.testTap(x, y)
+                        } == true
+                        kotlinx.coroutines.delay(200)
+                        val stable = target.isAttachedToWindow && hasWindowFocus() &&
+                            origin.contentEquals(IntArray(2).also { target.getLocationOnScreen(it) })
+                        val elapsed = (touchedAt ?: android.os.SystemClock.uptimeMillis()) - began
+                        val ok = sent && touchedAt != null && elapsed in 0..2500 && stable && svc === AgentService.instance
+                        L.i("PhoneDive", "PD_METRIC test_tap_ms=$elapsed ok=${if (ok) 1 else 0}")
+                        Toast.makeText(this@MainActivity, if (ok) R.string.test_passed else R.string.test_uncertain, Toast.LENGTH_LONG).show()
+                        run.isEnabled = true
+                        if (ok) {
+                            prefs.verifiedTapMs = elapsed
+                            prefs.tapChecked = true
+                            repeatTap = false
+                            refresh()
+                        }
+                    }
+                }
+                addView(run, lp(top = 8))
+                addView(setupLink(getString(R.string.btn_not_now)) { repeatTap = false; prefs.tapSkipped = true; refresh() })
+            }
             SetupStep.MIC -> {
                 addView(setupDetail(getString(if (micBlocked) R.string.setup_mic_blocked_desc else R.string.setup_mic_desc)), lp(bottom = 10))
                 addView(pillButton(getString(if (micBlocked) R.string.btn_open_app_settings else R.string.btn_allow_mic), accentBlue) {
                     if (micBlocked) openAppInfo()
                     else requestPermissions(
-                        arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.POST_NOTIFICATIONS), REQ_SETUP_MIC
+                        arrayOf(Manifest.permission.RECORD_AUDIO), REQ_SETUP_MIC
                     )
                 })
-                if (micBlocked) {
-                    addView(setupLink(getString(R.string.link_type_instead)) { prefs.micMode = "type"; refresh() }, lp(top = 6))
-                }
+                addView(setupLink(getString(R.string.link_type_instead)) { prefs.micMode = "type"; refresh() }, lp(top = 6))
             }
             SetupStep.AI -> {
                 addView(setupDetail(getString(R.string.setup_ai_desc)), lp(bottom = 10))
@@ -801,9 +1040,9 @@ class MainActivity : Activity() {
     }
 
     private fun setupLink(s: String, onClick: () -> Unit) = TextView(this).apply {
-        text = s; textSize = 13f; gravity = Gravity.CENTER
-        setTypeface(typeface, Typeface.BOLD); setTextColor(0xFF38BDF8.toInt())
-        setPadding(dp(8f), dp(8f), dp(8f), dp(8f))
+        text = s; textSize = 13.5f; gravity = Gravity.CENTER
+        setTypeface(typeface, Typeface.BOLD); setTextColor(accentBlueDeep)
+        setPadding(dp(8f), dp(9f), dp(8f), dp(9f))
         setOnClickListener { onClick() }
     }
 
@@ -815,109 +1054,268 @@ class MainActivity : Activity() {
             return
         }
         shortcutTipBox.visibility = View.VISIBLE
-        val tipCard = card()
-        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.TOP }
-        val textCol = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(8f) }
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
         }
-        textCol.addView(TextView(this).apply {
-            text = getString(R.string.shortcut_tip_title)
-            textSize = 13f
-            setTypeface(typeface, Typeface.BOLD)
-            setTextColor(textPrimary)
-        })
-        textCol.addView(TextView(this).apply {
-            text = getString(R.string.shortcut_tip_desc)
-            textSize = 12f
-            setTextColor(textMuted)
-            setPadding(0, dp(2f), 0, 0)
-        })
-        row.addView(textCol)
         row.addView(TextView(this).apply {
-            text = "✕"
-            textSize = 13f
-            setTextColor(textMuted)
-            setPaddingRelative(dp(8f), dp(2f), dp(4f), dp(4f))
-            setOnClickListener { prefs.dismissedShortcutTip = true; renderShortcutTip(access, mic) }
+            text = getString(R.string.tile_tip)
+            textSize = 13.5f
+            gravity = Gravity.CENTER_VERTICAL
+            minHeight = dp(44f)
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(accentBlueDeep)
+            setPadding(dp(8f), 0, dp(4f), 0)
+            setOnClickListener { addQuickSettingsTile() }
         })
-        tipCard.addView(row)
-        shortcutTipBox.addView(tipCard)
+        row.addView(iconView(R.drawable.ic_close, textHint).apply {
+            contentDescription = getString(R.string.btn_not_now)
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
+            setPadding(dp(14f), dp(14f), dp(14f), dp(14f))
+            setOnClickListener { prefs.dismissedShortcutTip = true; refresh() }
+        }, LinearLayout.LayoutParams(dp(44f), dp(44f)))
+        shortcutTipBox.addView(row, lp(top = 6))
     }
 
-    private fun renderStarterChips() {
-        starterChipsBox.removeAllViews()
-        starterChipsBox.addView(sectionLabel(getString(R.string.section_try_saying)), lp(bottom = 8))
-        val items = listOf(
-            getString(R.string.starter_open_youtube),
-            getString(R.string.starter_battery),
-            getString(R.string.starter_open_settings),
-            getString(R.string.starter_open_whatsapp),
-        )
-        for (pair in items.chunked(2)) {
-            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-            pair.forEachIndexed { idx, prompt ->
-                row.addView(TextView(this).apply {
-                    text = prompt
-                    textSize = 13f
-                    setTypeface(typeface, Typeface.BOLD)
-                    setTextColor(textPrimary)
-                    setPadding(dp(12f), dp(11f), dp(12f), dp(11f))
-                    background = rounded(bgCard, 13f, strokeSubtle)
-                    layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply {
-                        if (idx == 0 && pair.size > 1) marginEnd = dp(8f)
-                    }
-                    setOnClickListener {
-                        val svc = AgentService.instance ?: run {
-                            Toast.makeText(this@MainActivity, getString(R.string.toast_enable_accessibility_first), Toast.LENGTH_SHORT).show()
-                            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-                            return@setOnClickListener
-                        }
-                        if (!prefs.hasActiveCredentials) {
-                            setSettingsVisible(true)
-                            return@setOnClickListener
-                        }
-                        if (!svc.sessionOn) svc.startSession(listenNow = false)
-                        moveTaskToBack(true)
-                        svc.agent.handle(prompt)
-                    }
-                })
+    /** Android asks the user, then adds the tile. The tip goes away when the tile is there. */
+    private fun addQuickSettingsTile() {
+        val bar = getSystemService(StatusBarManager::class.java) ?: return
+        bar.requestAddTileService(
+            ComponentName(this, StartTile::class.java),
+            getString(R.string.app_name),
+            Icon.createWithResource(this, R.drawable.ic_mic),
+            mainExecutor,
+        ) { result ->
+            if (result == StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ADDED ||
+                result == StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ALREADY_ADDED) {
+                prefs.dismissedShortcutTip = true
+                refresh()
+            } else if (result >= StatusBarManager.TILE_ADD_REQUEST_ERROR_MISMATCHED_PACKAGE) {
+                Toast.makeText(this, R.string.shortcut_tip_desc, Toast.LENGTH_LONG).show()
             }
-            starterChipsBox.addView(row, lp(bottom = 8))
         }
     }
 
-    private fun renderQuickModelStrip() {
-        quickModelStrip.removeAllViews()
-        val items = listOf(
-            "skydive" to "Skydive",
-            "gemini_live" to "Gemini Live",
-            "openai_realtime" to "OpenAI Realtime",
-            "openrouter" to "OpenRouter",
-            "chatgpt" to "ChatGPT",
-            "deepseek" to "DeepSeek",
-            "gemini_flash" to "Gemini Flash",
-            "claude" to "Claude",
+    private fun showHelpDialog() {
+        AlertDialog.Builder(this, dialogTheme).setTitle(R.string.setup_help).setMessage(R.string.setup_help_body)
+            .setPositiveButton(R.string.btn_open_app_settings) { _, _ -> openAppInfo() }
+            .setNeutralButton(R.string.help_preview) { _, _ ->
+                val report = "PhoneDive " + BuildConfig.VERSION_NAME + " · Android API " + android.os.Build.VERSION.SDK_INT +
+                    "\nControls: " + (AgentService.instance != null) +
+                    "\nMicrophone permission: " + (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) +
+                    "\nType only: " + (prefs.micMode == "type") + "\nTap verified: " + prefs.tapChecked +
+                    (AgentService.lastFault?.let { "\nLast code: ${it.label}" } ?: "") +
+                    if (prefs.verifiedTapMs >= 0) "\nPD_METRIC test_tap_ms=" + prefs.verifiedTapMs + " ok=1" else ""
+                AlertDialog.Builder(this, dialogTheme).setTitle(R.string.help_preview).setMessage(report)
+                    .setPositiveButton(R.string.help_copy) { _, _ ->
+                        getSystemService(android.content.ClipboardManager::class.java)
+                            .setPrimaryClip(android.content.ClipData.newPlainText("PhoneDive", report))
+                    }.setNegativeButton(android.R.string.cancel, null).show()
+            }
+            .setNegativeButton(android.R.string.cancel, null).show()
+    }
+
+    /** One row of requests to tap. The practice task comes first until the user tried it. */
+    private fun renderSuggestions() {
+        suggestionRow.removeAllViews()
+        if (!prefs.finishedPractice) {
+            val label = getString(if (practiceStarted) R.string.practice_next else R.string.practice_first)
+            suggestionRow.addView(suggestion(label, R.drawable.ic_calculate) {
+                if (practiceStarted) prefs.finishedPractice = true else practiceStarted = true
+            })
+        }
+        suggestionRow.addView(suggestion(getString(R.string.starter_battery), R.drawable.ic_battery))
+        suggestionRow.addView(suggestion(getString(R.string.starter_open_youtube), R.drawable.ic_play))
+        suggestionRow.addView(suggestion(getString(R.string.starter_open_whatsapp), R.drawable.ic_chat))
+        suggestionRow.addView(suggestion(getString(R.string.starter_open_settings), R.drawable.ic_settings))
+    }
+
+    private fun suggestion(prompt: String, icon: Int, onSent: () -> Unit = {}) = chip(prompt, icon, menu = false) {
+        AgentService.instance?.let { svc ->
+            onSent()
+            submitRequest(svc, prompt)
+            renderSuggestions()
+        } ?: openAccessibilitySettings()
+    }.apply { layoutParams = LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(8f) } }
+
+    // ---- Home chips: the current choice is also the control for it ----
+
+    private fun chip(label: String, icon: Int, menu: Boolean = true, primary: Boolean = false, onClick: (View) -> Unit) = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        minimumHeight = dp(if (primary) 46f else 42f)
+        setPaddingRelative(dp(if (primary) 16f else 13f), 0, dp(if (menu) 9f else 15f), 0)
+        background = diveCardDrawable(d, 999f, Color.WHITE, if (primary) Color.WHITE else bgCard)
+        applySkyElevation(if (primary) 5f else 2f, 0x260C1E38)
+        val iconSize = dp(if (primary) 20f else 17f)
+        addView(iconView(icon, if (primary) accentBlueDeep else textMuted), LinearLayout.LayoutParams(iconSize, iconSize).apply { marginEnd = dp(8f) })
+        contentDescription = label
+        addView(TextView(this@MainActivity).apply {
+            text = label
+            textSize = if (primary) 15.5f else 13.5f
+            maxLines = 1
+            maxWidth = dp(if (primary) 220f else if (menu) 104f else 190f)
+            ellipsize = TextUtils.TruncateAt.END
+            setTextColor(textPrimary)
+            setTypeface(typeface, Typeface.BOLD)
+        })
+        if (menu) addView(iconView(R.drawable.ic_expand, textMuted), LinearLayout.LayoutParams(dp(18f), dp(18f)).apply { marginStart = dp(2f) })
+        setOnClickListener {
+            performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+            onClick(this)
+        }
+    }
+
+    private fun renderHeroChips() {
+        heroChips.removeAllViews()
+        val assistant = Assistants.provider(prefs.provider)
+        heroChips.addView(chip(Assistants.currentName(prefs), assistant.icon, primary = true) { showModelSheet() },
+            LinearLayout.LayoutParams(-2, -2).apply { bottomMargin = dp(10f) })
+
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            clipChildren = false
+            clipToPadding = false
+        }
+        val modes = listOf(
+            Triple("live", R.string.mic_live_full, R.string.mic_live_about) to R.drawable.ic_mic,
+            Triple("smart", R.string.mic_smart_name, R.string.mic_smart_about) to R.drawable.ic_tap,
+            Triple("wake", R.string.mic_wake, R.string.mic_wake_about) to R.drawable.ic_wake,
+            Triple("type", R.string.mic_type_full, R.string.mic_type_about) to R.drawable.ic_keyboard,
         )
-        for ((id, label) in items) {
-            val active = prefs.provider == id
-            quickModelStrip.addView(TextView(this).apply {
-                text = label
-                textSize = 12.5f
-                setTypeface(typeface, Typeface.BOLD)
-                setTextColor(if (active) Color.WHITE else textMuted)
-                setPadding(dp(13f), dp(8f), dp(13f), dp(8f))
-                background = rounded(if (active) accentBlue else bgCard, 20f, if (active) accentBlue else strokeSubtle)
-                setOnClickListener {
-                    prefs.provider = id
-                    if ((id == "skydive" || id == "gemini_live" || id == "openai_realtime") && prefs.micMode == "smart") {
-                        prefs.micMode = "live"
-                    }
+        val (mode, modeIcon) = modes.firstOrNull { it.first.first == prefs.micMode } ?: modes.first()
+        row.addView(chip(getString(mode.second), modeIcon) { anchor ->
+            showChoices(anchor, modes.map { (m, icon) ->
+                Choice(getString(m.second), getString(m.third), icon, m.first == prefs.micMode) {
+                    prefs.micMode = m.first
                     AgentService.instance?.applySettings()
                     refresh()
                 }
-            }, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(8f) })
+            })
+        }, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(8f) })
+
+        val autoLabel = getString(R.string.lang_auto)
+        row.addView(chip(VoiceLanguages.displayName(prefs.languageMode, autoLabel), R.drawable.ic_language) { anchor ->
+            val current = prefs.languageMode
+            showChoices(anchor, VoiceLanguages.presets.map { opt ->
+                Choice(if (opt.code == VoiceLanguages.AUTO_CODE) autoLabel else opt.nativeName, selected = opt.code == current) {
+                    prefs.languageMode = opt.code
+                    AgentService.instance?.applySettings()
+                    refresh()
+                }
+            } + Choice(getString(R.string.option_other_language), selected = VoiceLanguages.presets.none { it.code == current }) { askCustomVoiceLanguage() })
+        }, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(8f) })
+
+        val yolo = prefs.yoloMode
+        row.addView(chip(getString(if (yolo) R.string.badge_yolo else R.string.confirm_ask), if (yolo) R.drawable.ic_bolt else R.drawable.ic_shield) { anchor ->
+            fun set(on: Boolean) {
+                prefs.yoloMode = on
+                AgentService.instance?.applySettings()
+                refresh()
+            }
+            showChoices(anchor, listOf(
+                Choice(getString(R.string.confirm_ask), getString(R.string.confirm_ask_about), R.drawable.ic_shield, !yolo) { set(false) },
+                Choice(getString(R.string.badge_yolo), getString(R.string.confirm_yolo_about), R.drawable.ic_bolt, yolo) { set(true) },
+            ))
+        })
+        heroChips.addView(row)
+    }
+
+    private fun showModelSheet() {
+        ModelSheet(
+            this, prefs, scope, chatGptAuth, skydiveAuth,
+            onChanged = { refresh() },
+            onAllOpenRouterModels = { showOpenRouterModelPicker(isBackup = false) },
+            onMoreSettings = { setSettingsVisible(true) },
+        ).show()
+    }
+
+    private fun renderFaultCard() {
+        faultCardBox.removeAllViews()
+        val fault = AgentService.lastFault
+        if (fault == null) {
+            faultCardBox.visibility = View.GONE
+            return
         }
+        faultCardBox.visibility = View.VISIBLE
+        val cardBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16f), dp(14f), dp(16f), dp(14f))
+            background = diveCardDrawable(d, 22f, 0x66D93F41, 0xEEFFFFFF.toInt())
+            applySkyElevation(4f, 0x33D93F41)
+        }
+        val titleRes = when (fault.code) {
+            60 -> R.string.fault_pd60_title
+            61 -> R.string.fault_pd61_title
+            62 -> R.string.fault_pd62_title
+            63 -> R.string.fault_pd63_title
+            65 -> R.string.fault_pd65_title
+            else -> R.string.fault_pd64_title
+        }
+        val stepsRes = when (fault.code) {
+            60 -> R.string.fault_pd60_steps
+            61 -> R.string.fault_pd61_steps
+            62 -> R.string.fault_pd62_steps
+            63 -> R.string.fault_pd63_steps
+            65 -> R.string.fault_pd65_steps
+            else -> R.string.fault_pd64_steps
+        }
+        val headerRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        headerRow.addView(TextView(this).apply {
+            text = getString(titleRes, fault.provider)
+            textSize = 13.5f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(textPrimary)
+            layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+        })
+        headerRow.addView(TextView(this).apply {
+            text = "✕"
+            textSize = 13f
+            setTextColor(textMuted)
+            setPadding(dp(8f), dp(2f), dp(2f), dp(2f))
+            setOnClickListener { AgentService.clearFault(); refresh() }
+        })
+        cardBox.addView(headerRow, lp(bottom = 4))
+        cardBox.addView(TextView(this).apply {
+            text = fault.detail
+            textSize = 12f
+            setTextColor(textPrimary)
+        }, lp(bottom = 4))
+        cardBox.addView(mutedText(getString(stepsRes)), lp(bottom = 10))
+        val btnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        val (actionText, actionClick) = when (fault.fix) {
+            SessionFault.Fix.SWITCH_ASSISTANT -> getString(R.string.fault_action_switch_assistant) to {
+                AgentService.clearFault()
+                refresh()
+                showModelSheet()
+            }
+            SessionFault.Fix.TYPE_ONLY -> getString(R.string.link_type_instead) to {
+                prefs.micMode = "type"
+                AgentService.clearFault()
+                AgentService.instance?.applySettings()
+                refresh()
+            }
+            SessionFault.Fix.CHECK_CONTROLS -> getString(R.string.btn_enable_controls) to {
+                AgentService.clearFault()
+                openAccessibilitySettings()
+            }
+            SessionFault.Fix.RETRY -> getString(R.string.fault_action_try_again) to {
+                AgentService.clearFault()
+                handleStartOrStopTap()
+            }
+        }
+        btnRow.addView(TextView(this).apply {
+            text = actionText
+            textSize = 12.5f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(Color.WHITE)
+            setPadding(dp(14f), dp(8f), dp(14f), dp(8f))
+            background = diveGradientPill(d, DivePalette.SKY_START, DivePalette.SKY_DEEP)
+            setOnClickListener { actionClick() }
+        })
+        cardBox.addView(btnRow)
+        faultCardBox.addView(cardBox)
     }
 
     // ---- Contextual Provider Selector (Shows ONLY selected provider's settings!) ----
@@ -941,34 +1339,39 @@ class MainActivity : Activity() {
                 gravity = Gravity.CENTER_VERTICAL
                 setPadding(dp(12f), dp(11f), dp(12f), dp(11f))
                 background = rounded(
-                    if (active) 0xFF172554.toInt() else Color.TRANSPARENT,
-                    12f,
-                    if (active) accentBlue else 0
+                    if (active) 0x1D218DFA else Color.TRANSPARENT,
+                    14f,
+                    if (active) 0x66218DFA else 0
                 )
                 setOnClickListener {
                     prefs.provider = id
+                    if ((id == "skydive" || id == "gemini_live" || id == "openai_realtime") && prefs.micMode == "smart") {
+                        prefs.micMode = "live"
+                    }
                     AgentService.instance?.applySettings()
-                    renderProviders()
+                    refresh()
                 }
             }
             val dot = View(this).apply {
                 background = GradientDrawable().apply {
                     shape = GradientDrawable.OVAL
-                    setColor(if (active) accentBlue else 0xFF334155.toInt())
+                    setColor(if (active) accentBlue else 0x330C1E38)
                 }
             }
             row.addView(dot, LinearLayout.LayoutParams(dp(9f), dp(9f)).apply { marginEnd = dp(10f) })
             row.addView(TextView(this).apply {
                 text = title
+                textAlignment = View.TEXT_ALIGNMENT_VIEW_START // a Latin name in an Arabic row
                 textSize = 14.5f
-                setTextColor(if (active) Color.WHITE else 0xFFCBD5E1.toInt())
+                setTextColor(textPrimary)
                 setTypeface(typeface, if (active) Typeface.BOLD else Typeface.NORMAL)
                 layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
             })
             row.addView(TextView(this).apply {
                 text = tag
                 textSize = 12f
-                setTextColor(if (active) 0xFF93C5FD.toInt() else 0xFF64748B.toInt())
+                setTypeface(typeface, if (active) Typeface.BOLD else Typeface.NORMAL)
+                setTextColor(if (active) accentBlueDeep else textMuted)
             })
             providerChips.addView(row, lp(bottom = 4))
         }
@@ -1012,7 +1415,7 @@ class MainActivity : Activity() {
                     bar.addView(segmentBtn(m.removePrefix("gpt-"), prefs.openaiRealtimeModel == m) {
                         prefs.openaiRealtimeModel = m
                         AgentService.instance?.applySettings()
-                        renderProviders()
+                        refresh()
                     })
                 }
                 providerConfig.addView(bar, lp(bottom = 6))
@@ -1049,7 +1452,7 @@ class MainActivity : Activity() {
                     text = getString(R.string.link_get_openrouter_key)
                     textSize = 12.5f
                     setTypeface(typeface, Typeface.BOLD)
-                    setTextColor(0xFF38BDF8.toInt())
+                    setTextColor(accentBlueDeep)
                     setPadding(0, dp(4f), dp(12f), dp(6f))
                     layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
                     setOnClickListener { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://openrouter.ai/keys"))) }
@@ -1105,7 +1508,7 @@ class MainActivity : Activity() {
                         bar.addView(segmentBtn(m, prefs.geminiLiveModel == m) {
                             prefs.geminiLiveModel = m
                             AgentService.instance?.applySettings()
-                            renderProviders()
+                            refresh()
                         })
                     }
                     providerConfig.addView(bar, lp(bottom = 6))
@@ -1177,7 +1580,7 @@ class MainActivity : Activity() {
             micBar.addView(segmentBtn(label, prefs.micMode == id) {
                 prefs.micMode = id
                 AgentService.instance?.applySettings()
-                renderVoiceControls()
+                refresh()
             })
         }
         micHint.text = getString(when (prefs.micMode) {
@@ -1210,7 +1613,7 @@ class MainActivity : Activity() {
                 }
             } + getString(R.string.option_other_language)
             val checked = presets.indexOfFirst { it.code == currentLangCode }
-            AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            AlertDialog.Builder(this, dialogTheme)
                 .setTitle(getString(R.string.dialog_voice_language_title))
                 .setSingleChoiceItems(labels.toTypedArray(), checked) { d, which ->
                     d.dismiss()
@@ -1261,7 +1664,7 @@ class MainActivity : Activity() {
             ttsExtra.addView(TextView(this).apply {
                 text = getString(R.string.link_offline_voice)
                 textSize = 12.5f
-                setTextColor(0xFF60A5FA.toInt())
+                setTextColor(accentBlueDeep)
                 setPaddingRelative(dp(2f), dp(4f), 0, dp(4f))
                 setOnClickListener {
                     startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://k2-fsa.github.io/sherpa/onnx/tts/apk-engine.html")))
@@ -1286,13 +1689,25 @@ class MainActivity : Activity() {
         })
         permList.addView(divider())
         permList.addView(accessRow(getString(R.string.perm_microphone), mic) {
-            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.POST_NOTIFICATIONS), 1)
+            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 1)
         })
         permList.addView(divider())
         permList.addView(accessRow(getString(R.string.perm_battery), battery) {
             requestUnrestrictedBattery()
         })
 
+        optionalPermList.addView(accessRow(getString(R.string.allow_screens), prefs.screenshotConsent) {
+            if (prefs.screenshotConsent) {
+                prefs.screenshotConsent = false
+                AgentService.instance?.takeIf { it.sessionOn && prefs.provider == "skydive" }?.endSession("permission revoked")
+                refresh()
+            } else {
+                AlertDialog.Builder(this, dialogTheme).setTitle(R.string.allow_screens).setMessage(R.string.allow_screens_hint)
+                    .setPositiveButton(R.string.btn_allow) { _, _ -> prefs.screenshotConsent = true; refresh() }
+                    .setNegativeButton(android.R.string.cancel, null).show()
+            }
+        })
+        optionalPermList.addView(divider())
         optionalPermList.addView(accessRow(getString(R.string.perm_assistant), assist) {
             val rm = getSystemService(RoleManager::class.java)
             if (rm != null && rm.isRoleAvailable(RoleManager.ROLE_ASSISTANT)) {
@@ -1339,22 +1754,31 @@ class MainActivity : Activity() {
         }
     }
 
-    // ---- Minimal UI Building Blocks ----
+    // ---- Sunlit Frosted UI Building Blocks ----
 
     private fun rounded(color: Int, radiusDp: Float, stroke: Int = 0) = GradientDrawable().apply {
         setColor(color); cornerRadius = dp(radiusDp).toFloat()
         if (stroke != 0) setStroke(dp(1f), stroke)
     }
 
+    private fun iconBadge(glyph: String, hue: DivePalette.Hue, sizeDp: Float = 34f) = TextView(this).apply {
+        text = glyph
+        textSize = (sizeDp * 0.44f).coerceIn(12f, 16f)
+        gravity = Gravity.CENTER
+        setTextColor(textPrimary)
+        background = diveBadgeDrawable(d, hue, sizeDp * 0.32f)
+    }
+
     private fun card() = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
-        setPadding(dp(14f), dp(12f), dp(14f), dp(12f))
-        background = rounded(bgCard, 18f, strokeSubtle)
+        setPadding(dp(16f), dp(14f), dp(16f), dp(14f))
+        background = diveCardDrawable(d, 24f)
+        applySkyElevation(4f)
     }
 
     private fun sectionLabel(s: String) = TextView(this).apply {
-        text = s; textSize = 11.5f; letterSpacing = 0.08f; setTextColor(0xFF64748B.toInt())
-        setTypeface(typeface, Typeface.BOLD); setPaddingRelative(dp(4f), 0, 0, 0)
+        text = s; textSize = 12.5f; letterSpacing = 0.03f; setTextColor(textMuted)
+        setTypeface(typeface, Typeface.BOLD); setPaddingRelative(dp(6f), 0, 0, 0)
     }
 
     /** Adaptive reasoning selector for turn-based models. */
@@ -1383,10 +1807,55 @@ class MainActivity : Activity() {
     private fun addOpenRouterModelPickers() {
         val models = prefs.openrouterModels
         val mainId = prefs.openrouterModel
+        val matchedPreset = OpenRouterPreset.matching(mainId)
+        val presetHeader = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        presetHeader.addView(rowLabel(getString(R.string.openrouter_preset_label)), LinearLayout.LayoutParams(0, -2, 1f))
+        if (matchedPreset == null) {
+            presetHeader.addView(TextView(this).apply {
+                text = getString(R.string.openrouter_preset_custom)
+                textSize = 11.5f
+                setTextColor(accentBlue)
+            })
+        }
+        providerConfig.addView(presetHeader, lp(top = 4, bottom = 6))
+        val presetBar = segmentedContainer()
+        listOf(
+            OpenRouterPreset.FASTEST to R.string.openrouter_preset_fastest,
+            OpenRouterPreset.BALANCED to R.string.openrouter_preset_balanced,
+            OpenRouterPreset.CAREFUL to R.string.openrouter_preset_careful,
+        ).forEach { (preset, labelRes) ->
+            presetBar.addView(segmentBtn(getString(labelRes), matchedPreset == preset) {
+                prefs.openrouterModel = preset.modelId
+                if (prefs.openrouterBackupModel.isBlank()) prefs.openrouterBackupModel = preset.backupModelId
+                AgentService.instance?.applySettings()
+                refresh()
+            })
+        }
+        providerConfig.addView(presetBar, lp(bottom = 10))
+        if (OpenRouterStats.requests > 0) {
+            val avg = OpenRouterStats.avgStepSeconds?.let { String.format(Locale.US, "%.1fs", it) } ?: "–"
+            providerConfig.addView(mutedText(getString(R.string.openrouter_session_tally, OpenRouterStats.requests, avg, OpenRouterStats.totalUsd)), lp(bottom = 4))
+        }
+        OpenRouterStats.remainingCreditUsd?.let { credit ->
+            providerConfig.addView(TextView(this).apply {
+                text = getString(R.string.openrouter_credit_remaining, credit)
+                textSize = 11.5f
+                setTextColor(accentGreen)
+            }, lp(bottom = 8))
+        }
+        if (!prefs.openrouterKey.isNullOrBlank() && OpenRouterStats.remainingCreditUsd == null) {
+            val k = prefs.openrouterKey!!
+            scope.launch {
+                OpenRouterPlanner(k, mainId).warm("")
+                if (OpenRouterStats.remainingCreditUsd != null && prefs.provider == "openrouter") renderProviders()
+            }
+        }
+
         val mainInfo = models.firstOrNull { it.id == mainId }
         val mainDisplay = buildString {
             append(mainInfo?.name ?: mainId)
-            if (!mainInfo?.pricingLabel.isNullOrBlank()) append("  ·  ").append(mainInfo!!.pricingLabel)
+            val price = mainInfo?.pricingLabel
+            if (!price.isNullOrBlank()) append("  ·  ").append(price)
         }
 
         providerConfig.addView(rowLabel(getString(R.string.label_main_model)), lp(top = 4, bottom = 6))
@@ -1401,7 +1870,8 @@ class MainActivity : Activity() {
         } else {
             buildString {
                 append(backupInfo?.name ?: backupId)
-                if (!backupInfo?.pricingLabel.isNullOrBlank()) append("  ·  ").append(backupInfo!!.pricingLabel)
+                val price = backupInfo?.pricingLabel
+                if (!price.isNullOrBlank()) append("  ·  ").append(price)
             }
         }
         providerConfig.addView(rowLabel(getString(R.string.label_backup_model)), lp(bottom = 6))
@@ -1413,7 +1883,7 @@ class MainActivity : Activity() {
             text = getString(R.string.btn_refresh_list)
             textSize = 13f
             setTypeface(typeface, Typeface.BOLD)
-            setTextColor(0xFF60A5FA.toInt())
+            setTextColor(accentBlueDeep)
             setPadding(0, dp(6f), 0, dp(6f))
             setOnClickListener {
                 text = getString(R.string.btn_refreshing)
@@ -1504,7 +1974,7 @@ class MainActivity : Activity() {
                         if (isBackup) prefs.openrouterBackupModel = m.id else prefs.openrouterModel = m.id
                         AgentService.instance?.applySettings()
                         dialog.dismiss()
-                        renderProviders()
+                        refresh()
                     }, lp(bottom = 4))
                 }
             }
@@ -1517,7 +1987,7 @@ class MainActivity : Activity() {
             text = getString(R.string.option_other_model)
             textSize = 13.5f
             setTypeface(typeface, Typeface.BOLD)
-            setTextColor(0xFF38BDF8.toInt())
+            setTextColor(accentBlueDeep)
             gravity = Gravity.CENTER
             setPadding(dp(8f), dp(10f), dp(8f), dp(6f))
             setOnClickListener {
@@ -1536,7 +2006,7 @@ class MainActivity : Activity() {
             override fun afterTextChanged(s: Editable?) {}
         })
 
-        dialog = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+        dialog = AlertDialog.Builder(this, dialogTheme)
             .setTitle(getString(if (isBackup) R.string.label_backup_model else R.string.dialog_openrouter_model_title))
             .setView(container)
             .setNegativeButton(getString(R.string.btn_cancel), null)
@@ -1548,10 +2018,10 @@ class MainActivity : Activity() {
     private fun openRouterRow(title: String, subtitle: String, badge: String, active: Boolean, onClick: () -> Unit) =
         LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(11f), dp(9f), dp(11f), dp(9f))
+            setPadding(dp(12f), dp(10f), dp(12f), dp(10f))
             background = rounded(
-                if (active) 0xFF172554.toInt() else bgCard,
-                10f,
+                if (active) 0x1D218DFA else bgField,
+                12f,
                 if (active) accentBlue else strokeSubtle
             )
             setOnClickListener { onClick() }
@@ -1563,14 +2033,15 @@ class MainActivity : Activity() {
                 text = (if (active) "✓ " else "") + title
                 textSize = 13.5f
                 setTypeface(typeface, Typeface.BOLD)
-                setTextColor(if (active) Color.WHITE else textPrimary)
+                setTextColor(if (active) accentBlueDeep else textPrimary)
                 layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(6f) }
             })
             if (badge.isNotBlank()) {
                 topRow.addView(TextView(this@MainActivity).apply {
                     text = badge
                     textSize = 11f
-                    setTextColor(if (active) 0xFF93C5FD.toInt() else accentGreen)
+                    setTypeface(typeface, Typeface.BOLD)
+                    setTextColor(if (active) accentBlueDeep else accentGreen)
                 })
             }
             addView(topRow)
@@ -1587,7 +2058,7 @@ class MainActivity : Activity() {
     private fun askCustomOpenRouterModel(isBackup: Boolean) {
         val current = if (isBackup) prefs.openrouterBackupModel else prefs.openrouterModel
         val field = cleanInput("provider/model-id", current)
-        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+        AlertDialog.Builder(this, dialogTheme)
             .setTitle(getString(R.string.dialog_other_model_title))
             .setView(field)
             .setPositiveButton(getString(R.string.btn_use)) { _, _ ->
@@ -1595,15 +2066,14 @@ class MainActivity : Activity() {
                 if (id.isNotEmpty() || isBackup) {
                     if (isBackup) prefs.openrouterBackupModel = id else prefs.openrouterModel = id
                     AgentService.instance?.applySettings()
-                    renderProviders()
+                    refresh()
                 }
             }
             .setNegativeButton(getString(R.string.btn_cancel), null)
             .show()
     }
 
-    private fun addBackupProviderPicker() {
-        val options = listOf(
+    private fun backupOptions() = listOf(
             "auto" to getString(R.string.backup_auto),
             "off" to getString(R.string.backup_off),
             "openrouter" to "OpenRouter",
@@ -1612,19 +2082,22 @@ class MainActivity : Activity() {
             "chatgpt" to "ChatGPT",
             "claude" to "Claude",
         )
+
+    private fun addBackupProviderPicker() {
+        val options = backupOptions()
         val currentLabel = options.firstOrNull { it.first == prefs.backupProvider }?.second ?: prefs.backupProvider
         providerConfig.addView(divider(), lp(top = 8, bottom = 10))
         providerConfig.addView(rowLabel(getString(R.string.label_backup_provider)), lp(bottom = 6))
         providerConfig.addView(pickerField(currentLabel) {
             val labels = options.map { it.second }.toTypedArray()
             val idx = options.indexOfFirst { it.first == prefs.backupProvider }
-            AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            AlertDialog.Builder(this, dialogTheme)
                 .setTitle(getString(R.string.dialog_backup_provider_title))
                 .setSingleChoiceItems(labels, idx) { d, which ->
                     d.dismiss()
                     prefs.backupProvider = options[which].first
                     AgentService.instance?.applySettings()
-                    renderProviders()
+                    refresh()
                 }
                 .setNegativeButton(getString(R.string.btn_cancel), null)
                 .show()
@@ -1642,14 +2115,14 @@ class MainActivity : Activity() {
         providerConfig.addView(rowLabel(getString(R.string.label_model)), lp(top = 4, bottom = 6))
         providerConfig.addView(pickerField(info?.name ?: model) {
             val names = models.map { it.name } + getString(R.string.option_other_model)
-            AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            AlertDialog.Builder(this, dialogTheme)
                 .setTitle(getString(R.string.dialog_chatgpt_model_title))
                 .setSingleChoiceItems(names.toTypedArray(), models.indexOfFirst { it.id == model }) { d, which ->
                     d.dismiss()
                     if (which < models.size) {
                         prefs.chatGptModel = models[which].id
                         AgentService.instance?.applySettings()
-                        renderProviders()
+                        refresh()
                     } else askCustomChatGptModel()
                 }
                 .setNegativeButton(getString(R.string.btn_cancel), null)
@@ -1665,7 +2138,7 @@ class MainActivity : Activity() {
 
         providerConfig.addView(rowLabel(getString(R.string.label_reasoning)), lp(bottom = 6))
         providerConfig.addView(pickerField(effortLabel(effort)) {
-            AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            AlertDialog.Builder(this, dialogTheme)
                 .setTitle(getString(R.string.dialog_reasoning_title))
                 .setSingleChoiceItems(efforts.map { effortLabel(it) }.toTypedArray(), efforts.indexOf(effort)) { d, which ->
                     d.dismiss()
@@ -1681,7 +2154,7 @@ class MainActivity : Activity() {
         if (prefs.chatGptSignedIn) {
             providerConfig.addView(TextView(this).apply {
                 text = getString(R.string.btn_refresh_list); textSize = 13f; setTypeface(typeface, Typeface.BOLD)
-                setTextColor(0xFF60A5FA.toInt()); setPadding(0, dp(6f), 0, dp(6f))
+                setTextColor(accentBlueDeep); setPadding(0, dp(6f), 0, dp(6f))
                 setOnClickListener {
                     text = getString(R.string.btn_refreshing); isEnabled = false
                     scope.launch {
@@ -1698,7 +2171,7 @@ class MainActivity : Activity() {
     private fun askCustomVoiceLanguage() {
         val initial = if (prefs.languageMode == VoiceLanguages.AUTO_CODE) "" else prefs.languageMode
         val field = cleanInput(getString(R.string.hint_custom_language_code), initial)
-        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+        AlertDialog.Builder(this, dialogTheme)
             .setTitle(getString(R.string.dialog_other_language_title))
             .setView(field)
             .setPositiveButton(getString(R.string.btn_use)) { _, _ ->
@@ -1715,7 +2188,7 @@ class MainActivity : Activity() {
 
     private fun askCustomChatGptModel() {
         val field = cleanInput(getString(R.string.hint_custom_model_id), prefs.chatGptModel)
-        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+        AlertDialog.Builder(this, dialogTheme)
             .setTitle(getString(R.string.dialog_other_model_title))
             .setView(field)
             .setPositiveButton(getString(R.string.btn_use)) { _, _ ->
@@ -1723,7 +2196,7 @@ class MainActivity : Activity() {
                 if (id.isNotEmpty()) {
                     prefs.chatGptModel = id
                     AgentService.instance?.applySettings()
-                    renderProviders()
+                    refresh()
                 }
             }
             .setNegativeButton(getString(R.string.btn_cancel), null)
@@ -1742,10 +2215,11 @@ class MainActivity : Activity() {
 
     private fun pickerField(value: String, onClick: () -> Unit) = LinearLayout(this).apply {
         orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
-        setPadding(dp(12f), dp(11f), dp(12f), dp(11f))
-        background = rounded(bgField, 12f, strokeSubtle)
+        setPadding(dp(13f), dp(11f), dp(13f), dp(11f))
+        background = diveFieldDrawable(d, 14f)
         setOnClickListener { onClick() }
         addView(TextView(this@MainActivity).apply {
+            textAlignment = View.TEXT_ALIGNMENT_VIEW_START
             text = value; textSize = 14f; setTextColor(textPrimary)
             layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
         })
@@ -1757,7 +2231,7 @@ class MainActivity : Activity() {
     }
 
     private fun mutedText(s: String) = TextView(this).apply {
-        text = s; textSize = 12f; setTextColor(0xFF64748B.toInt())
+        text = s; textSize = 12f; setTextColor(textHint)
     }
 
     private fun divider() = View(this).apply {
@@ -1768,15 +2242,15 @@ class MainActivity : Activity() {
     private fun segmentedContainer() = LinearLayout(this).apply {
         orientation = LinearLayout.HORIZONTAL
         setPadding(dp(3f), dp(3f), dp(3f), dp(3f))
-        background = rounded(bgField, 12f, strokeSubtle)
+        background = rounded(0x100C1E38, 14f, strokeSubtle)
     }
 
     private fun segmentBtn(label: String, active: Boolean, onClick: () -> Unit) = TextView(this).apply {
         text = label; textSize = 13f; gravity = Gravity.CENTER
         setTypeface(typeface, if (active) Typeface.BOLD else Typeface.NORMAL)
-        setTextColor(if (active) Color.WHITE else textMuted)
+        setTextColor(if (active) Color.WHITE else textPrimary)
         setPadding(0, dp(9f), 0, dp(9f))
-        background = if (active) rounded(accentBlue, 9f) else null
+        background = if (active) diveGradientPill(d, DivePalette.SKY_START, DivePalette.SKY_DEEP, 11f) else null
         layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
         setOnClickListener { onClick() }
     }
@@ -1787,14 +2261,15 @@ class MainActivity : Activity() {
         setPadding(dp(2f), dp(11f), dp(2f), dp(11f))
         setOnClickListener { onClick() }
         addView(TextView(this@MainActivity).apply {
-            text = title; textSize = 14f; setTextColor(textPrimary)
+            textAlignment = View.TEXT_ALIGNMENT_VIEW_START
+                text = title; textSize = 14f; setTextColor(textPrimary)
             layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
         })
         addView(TextView(this@MainActivity).apply {
             text = getString(if (enabled) R.string.status_on else R.string.btn_enable)
             textSize = 12.5f
             setTypeface(typeface, Typeface.BOLD)
-            setTextColor(if (enabled) accentGreen else 0xFF60A5FA.toInt())
+            setTextColor(if (enabled) accentGreen else accentBlueDeep)
         })
     }
 
@@ -1814,10 +2289,10 @@ class MainActivity : Activity() {
 
     private fun cleanInput(hint: String, value: String, secret: Boolean = false) = EditText(this).apply {
         this.hint = hint; setText(value); isSingleLine = true
-        setHintTextColor(0xFF64748B.toInt()); setTextColor(textPrimary); textSize = 14f
-        setPadding(dp(12f), dp(10f), dp(12f), dp(10f))
-        background = rounded(bgField, 12f, strokeSubtle)
-        if (secret) inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+        setHintTextColor(textHint); setTextColor(textPrimary); textSize = 14f
+        setPadding(dp(13f), dp(10f), dp(13f), dp(10f))
+        background = diveFieldDrawable(d, 14f)
+        if (secret) maskSecret()
     }
 
     private fun keySaveRow(field: EditText, btnLabel: String, onSave: () -> Unit) = LinearLayout(this).apply {
@@ -1825,24 +2300,31 @@ class MainActivity : Activity() {
         addView(field, LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(8f) })
         addView(TextView(this@MainActivity).apply {
             text = btnLabel; textSize = 13f; setTypeface(typeface, Typeface.BOLD); setTextColor(Color.WHITE)
-            setPadding(dp(14f), dp(10f), dp(14f), dp(10f))
-            background = rounded(accentBlue, 12f)
+            setPadding(dp(15f), dp(10f), dp(15f), dp(10f))
+            background = diveGradientPill(d, DivePalette.SKY_START, DivePalette.SKY_DEEP, 14f)
             setOnClickListener { onSave() }
         })
     }
 
-    private fun pillButton(label: String, color: Int, onClick: () -> Unit) = Button(this).apply {
-        text = label; isAllCaps = false; textSize = 15f; setTextColor(Color.WHITE)
+    private fun pillButton(label: String, color: Int, large: Boolean = false, onClick: () -> Unit) = Button(this).apply {
+        text = label; isAllCaps = false; textSize = if (large) 16.5f else 15f; setTextColor(Color.WHITE)
         setTypeface(typeface, Typeface.BOLD); gravity = Gravity.CENTER
-        background = rounded(color, 16f)
-        setPadding(dp(16f), dp(13f), dp(16f), dp(13f))
+        minHeight = dp(if (large) 58f else 50f)
+        background = when (color) {
+            accentBlue -> diveGradientPill(d, DivePalette.SKY_START, DivePalette.SKY_DEEP)
+            accentRed -> diveGradientPill(d, DivePalette.CORAL, DivePalette.CORAL_DEEP)
+            accentGreen -> diveGradientPill(d, DivePalette.SEA_LIGHT, DivePalette.SEA)
+            else -> rounded(color, 999f)
+        }
+        applySkyElevation(if (large) 5f else 3f, if (color == accentRed) 0x45D93F41 else 0x45218DFA)
+        setPadding(dp(20f), dp(if (large) 15f else 12f), dp(20f), dp(if (large) 15f else 12f))
         setOnClickListener { onClick() }
     }
 
     private fun lp(top: Int = 0, bottom: Int = 0) =
         LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(top.toFloat()); bottomMargin = dp(bottom.toFloat()) }
 
-    private var pendingProjectionVoice = false
+    private val shareRequest = ShareRequest()
 
     private companion object {
         const val REQ_MIC_AND_START = 101

@@ -56,7 +56,8 @@ object LivePrompt {
         profile: ModelPromptProfile = ModelPromptProfile.GEMINI_LIVE,
         quietAfterActions: Boolean,
         languageMode: String,
-    ): String = ModelPrompts.systemPrompt(profile, languageMode, quietAfterActions)
+        yoloMode: Boolean = false,
+    ): String = ModelPrompts.systemPrompt(profile, languageMode, quietAfterActions, yoloMode)
 
     const val READ_SCREEN_DESC = ModelPrompts.READ_SCREEN_DESC
     const val LIST_APPS_DESC = ModelPrompts.LIST_APPS_DESC
@@ -131,8 +132,6 @@ class OpenAIRealtimeClient(
     @Volatile private var confirmBox: CompletableDeferred<Boolean>? = null
     @Volatile private var confirmShownAt = 0L
     @Volatile private var confirmHeardStart = false
-    private var approvedRisk: String? = null
-    private var approvedUntil = 0L
     private val toolLock = Mutex()
 
     override fun start() {
@@ -141,6 +140,7 @@ class OpenAIRealtimeClient(
     }
 
     override fun setMicActive(active: Boolean, hold: Boolean) {
+        if (active && svc.prefs.micMode == "type") return
         holdOpen = active && hold
         if (micStreaming == active) return
         micStreaming = active
@@ -336,7 +336,7 @@ class OpenAIRealtimeClient(
     }
 
     private fun buildSessionUpdate(): String {
-        val sys = LivePrompt.systemInstruction(ModelPromptProfile.OPENAI_REALTIME, svc.prefs.quietAfterActions, svc.prefs.languageMode) +
+        val sys = LivePrompt.systemInstruction(ModelPromptProfile.OPENAI_REALTIME, svc.prefs.quietAfterActions, svc.prefs.languageMode, svc.prefs.yoloMode) +
             conversationContext().let { if (it.isEmpty()) "" else "\n\n$it" }
         val tools = JSONArray()
             .put(JSONObject()
@@ -715,13 +715,14 @@ class OpenAIRealtimeClient(
                 "box" -> { cmd.ref?.let { currentObs.element(it)?.bounds }?.let { svc.overlay.box(it, cmd.text) }; log += "${cmd.raw} -> box drawn" }
                 "clear" -> { svc.overlay.clearMarks(); log += "cleared" }
                 else -> {
-                    val risk = Safety.risk(cmd, currentObs, svc)
+                    val yolo = svc.prefs.yoloMode
+                    val risk = if (yolo) null else Safety.risk(cmd, currentObs, svc)
                     if (risk != null && !confirmRisk(risk)) {
                         log += "${cmd.raw} -> THE USER DECLINED. Do not try this action again."
                         break
                     }
                     if (interrupted()) break
-                    val out = svc.executor.run(cmd, currentObs, allowSensitive = risk != null)
+                    val out = svc.executor.run(cmd, currentObs, allowSensitive = yolo || risk != null)
                     if (out.ok && !interrupted()) recorder.did(cmd.raw)
                     log += "${cmd.raw} -> ${out.note}"
                     if (!out.ok || interrupted()) break
@@ -773,27 +774,20 @@ class OpenAIRealtimeClient(
     private fun spokenAnswer(text: String): Boolean? = Words.strictSpokenConfirm(text)
 
     private suspend fun confirmRisk(risk: String): Boolean {
-        val riskCategory = Safety.category(risk)
-        if (riskCategory == approvedRisk && SystemClock.uptimeMillis() < approvedUntil) return true
         val arabic = svc.prefs.languageMode == "ar" || (svc.prefs.languageMode == "auto" && svc.agent.userArabic)
-        val autoProceed = !Safety.requiresManualApproval(risk)
-        val cooldownSec = if (autoProceed) Safety.AUTO_PROCEED_SEC else 0
         val question = if (risk.startsWith("!")) Prompt.confirmQuestion(svc, arabic, risk.drop(1)) else Prompt.riskyTap(svc, arabic, risk)
         val box = CompletableDeferred<Boolean>()
         confirmHeardStart = false
         confirmShownAt = SystemClock.uptimeMillis()
         confirmBox = box
-        if (!micStreaming) setMicActive(true)
+        if (!micStreaming && svc.prefs.micMode != "type") setMicActive(true)
         onState(AgentState.WAITING, null)
-        svc.overlay.showConfirm(question, Prompt.yes(svc, arabic), Prompt.no(svc, arabic), autoProceedSec = cooldownSec)
-        val cue = if (autoProceed) Strings.of(svc, arabic).getString(R.string.confirm_cue_countdown_fmt, question.trimEnd('?', '؟'), cooldownSec) else question
-        svc.voice.sayCue(cue)
-        val timeoutMs = if (autoProceed) cooldownSec * 1000L else CONFIRM_TIMEOUT_MS
-        val ok = withTimeoutOrNull(timeoutMs) { box.await() } ?: autoProceed
+        svc.overlay.showConfirm(question, Prompt.yes(svc, arabic), Prompt.no(svc, arabic), autoProceedSec = 0)
+        svc.voice.sayCue(question)
+        val ok = withTimeoutOrNull(CONFIRM_TIMEOUT_MS) { box.await() } ?: false
         confirmBox = null
         svc.overlay.hideConfirm()
         lastActivityAt = SystemClock.uptimeMillis()
-        if (ok) { approvedRisk = riskCategory; approvedUntil = lastActivityAt + 25_000 }
         return ok
     }
 

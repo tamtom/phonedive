@@ -43,14 +43,14 @@ data class Cmd(
         val MUTATING = setOf(
             "tap", "long", "double", "drag", "swipe", "stroke", "circle", "scroll", "scroll_until", "wait_for",
             "type", "replace", "type_enter", "search", "appsearch", "key", "enter", "hide_keyboard",
-            "back", "home", "recents", "notifications", "quicksettings",
+            "back", "home", "recents", "notifications", "quicksettings", "screenshot",
             "open", "settings", "default", "maps", "navigate", "yt", "playstore", "websearch",
             "whatsapp", "sms", "mail", "call", "set_clip", "volume", "timer", "alarm", "url"
         )
         val DRAWING = setOf("stroke", "circle")
         val SCREEN_CHANGING = setOf(
             "tap", "long", "double", "drag", "swipe", "scroll", "scroll_until", "type_enter", "search", "appsearch",
-            "enter", "hide_keyboard", "back", "home", "recents", "notifications", "quicksettings",
+            "enter", "hide_keyboard", "back", "home", "recents", "notifications", "quicksettings", "screenshot",
             "open", "settings", "default", "maps", "navigate", "yt", "playstore", "websearch",
             "whatsapp", "sms", "mail", "call", "timer", "alarm", "url"
         )
@@ -97,13 +97,15 @@ object Grammar {
         "apps" to "list_apps", "status" to "device_info", "battery" to "device_info",
         "launch" to "open", "go_back" to "back", "goback" to "back",
         "finish" to "done", "say" to "answer", "reply" to "answer",
-        "screenshot" to "look", "sleep" to "wait",
+        "take_screenshot" to "screenshot", "takescreenshot" to "screenshot",
+        "screen_shot" to "screenshot", "capture_screen" to "screenshot",
+        "sleep" to "wait",
         "show" to "point", "highlight" to "point", "submit" to "enter",
         "youtube" to "yt", "google" to "websearch",
         "notifs" to "read_notifs", "clipboard" to "read_clip", "noop" to "ignore",
     )
     private val bare = setOf(
-        "enter", "hide_keyboard", "back", "home", "recents", "notifications", "quicksettings",
+        "enter", "hide_keyboard", "back", "home", "recents", "notifications", "quicksettings", "screenshot",
         "clear", "look", "ignore", "read_notifs", "read_clip", "device_info"
     )
     private val stringVerbs = setOf(
