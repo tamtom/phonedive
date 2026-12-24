@@ -364,7 +364,11 @@ final class SkydiveCapture: NSObject, SCContentSharingPickerObserver {
     private var cleanup: Task<Void, Never>?
     private static weak var audioOwner: SkydiveCapture?
 
-    init(pcm: @escaping @Sendable (Data, Float) -> Void) {
+    let voice: Bool
+    private let inPlace: Bool
+    init(voice: Bool, inPlace: Bool, pcm: @escaping @Sendable (Data, Float) -> Void) {
+        self.voice = voice
+        self.inPlace = inPlace
         self.pcm = pcm
         super.init()
     }
@@ -373,13 +377,13 @@ final class SkydiveCapture: NSObject, SCContentSharingPickerObserver {
         guard stage == .idle else { return }
         stage = .permission
         Task { @MainActor [weak self] in
-            let granted = await AVAudioApplication.requestRecordPermission()
+            let granted = self?.voice == true ? await AVAudioApplication.requestRecordPermission() : true
             guard let self, stage == .permission else { return }
             guard granted else {
                 end("Allow Microphone in Settings → Apps → PhoneDive.")
                 return
             }
-            guard UIApplication.shared.applicationState != .background else {
+            guard inPlace || UIApplication.shared.applicationState != .background else {
                 end("Return to PhoneDive to start screen sharing.")
                 return
             }
@@ -391,7 +395,7 @@ final class SkydiveCapture: NSObject, SCContentSharingPickerObserver {
             picker.add(self)
             observing = true
             var settings = SCContentSharingPickerConfiguration()
-            settings.showsMicrophoneControl = true
+            settings.showsMicrophoneControl = voice
             picker.defaultConfiguration = settings
             picker.isActive = true
             picker.present(using: .display)
@@ -415,8 +419,9 @@ final class SkydiveCapture: NSObject, SCContentSharingPickerObserver {
         Task { @MainActor [weak self] in
             guard let self, observing, stage != .ended else { return }
             guard filter.style == .display else { end("Choose Share Entire Screen to control other apps."); return }
-            guard filter.isMicrophoneEnabled else { end("Turn on Microphone in the sharing panel and try again."); return }
+            guard !voice || filter.isMicrophoneEnabled else { end("Turn on Microphone in the sharing panel and try again."); return }
             guard stage == .picker else { return }
+            guard UIApplication.shared.isProtectedDataAvailable else { end(nil); return }
             stage = .starting
             await start(filter)
         }
@@ -424,11 +429,13 @@ final class SkydiveCapture: NSObject, SCContentSharingPickerObserver {
 
     private func start(_ filter: SCContentFilter) async {
         do {
-            let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.playAndRecord, mode: .default,
+            if voice {
+                let session = AVAudioSession.sharedInstance()
+                try session.setCategory(.playAndRecord, mode: .default,
                                     options: [.mixWithOthers, .defaultToSpeaker, .allowBluetoothHFP])
-            try session.setActive(true)
-            Self.audioOwner = self
+                try session.setActive(true)
+                Self.audioOwner = self
+            }
             observeInterruptions()
 
             let config = SCStreamConfiguration()
@@ -450,7 +457,7 @@ final class SkydiveCapture: NSObject, SCContentSharingPickerObserver {
             let stream = SCStream(filter: filter, configuration: config, delegate: output)
             media = output
             capture = stream
-            try stream.addStreamOutput(output, type: .microphone, sampleHandlerQueue: output.audioQueue)
+            if voice { try stream.addStreamOutput(output, type: .microphone, sampleHandlerQueue: output.audioQueue) }
             try stream.addStreamOutput(output, type: .screen, sampleHandlerQueue: output.videoQueue)
 
             let start = ProcessInfo.processInfo.systemUptime
@@ -471,6 +478,7 @@ final class SkydiveCapture: NSObject, SCContentSharingPickerObserver {
                         end("Screen sharing paused. Return to PhoneDive and try again.")
                         return
                     }
+                    guard voice else { continue }
                     if stage == .live {
                         switch microphone.step(at: now, lastAudio: lastAudioAt) {
                         case .fine: break
@@ -489,7 +497,7 @@ final class SkydiveCapture: NSObject, SCContentSharingPickerObserver {
             try await stream.startCapture()
             guard stage == .starting else { try? await stream.stopCapture(); return }
             while stage == .starting {
-                if latestFrame != nil && lastAudioAt > 0 {
+                if latestFrame != nil && (!voice || lastAudioAt > 0) {
                     stage = .live
                     onReady?()
                     return
@@ -507,10 +515,12 @@ final class SkydiveCapture: NSObject, SCContentSharingPickerObserver {
 
     private func observeInterruptions() {
         let center = NotificationCenter.default
-        notices.append(center.addObserver(forName: AVAudioSession.didBecomeInactiveNotification,
-                                          object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in if self?.stage != .ended { Self.reclaim() } }
-        })
+        if voice {
+            notices.append(center.addObserver(forName: AVAudioSession.didBecomeInactiveNotification,
+                                              object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in if self?.stage != .ended { Self.reclaim() } }
+            })
+        }
         notices.append(center.addObserver(forName: UIApplication.protectedDataWillBecomeUnavailableNotification,
                                           object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in self?.end("Your iPhone locked, so the Skydive session ended.") }
@@ -566,7 +576,8 @@ final class SkydiveCapture: NSObject {
     let lastAudioAt: TimeInterval = 0
     let level: Float = 0
     let size: CGSize = .zero
-    init(pcm: @escaping @Sendable (Data, Float) -> Void) { super.init() }
+    let voice: Bool
+    init(voice: Bool, inPlace: Bool, pcm: @escaping @Sendable (Data, Float) -> Void) { self.voice = voice; super.init() }
     func watch(_ change: @escaping @Sendable () -> Void) {}
     func present() { onEnd?("Use a physical iPhone to share the screen and microphone with Skydive.") }
     func stop() async { onReady = nil; onEnd = nil }

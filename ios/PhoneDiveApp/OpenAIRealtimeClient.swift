@@ -127,8 +127,6 @@ final class OpenAIRealtimeClient: LiveSessionClient {
     private var awaitingConfirm = false
     private var confirmShownAt = Date.distantPast
     private var confirmHeardStart = false
-    private var approvedRisk: String?
-    private var approvedUntil = Date.distantPast
 
     private static let markVerbs: Set<String> = ["point", "arrow", "box", "clear"]
 
@@ -145,6 +143,7 @@ final class OpenAIRealtimeClient: LiveSessionClient {
     }
 
     func setMicActive(_ active: Bool) {
+        if active && prefs.micMode == .type { return }
         guard micStreaming != active else { return }
         micStreaming = active
         lastActivityAt = Date()
@@ -1062,8 +1061,6 @@ final class OpenAIRealtimeClient: LiveSessionClient {
     }
 
     private func requestConfirmation(risk: String) async -> Bool {
-        let riskCategory = SafetyGuard.category(for: risk)
-        if riskCategory == approvedRisk && Date() < approvedUntil { return true }
         let promptLang = (Words.hasArabic(userTurn) || VoiceLanguages.iso639Code(for: prefs.languageMode) == "ar") ? "ar" : prefs.appLanguage.rawValue
         let question = risk.hasPrefix("!")
             ? Prompt.confirmQuestion(lang: promptLang, what: String(risk.dropFirst()))
@@ -1071,14 +1068,10 @@ final class OpenAIRealtimeClient: LiveSessionClient {
         awaitingConfirm = true
         confirmHeardStart = false
         confirmShownAt = Date()
-        if !micStreaming { setMicActive(true) }
+        if !micStreaming && prefs.micMode != .type { setMicActive(true) }
         let approved = await (onConfirmRequest?(question) ?? false)
         awaitingConfirm = false
         lastActivityAt = Date()
-        if approved {
-            approvedRisk = riskCategory
-            approvedUntil = Date().addingTimeInterval(25)
-        }
         return approved
     }
 

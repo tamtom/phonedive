@@ -540,21 +540,62 @@ struct LoopbackAndFaultTests {
         let all: [DiagnosticFault] = [
             .localNetwork, .pairWiFi, .pairTimeout, .pairRejected, .vpnStart,
             .cellularOnly, .controlsNotRunning, .proxyIntercept, .pairingStale,
-            .deviceLocked, .devModeOff, .ddiMissing, .ddiFailed, .busyController
+            .deviceLocked, .devModeOff, .ddiMissing, .ddiFailed, .busyController,
+            .sessionAccount, .sessionSharing, .sessionMicrophone, .sessionControls,
+            .sessionService, .sessionUsageLimit
         ]
         #expect(Set(all.map(\.code)).count == all.count)
         let report = DiagnosticsReport.build(
-            fault: .proxyIntercept.traced("49 silent"),
+            fault: .proxyIntercept.traced("SECRET traceback"),
             routeMode: "PhoneDive Tunnel",
             network: .wifi,
             port: 58104,
             devMode: true,
-            transport: "loopback-sweep:58104",
-            steps: ["0.1s connect-start", "1.2s proxy-intercept"]
+            transport: "SECRET transport",
+            steps: ["0.1s connect-start", "1.2s proxy-intercept", "1.4s SECRET", "2s connected-bonjour SECRET", "SECRETs pair-start"]
         )
         #expect(report.contains("PD-32"))
+        #expect(report.contains("0.1s connect-start"))
+        #expect(!report.contains("SECRET"))
         #expect(report.contains("58104 (moved)"))
         #expect(report.contains("Developer Mode: on"))
+    }
+
+    @Test("Session fault classifier maps provider errors to coded one-tap fixes and strict transient retry rules")
+    func sessionFaultClassificationAndPresets() {
+        let limit = DiagnosticFault.classifySession(provider: "ChatGPT", message: "HTTP 429 usage limit reached")
+        #expect(limit.code == 65)
+        #expect(limit.fix == .switchAssistant)
+        #expect(!limit.isTransient)
+
+        let access = DiagnosticFault.classifySession(provider: "Skydive", message: "HTTP 403 account declined")
+        #expect(access.code == 60)
+        #expect(access.fix == .switchAssistant)
+        #expect(!access.isTransient)
+
+        let mic = DiagnosticFault.classifySession(provider: "Skydive", message: "Allow Microphone in Settings")
+        #expect(mic.code == 62)
+        #expect(mic.fix == .typeOnly)
+        #expect(!mic.isTransient)
+
+        let share = DiagnosticFault.classifySession(provider: "Skydive", message: "Screen sharing paused")
+        #expect(share.code == 61)
+        #expect(share.fix == .retry)
+
+        let ctrl = DiagnosticFault.classifySession(provider: "Skydive", message: "Controls disconnected")
+        #expect(ctrl.code == 63)
+        #expect(ctrl.fix == .checkControls)
+
+        let net = DiagnosticFault.classifySession(provider: "OpenRouter", message: "HTTP 503 upstream timeout")
+        #expect(net.code == 64)
+        #expect(net.isTransient)
+        #expect(DiagnosticFault.controlsNotRunning.isTransient)
+        #expect(!DiagnosticFault.localNetwork.isTransient)
+
+        #expect(OpenRouterPreset.matching(modelID: OpenRouterPreset.fastest.modelID) == .fastest)
+        #expect(OpenRouterPreset.matching(modelID: OpenRouterPreset.balanced.modelID) == .balanced)
+        #expect(OpenRouterPreset.matching(modelID: OpenRouterPreset.careful.modelID) == .careful)
+        #expect(OpenRouterPreset.matching(modelID: "custom/my-model") == nil)
     }
 }
 
@@ -1011,4 +1052,11 @@ struct CanvasDrawingTests {
         // Prose with no command
         #expect(OpenRouterProbeEvaluator.evaluate(replyText: "I see a keypad.", imageWidth: 471, imageHeight: 1024) == .missed("I see a keypad."))
     }
+}
+
+@Test func modelIDsBecomeReadableNames() {
+    #expect(ModelNames.display("deepseek-flash", provider: "deepseek") == "DeepSeek Flash")
+    #expect(ModelNames.display("gpt-realtime-2.1-mini", provider: "openai_realtime") == "GPT Realtime 2.1 Mini")
+    #expect(ModelNames.display("sonnet", provider: "claude") == "Claude Sonnet")
+    #expect(ModelNames.display("google/gemini-2.5-flash", provider: "openrouter") == "Gemini 2.5 Flash")
 }

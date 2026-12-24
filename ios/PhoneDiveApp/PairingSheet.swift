@@ -12,21 +12,28 @@ struct PairingSheet: View {
     @State private var copiedReport = false
     @State private var showDevModeHelp = false
     @State private var tapTestRunning = false
+    @State private var tapAttempt = UUID()
+    @State private var receivedAt: ContinuousClock.Instant?
+    @State private var targetRect = CGRect.zero
+    @State private var unconfirmed = false
     @State private var tapTestHit = false
     @State private var tapTestFailed = false
     @State private var tapTargetNormalized = CGPoint(x: 0.5, y: 0.5)
+    @State private var showSpeedCheck = false
+    @State private var retryCount = 0
+    @State private var retryTask: Task<Void, Never>?
 
     private var c: PhoneController { agent.controller }
 
     private func t(_ key: String) -> String { agent.loc(key) }
 
-    private let bgPage = Color(red: 0.035, green: 0.047, blue: 0.071)
-    private let bgCard = Color(red: 0.067, green: 0.086, blue: 0.133)
-    private let stroke = Color(red: 0.122, green: 0.161, blue: 0.216)
-    private let muted = Color(red: 0.580, green: 0.639, blue: 0.722)
-    private let blue = Color(red: 0.231, green: 0.510, blue: 0.965)
-    private let green = Color(red: 0.063, green: 0.725, blue: 0.506)
-    private let red = Color(red: 0.937, green: 0.267, blue: 0.267)
+    private let ink = DivePalette.ink
+    private let bgCard = DivePalette.cardFill
+    private let stroke = DivePalette.hairline
+    private let muted = DivePalette.detail
+    private let blue = DivePalette.skyBlue
+    private let green = DivePalette.sea
+    private let red = DivePalette.coralDeep
 
     private enum StepState { case waiting, working, done, failed }
 
@@ -43,8 +50,8 @@ struct PairingSheet: View {
         return .waiting
     }
     private var connectState: StepState {
-        if c.isReady || c.hasSession { return .done }
-        if c.connecting { return .working }
+        if c.isReady { return .done }
+        if c.connecting || c.hasSession { return .working }
         if c.lastError != nil && paired && !c.pairing { return .failed }
         return .waiting
     }
@@ -52,7 +59,7 @@ struct PairingSheet: View {
     var body: some View {
         NavigationStack {
             ZStack {
-                bgPage.ignoresSafeArea()
+                DiveSky(calm: true)
                 ScrollView {
                     VStack(spacing: 14) {
                         header
@@ -63,7 +70,27 @@ struct PairingSheet: View {
                         if c.cellularStep != .none { cellularGuideCard }
                         if c.preparingDDI { ddiProgressCard }
                         if connectState == .done { doneBanner }
-                        if c.isReady { tapTestCard }
+                        if c.isReady {
+                            tapTestCard
+                            secondaryButton(t("speedcheck.open"), systemImage: "gauge.with.dots.needle.67percent") {
+                                showSpeedCheck = true
+                            }
+                        }
+                        if retryTask != nil {
+                            HStack {
+                                ProgressView().controlSize(.small).tint(blue)
+                                Text(t("pair.retrying")).font(.caption).foregroundStyle(muted)
+                                Spacer()
+                                Button(t("common.cancel")) {
+                                    retryTask?.cancel()
+                                    retryTask = nil
+                                }
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(red)
+                            }
+                            .padding(14)
+                            .diveCard(radius: 18)
+                        }
                         if !paired { devModeHelpTip }
                     }
                     .padding(18)
@@ -72,6 +99,7 @@ struct PairingSheet: View {
                     .animation(.snappy, value: c.hasSession)
                 }
             }
+            .foregroundStyle(ink)
             .navigationTitle(t("pair.nav_title"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -79,11 +107,23 @@ struct PairingSheet: View {
                     Button(t("common.done")) { dismiss() }
                 }
             }
-            .preferredColorScheme(.dark)
+            .preferredColorScheme(.light)
+            .tint(blue)
+            .sheet(isPresented: $showSpeedCheck) {
+                SpeedCheckSheet(agent: agent)
+            }
         }
         .task { await autoAdvance() }
+        .onDisappear {
+            tapAttempt = UUID(); tapTestRunning = false
+            retryTask?.cancel(); retryTask = nil
+        }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active { Task { await autoAdvance() } }
+            else {
+                tapAttempt = UUID(); tapTestRunning = false
+                retryTask?.cancel(); retryTask = nil
+            }
         }
         .onChange(of: c.pairingCode) { _, code in
             if let code, !code.isEmpty {
@@ -92,12 +132,15 @@ struct PairingSheet: View {
         }
         .onChange(of: c.isReady) { _, ready in
             if ready {
+                agent.checkedDevice = c.reachableDevice?.id.rawValue
                 UINotificationFeedbackGenerator().notificationOccurred(.success)
             }
         }
     }
 
     /// Runs the next step that needs no input from the user.
+    /// Automatically retries only transient connection faults (up to 2 times) with a visible Cancel button;
+    /// never silently retries denied permissions, unconfirmed taps, or account refusals.
     private func autoAdvance() async {
         c.refreshTunnelStatus()
         // The first time, iOS shows a VPN question. Wait for the user to read the explanation first.
@@ -107,23 +150,42 @@ struct PairingSheet: View {
             copied = false
             c.startPairing()
         } else if paired && !c.hasSession && !c.connecting && !c.pairing {
-            _ = await c.connect()
+            let ok = await c.connect()
+            if ok {
+                retryCount = 0
+                retryTask?.cancel(); retryTask = nil
+            } else if let fault = c.lastFault, fault.isTransient, retryCount < 2, scenePhase == .active {
+                retryCount += 1
+                retryTask?.cancel()
+                retryTask = Task { @MainActor in
+                    try? await Task.sleep(for: .seconds(2))
+                    guard !Task.isCancelled, scenePhase == .active, !c.isReady else { retryTask = nil; return }
+                    retryTask = nil
+                    _ = await c.connect()
+                }
+            }
         }
     }
 
     // MARK: - Header
 
     private var header: some View {
-        VStack(spacing: 6) {
-            Image(systemName: "iphone.radiowaves.left.and.right")
-                .font(.system(size: 34, weight: .semibold))
-                .foregroundStyle(LinearGradient(colors: [.cyan, blue], startPoint: .top, endPoint: .bottom))
+        VStack(spacing: 10) {
+            DiveCloud(
+                symbol: c.isReady ? "checkmark" : (c.lastFault != nil ? "exclamationmark" : nil),
+                moving: c.connecting || c.pairing || c.tunnelBusy,
+                alert: c.lastFault != nil && !c.isReady,
+                paused: showSpeedCheck || scenePhase != .active
+            )
+            .frame(width: 96, height: 96)
             Text(t("pair.header_title"))
-                .font(.headline)
+                .font(.title3.weight(.bold))
+                .foregroundStyle(ink)
                 .multilineTextAlignment(.center)
             Text(t("pair.header_sub"))
-                .font(.caption)
+                .font(.subheadline)
                 .foregroundStyle(muted)
+                .multilineTextAlignment(.center)
         }
         .frame(maxWidth: .infinity)
         .padding(.vertical, 6)
@@ -169,10 +231,11 @@ struct PairingSheet: View {
                 Text(code)
                     .font(.system(size: 44, weight: .bold, design: .monospaced))
                     .tracking(8)
-                    .foregroundStyle(.white)
+                    .foregroundStyle(ink)
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 10)
-                    .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 14))
+                    .background(DivePalette.fieldFill, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(stroke, lineWidth: 1))
                     .contentTransition(.numericText())
                     .onTapGesture { copy(code) }
 
@@ -260,10 +323,10 @@ struct PairingSheet: View {
     private var cellularGuideCard: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 10) {
-                ProgressView().tint(.cyan)
+                ProgressView().tint(blue)
                 Text(t("cellular.guide_title"))
                     .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.white)
+                    .foregroundStyle(ink)
                 Spacer()
                 Button(t("common.cancel"), role: .destructive) {
                     c.cancelGuidedCellular()
@@ -272,38 +335,38 @@ struct PairingSheet: View {
             }
             Text(c.statusMessage)
                 .font(.caption)
-                .foregroundStyle(.cyan)
+                .foregroundStyle(DivePalette.skyDeep)
                 .fixedSize(horizontal: false, vertical: true)
         }
-        .padding(14)
-        .background(bgCard, in: RoundedRectangle(cornerRadius: 16))
-        .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color.cyan.opacity(0.5), lineWidth: 1))
+        .padding(16)
+        .diveCard(radius: 22)
+        .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).stroke(blue.opacity(0.35), lineWidth: 1.2))
     }
 
     private var ddiProgressCard: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 12) {
-                ProgressView().tint(.cyan)
+                ProgressView().tint(blue)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(t("ddi.preparing_title"))
                         .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.white)
+                        .foregroundStyle(ink)
                     Text(c.ddiStage == .download && c.ddiDownloadPercent > 0
                          ? String(format: t("ddi.downloading_pct"), c.ddiDownloadPercent)
                          : t(c.ddiStage.localizationKey))
                         .font(.caption)
-                        .foregroundStyle(.cyan)
+                        .foregroundStyle(DivePalette.skyDeep)
                 }
                 Spacer()
             }
             if c.ddiStage == .download && c.ddiDownloadPercent > 0 {
                 ProgressView(value: Double(c.ddiDownloadPercent), total: 100)
-                    .tint(.cyan)
+                    .tint(blue)
             }
         }
-        .padding(14)
-        .background(bgCard, in: RoundedRectangle(cornerRadius: 16))
-        .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color.cyan.opacity(0.45), lineWidth: 1))
+        .padding(16)
+        .diveCard(radius: 22)
+        .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).stroke(blue.opacity(0.35), lineWidth: 1.2))
     }
 
     private func faultCard(_ fault: DiagnosticFault) -> some View {
@@ -313,16 +376,16 @@ struct PairingSheet: View {
                     .font(.caption.weight(.bold).monospaced())
                     .padding(.horizontal, 8)
                     .padding(.vertical, 3)
-                    .background(red.opacity(0.18), in: Capsule())
+                    .background(red.opacity(0.14), in: Capsule())
                     .foregroundStyle(red)
                 Text(t(fault.titleKey))
                     .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.white)
+                    .foregroundStyle(ink)
                 Spacer()
             }
             Text(t(fault.messageKey))
                 .font(.caption)
-                .foregroundStyle(.white.opacity(0.85))
+                .foregroundStyle(ink.opacity(0.88))
                 .fixedSize(horizontal: false, vertical: true)
             Text(t(fault.stepsKey))
                 .font(.caption)
@@ -340,6 +403,9 @@ struct PairingSheet: View {
                         c.startGuidedCellular()
                     }
                 }
+                DisclosureGroup(t("help.preview")) {
+                    Text(c.buildDiagnosticReport()).font(.caption.monospaced()).textSelection(.enabled)
+                }
                 secondaryButton(copiedReport ? t("fault.report_copied") : t("fault.copy_report"),
                                 systemImage: copiedReport ? "checkmark" : "doc.on.doc") {
                     UIPasteboard.general.setItems(
@@ -351,9 +417,9 @@ struct PairingSheet: View {
                 }
             }
         }
-        .padding(14)
-        .background(bgCard, in: RoundedRectangle(cornerRadius: 16))
-        .overlay(RoundedRectangle(cornerRadius: 16).stroke(red.opacity(0.45), lineWidth: 1))
+        .padding(16)
+        .diveCard(radius: 22)
+        .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).stroke(red.opacity(0.40), lineWidth: 1.2))
     }
 
     /// Interactive local touch verification: sends a real HID tap to our own button
@@ -363,7 +429,7 @@ struct PairingSheet: View {
             HStack {
                 Label(t("taptest.title"), systemImage: tapTestHit ? "checkmark.circle.fill" : "hand.tap.fill")
                     .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(tapTestHit ? green : .white)
+                    .foregroundStyle(tapTestHit ? green : ink)
                 Spacer()
                 if let port = c.discoveredPort {
                     Text(":\(port)")
@@ -371,28 +437,26 @@ struct PairingSheet: View {
                         .foregroundStyle(muted)
                 }
             }
-            Text(tapTestHit ? t("taptest.passed") : (tapTestFailed ? t("taptest.failed") : t("taptest.desc")))
+            Text(tapTestHit ? t("taptest.passed") : (tapTestFailed ? t(unconfirmed ? "taptest.unconfirmed" : "taptest.failed") : t("taptest.desc")))
                 .font(.caption)
                 .foregroundStyle(tapTestHit ? green : (tapTestFailed ? red : muted))
                 .fixedSize(horizontal: false, vertical: true)
 
             Button {
                 if tapTestRunning {
-                    tapTestHit = true
-                    tapTestRunning = false
-                    UINotificationFeedbackGenerator().notificationOccurred(.success)
+                    receivedAt = .now
                 }
             } label: {
                 HStack(spacing: 8) {
-                    if tapTestRunning { ProgressView().tint(.white).controlSize(.small) }
+                    if tapTestRunning { ProgressView().tint(tapTestHit ? green : blue).controlSize(.small) }
                     Text(tapTestHit ? t("taptest.target_hit") : t("taptest.target_label"))
                         .font(.caption.weight(.bold))
                 }
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 12)
-                .background(tapTestHit ? green.opacity(0.25) : blue.opacity(0.25), in: RoundedRectangle(cornerRadius: 12))
-                .overlay(RoundedRectangle(cornerRadius: 12).stroke(tapTestHit ? green : blue, lineWidth: 1.5))
-                .foregroundStyle(.white)
+                .background(tapTestHit ? green.opacity(0.14) : blue.opacity(0.12), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(tapTestHit ? green : blue, lineWidth: 1.5))
+                .foregroundStyle(tapTestHit ? green : DivePalette.skyDeep)
             }
             .buttonStyle(.plain)
             .background(GeometryReader { geo in
@@ -407,37 +471,54 @@ struct PairingSheet: View {
             .disabled(tapTestRunning)
             .opacity(tapTestRunning ? 0.6 : 1)
         }
-        .padding(14)
-        .background(bgCard, in: RoundedRectangle(cornerRadius: 16))
-        .overlay(RoundedRectangle(cornerRadius: 16).stroke(tapTestHit ? green.opacity(0.5) : stroke, lineWidth: 1))
+        .padding(16)
+        .diveCard(radius: 22)
+        .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).stroke(tapTestHit ? green.opacity(0.45) : Color.white, lineWidth: 1.2))
     }
 
     private func updateTapTarget(_ frame: CGRect) {
+        targetRect = frame
         let bounds = UIApplication.shared.connectedScenes
             .compactMap { $0 as? UIWindowScene }
             .first?.screen.bounds ?? CGRect(x: 0, y: 0, width: 393, height: 852)
         guard bounds.width > 0, bounds.height > 0 else { return }
-        tapTargetNormalized = CGPoint(
-            x: max(0.08, min(0.92, frame.midX / bounds.width)),
-            y: max(0.10, min(0.90, frame.midY / bounds.height))
-        )
+        tapTargetNormalized = CGPoint(x: frame.midX / bounds.width, y: frame.midY / bounds.height)
     }
 
     private func runSelfTestTap() {
+        let rect = targetRect
+        guard let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene,
+              scene.screen.bounds.contains(rect), !rect.isEmpty, c.isReady,
+              (0.08...0.92).contains(tapTargetNormalized.y), (0.05...0.95).contains(tapTargetNormalized.x) else {
+            tapTestHit = false
+            unconfirmed = true
+            tapTestFailed = true
+            return
+        }
+        let id = UUID()
+        tapAttempt = id
         tapTestHit = false
         tapTestFailed = false
+        unconfirmed = false
         tapTestRunning = true
+        receivedAt = nil
         let pt = tapTargetNormalized
+        let began = ContinuousClock.now
         Task {
             let sent = await c.performSelfTestTap(normalizedX: pt.x, normalizedY: pt.y)
-            try? await Task.sleep(for: .milliseconds(900))
-            if tapTestRunning {
-                tapTestRunning = false
-                if !tapTestHit {
-                    tapTestFailed = true
-                    _ = sent
-                }
+            let deadline = min(began.advanced(by: .seconds(6)), ContinuousClock.now.advanced(by: .milliseconds(900)))
+            while tapAttempt == id && receivedAt == nil && ContinuousClock.now < deadline {
+                try? await Task.sleep(for: .milliseconds(20))
             }
+            guard tapAttempt == id else { return }
+            tapTestRunning = false
+            tapTestHit = sent && c.isReady && rect == targetRect && receivedAt.map { $0 >= began && $0 <= deadline } == true && ContinuousClock.now - began < .seconds(6)
+            let duration = began.duration(to: receivedAt ?? .now).components
+            let ms = duration.seconds * 1000 + duration.attoseconds / 1_000_000_000_000_000
+            agent.appendLog("PD_METRIC test_tap_ms=\(ms) ok=\(tapTestHit ? 1 : 0)")
+            unconfirmed = !sent || rect != targetRect
+            tapTestFailed = !tapTestHit
+            UINotificationFeedbackGenerator().notificationOccurred(tapTestHit ? .success : .warning)
         }
     }
 
@@ -447,7 +528,8 @@ struct PairingSheet: View {
             .foregroundStyle(green)
             .frame(maxWidth: .infinity)
             .padding(14)
-            .background(green.opacity(0.12), in: RoundedRectangle(cornerRadius: 14))
+            .background(Color.white.opacity(0.88), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(green.opacity(0.35), lineWidth: 1.2))
             .transition(.scale.combined(with: .opacity))
     }
 
@@ -462,8 +544,8 @@ struct PairingSheet: View {
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(muted)
         }
-        .padding(14)
-        .background(bgCard, in: RoundedRectangle(cornerRadius: 16))
+        .padding(16)
+        .diveCard(radius: 22)
     }
 
     // MARK: - Pieces
@@ -474,7 +556,7 @@ struct PairingSheet: View {
             HStack(spacing: 12) {
                 stepBadge(n, state)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(title).font(.subheadline.weight(.semibold)).foregroundStyle(.white)
+                    Text(title).font(.subheadline.weight(.semibold)).foregroundStyle(ink)
                     Text(subtitle)
                         .font(.caption)
                         .foregroundStyle(state == .failed ? red : (state == .done ? green : muted))
@@ -485,13 +567,13 @@ struct PairingSheet: View {
             content()
         }
         .padding(16)
-        .background(bgCard, in: RoundedRectangle(cornerRadius: 18))
-        .overlay(RoundedRectangle(cornerRadius: 18).stroke(state == .working ? blue.opacity(0.6) : stroke, lineWidth: 1))
+        .diveCard(radius: 22)
+        .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).stroke(state == .working ? blue.opacity(0.55) : Color.white, lineWidth: 1.2))
     }
 
     @ViewBuilder private func stepBadge(_ n: Int, _ state: StepState) -> some View {
         ZStack {
-            Circle().fill(badgeColor(state).opacity(state == .waiting ? 0.18 : 1)).frame(width: 30, height: 30)
+            Circle().fill(badgeColor(state).opacity(state == .waiting ? 0.14 : 1)).frame(width: 30, height: 30)
             switch state {
             case .working: ProgressView().tint(.white).controlSize(.small)
             case .done: Image(systemName: "checkmark").font(.caption.weight(.bold)).foregroundStyle(.white)
@@ -514,32 +596,22 @@ struct PairingSheet: View {
     private func instruction(_ n: Int, _ text: String) -> some View {
         HStack(alignment: .top, spacing: 8) {
             Text("\(n)").font(.caption2.weight(.bold)).foregroundStyle(blue).frame(width: 14)
-            Text(text).font(.caption).foregroundStyle(.white.opacity(0.85))
+            Text(text).font(.caption).foregroundStyle(ink.opacity(0.88))
         }
     }
 
     private func primaryButton(_ title: String, systemImage: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Label(title, systemImage: systemImage)
-                .font(.subheadline.weight(.bold))
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 12)
-                .background(blue, in: RoundedRectangle(cornerRadius: 12))
-                .foregroundStyle(.white)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(DiveButtonStyle(.primary))
     }
 
     private func secondaryButton(_ title: String, systemImage: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Label(title, systemImage: systemImage)
-                .font(.subheadline.weight(.semibold))
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 12)
-                .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
-                .foregroundStyle(.white)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(DiveButtonStyle(.quiet))
     }
 
     private func copy(_ code: String) {

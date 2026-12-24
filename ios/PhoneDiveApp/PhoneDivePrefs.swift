@@ -416,7 +416,7 @@ final class PhoneDivePrefs {
         self.openrouterBackupModel = d.string(forKey: "openrouter_backup_model") ?? ""
         self.openrouterModels = d.data(forKey: "openrouter_models_json")
             .flatMap { try? JSONDecoder().decode([OpenRouterModelInfo].self, from: $0) } ?? []
-        self.backupProvider = d.string(forKey: "backup_provider") ?? "auto"
+        self.backupProvider = d.string(forKey: "backup_provider") ?? "off"
 
         self.micMode = MicMode(rawValue: d.string(forKey: "mic_mode") ?? "live") ?? .live
         self.followUpSeconds = d.object(forKey: "follow_up_sec") as? Int ?? 20

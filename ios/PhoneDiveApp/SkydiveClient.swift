@@ -13,6 +13,20 @@ private final class SkydiveDataChannelReader: NSObject, RTCDataChannelDelegate, 
     private let sink: AsyncStream<SkydiveIncoming>.Continuation
     private let lock = NSLock()
     private var ended = false
+    private let opening = AsyncStream<Void>.makeStream()
+
+    func waitUntilOpen(_ channel: RTCDataChannel) async throws {
+        guard channel.readyState != .open else { return }
+        let timeout = Task { [opening] in
+            try await Task.sleep(for: .seconds(15))
+            opening.continuation.finish()
+        }
+        defer { timeout.cancel() }
+        if channel.readyState != .closed {
+            for await _ in opening.stream { break }
+        }
+        try Task.checkCancellation()
+    }
 
     var withdrawn: Bool { lock.withLock { ended } }
     func asking() { lock.withLock { ended = false } }
@@ -23,6 +37,7 @@ private final class SkydiveDataChannelReader: NSObject, RTCDataChannelDelegate, 
     }
 
     func dataChannelDidChangeState(_ channel: RTCDataChannel) {
+        if channel.readyState == .open { opening.continuation.finish() }
         if channel.readyState == .closed { finish() }
     }
 
@@ -35,6 +50,7 @@ private final class SkydiveDataChannelReader: NSObject, RTCDataChannelDelegate, 
 
     func finish() {
         lock.withLock { ended = true }
+        opening.continuation.finish()
         sink.finish()
     }
 }
@@ -150,7 +166,7 @@ final class SkydiveClient: LiveSessionClient {
 
     private var mediaAlive: Bool {
         guard let capture else { return false }
-        return capture.latestFrame != nil && now - capture.lastAudioAt < 3.0
+        return capture.latestFrame != nil && (!capture.voice || now - capture.lastAudioAt < 3.0)
     }
 
     private var alive: Bool {
@@ -163,7 +179,17 @@ final class SkydiveClient: LiveSessionClient {
         self.controller = controller
     }
 
+    var inPlace = false
+    var prepareControl: (() async -> Bool)?
+    private var lastCaptureSent = 0.0
+    private var pendingText: String?
+    private var startupAt = 0.0
+    private var firstFrame = false
+    private var preparedOffer: Task<OfferBundle, Error>?
+
     func start() {
+        startupAt = now
+        firstFrame = false
         closed = false
         rejoins = 0
         lastAnswer = nil
@@ -175,15 +201,15 @@ final class SkydiveClient: LiveSessionClient {
 
         // Pause redundant native PNG polling while ScreenCaptureKit supplies the display frames,
         // and pre-warm installed app names + HID concurrently while the user picks what to share.
-        controller.setNativePNGPaused(true)
-        Task { @MainActor [weak self] in
-            self?.controller.warmForSkydive()
+        if !inPlace {
+            controller.setNativePNGPaused(true)
+            Task { @MainActor [weak self] in self?.controller.warmForSkydive() }
         }
         onPhase?(.thinking, L10n.t("skydive.status.share"))
         onLog?("skydive: presenting ScreenCaptureKit picker")
 
         let relay = micRelay
-        let screen = SkydiveCapture { [weak self] pcm, peak in
+        let screen = SkydiveCapture(voice: prefs.micMode != .type, inPlace: inPlace) { [weak self] pcm, peak in
             relay.push(pcm)
             Task { @MainActor [weak self] in
                 guard let self, !self.closed else { return }
@@ -211,10 +237,20 @@ final class SkydiveClient: LiveSessionClient {
             self.onLog?("skydive: screen + mic ready, connecting WebRTC")
             self.startCall(earlier: nil)
         }
+        // An in-app start already has an established local route. No SDP is
+        // sent to the provider until the picker succeeds.
+        if !inPlace {
+            preparedOffer = Task { @MainActor [weak self] in
+                try Task.checkCancellation()
+                guard let self, !self.closed else { throw CancellationError() }
+                return try await self.createOffer()
+            }
+        }
         screen.present()
     }
 
     func setMicActive(_ active: Bool) {
+        guard capture?.voice == true else { return }
         micStreaming = active
         let unmuted = active && self.active && !micMutedForSpeech
         micTrack?.isEnabled = unmuted
@@ -235,6 +271,10 @@ final class SkydiveClient: LiveSessionClient {
 
     func sendText(_ text: String) {
         let words = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !active, !closed, capture != nil, words.utf8.count <= 4000 {
+            pendingText = words
+            return
+        }
         guard active, !words.isEmpty, words.utf8.count <= 4000,
               channel?.readyState == .open,
               let data = try? JSONSerialization.data(withJSONObject: [
@@ -268,6 +308,9 @@ final class SkydiveClient: LiveSessionClient {
 
     func close() {
         closed = true
+        pendingText = nil
+        preparedOffer?.cancel()
+        preparedOffer = nil
         teardownConnection()
         sessionTask?.cancel()
         sessionTask = nil
@@ -313,7 +356,14 @@ final class SkydiveClient: LiveSessionClient {
         sessionTask = Task { @MainActor [weak self] in
             guard let self, !self.closed, let capture = self.capture else { return }
             do {
-                try await self.waitForActiveApp(limit: 30)
+                if self.inPlace && earlier == nil {
+                    guard await self.prepareControl?() == true else {
+                        throw SkydiveAuthError(L10n.t("setup.fix_control"), accountIssue: true)
+                    }
+                    try Task.checkCancellation()
+                } else if earlier == nil {
+                    try await self.waitForActiveApp(limit: 30)
+                }
                 try await self.connectWebRTC(capture: capture, earlier: earlier)
             } catch is CancellationError {
                 return
@@ -360,6 +410,7 @@ final class SkydiveClient: LiveSessionClient {
             if UIApplication.shared.applicationState == .active || rejoins > 0 { return }
             try await Task.sleep(for: .milliseconds(75))
         }
+        throw SkydiveAuthError(L10n.t("setup.fix_control"), accountIssue: true)
     }
 
     private struct OfferBundle {
@@ -429,7 +480,9 @@ final class SkydiveClient: LiveSessionClient {
     }
 
     private func connectWebRTC(capture: SkydiveCapture, earlier: String?) async throws {
-        teardownConnection()
+        let prepared = preparedOffer
+        preparedOffer = nil
+        if prepared == nil { teardownConnection() }
         receipts.removeAll()
         filedReceiptIDs.removeAll()
         scene = SkydiveFreshView()
@@ -445,7 +498,13 @@ final class SkydiveClient: LiveSessionClient {
         screenMoving = false
         line = SkydiveCallLine()
 
-        let local = try await createOffer()
+        let local: OfferBundle
+        if let prepared {
+            local = try await prepared.value
+        } else {
+            local = try await createOffer()
+        }
+        try Task.checkCancellation()
         let pc = local.peer
         let w = Int(capture.size.width) / 2 * 2
         let h = Int(capture.size.height) / 2 * 2
@@ -464,10 +523,7 @@ final class SkydiveClient: LiveSessionClient {
         )
         try Task.checkCancellation()
         try await pc.setRemoteDescription(RTCSessionDescription(type: .answer, sdp: answerSDP))
-        for _ in 0..<600 where local.channel.readyState != .open {
-            guard local.channel.readyState != .closed else { break }
-            try await Task.sleep(for: .milliseconds(25))
-        }
+        try await local.events.waitUntilOpen(local.channel)
         try Task.checkCancellation()
         guard local.channel.readyState == .open else {
             throw SkydiveAuthError("Skydive couldn't connect. Check your internet connection and try again.")
@@ -485,11 +541,14 @@ final class SkydiveClient: LiveSessionClient {
         lastActivityAt = now
         active = true
 
+        onLog?("PD_METRIC channel_ms=\(Int((now - startupAt) * 1000))")
         // Navigate safely to the Home Screen on initial connect and verify PhoneDive actually left
         // foreground with a post-Home frame before arming input/mic (matching Mobile Dive `home()`).
         let departed = now
-        if earlier == nil {
-            await navigateHomeSafely(capture: capture, departed: departed)
+        if earlier == nil && !inPlace {
+            try await navigateHomeSafely(capture: capture, departed: departed)
+        } else {
+            try await verifyDestination(capture: capture)
         }
         viewRevision &+= 1
         changeView(viewRevision, after: earlier == nil ? departed : now - 0.001)
@@ -501,7 +560,7 @@ final class SkydiveClient: LiveSessionClient {
         startForegroundMonitor()
 
         // Arm microphone if not Type Only.
-        if prefs.micMode != .type {
+        if capture.voice {
             micStreaming = true
             let unmuted = !micMutedForSpeech
             micTrack?.isEnabled = unmuted
@@ -539,10 +598,10 @@ final class SkydiveClient: LiveSessionClient {
                 guard version > 0, captured > 0, due || captured > prior, let image = capture.latestFrame else { continue }
                 guard SkydiveScreenFit.hasContrast(image) else { continue }
 
-                let when = Date()
+                let when = Date(timeIntervalSinceReferenceDate: captured)
                 let lift = self.scrollEndedDate
                 let liftUptime = self.scrollEndedUptime
-                let hasFreshPostLiftFrame = lift == nil || captured > liftUptime || (t - liftUptime >= 0.25)
+                let hasFreshPostLiftFrame = lift == nil || captured > liftUptime
                 let activeLift = hasFreshPostLiftFrame ? lift : nil
                 let prepared = await renderer.prepare(image, time: when, compareWith: due ? nil : stamp, scrollEnded: activeLift)
                 guard !Task.isCancelled, self.alive, !self.scrolling else { continue }
@@ -569,9 +628,18 @@ final class SkydiveClient: LiveSessionClient {
                         )
                         if area != self.cursor.area { self.cursor = self.cursor.showing(area) }
                         self.sentAt = t
+                        self.lastCaptureSent = captured
+                        if !self.firstFrame {
+                            self.firstFrame = true
+                            self.onLog?("PD_METRIC first_frame_ms=\(Int((self.now - self.startupAt) * 1000))")
+                        }
                         self.sent.append((captured, self.now))
                         if self.sent.count > 48 { self.sent.removeFirst(24) }
                         self.scene.presented(version, captured: captured, now: self.now)
+                        if let text = self.pendingText {
+                            self.pendingText = nil
+                            self.sendText(text)
+                        }
                         if self.now - self.switchedAt >= 0.3 { self.scene.still(now: self.now) }
                         stamp = when
                         echo = captured > prior ? 0 : echo + 1
@@ -595,9 +663,11 @@ final class SkydiveClient: LiveSessionClient {
 
     /// Presses Home and verifies PhoneDive actually transitioned to background with a fresh post-Home
     /// frame (and non-PhoneDive foreground PID when AX is connected) before arming the Skydive session.
-    private func navigateHomeSafely(capture: SkydiveCapture, departed: Double) async {
-        guard UIApplication.shared.applicationState == .active else { return }
-        _ = await controller.performSkydiveGesture(.home)
+    private func navigateHomeSafely(capture: SkydiveCapture, departed: Double) async throws {
+        guard UIApplication.shared.applicationState == .active,
+              await controller.performSkydiveGesture(.home) else {
+            throw SkydiveAuthError(L10n.t("setup.fix_control"), accountIssue: true)
+        }
         let ownPID = ProcessInfo.processInfo.processIdentifier
         let deadline = now + 4.0
         while now < deadline, !Task.isCancelled, active {
@@ -605,12 +675,29 @@ final class SkydiveClient: LiveSessionClient {
             let leftForeground = UIApplication.shared.applicationState == .background
             let freshFrame = capture.lastFrameAt > departed && capture.latestFrame != nil
             let pid = controller.uiTree.frontPID
-            let pidConfirmed = (pid == 0) || (pid != ownPID)
+            let pidConfirmed = !controller.uiTree.isConnected || (pid > 0 && pid != ownPID)
             if leftForeground && (now - departed) >= 0.45 && freshFrame && pidConfirmed {
                 onLog?("skydive: Home verified in \(Int((now - departed) * 1000))ms (pid=\(pid))")
                 return
             }
         }
+        throw SkydiveAuthError(L10n.t("setup.fix_control"), accountIssue: true)
+    }
+
+    private func verifyDestination(capture: SkydiveCapture) async throws {
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+        let deadline = now + 5
+        var gate = StableForeground()
+        while now < deadline {
+            let pid = controller.uiTree.frontPID
+            let valid = UIApplication.shared.applicationState == .background &&
+                UIApplication.shared.isProtectedDataAvailable && capture.latestFrame != nil &&
+                pid != ownPID
+            let samplePID: Int32 = valid ? (pid > 0 ? pid : (controller.uiTree.isConnected ? 0 : 1)) : 0
+            if gate.sample(samplePID, at: now) { return }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        throw SkydiveAuthError(L10n.t("setup.fix_control"), accountIssue: true)
     }
 
     /// Runs beside inputs every 250 ms (never blocking taps):
@@ -730,33 +817,36 @@ final class SkydiveClient: LiveSessionClient {
         }
     }
 
-    private func settleAfterScroll() async throws {
+    private func settleAfterScroll(chained: Bool) async throws {
         defer {
             scrollEndedDate = nil
             scrollEndedUptime = 0
             screenMoving = false
         }
-        try await Task.sleep(for: .milliseconds(20))
         let asked = now
+        defer { onLog?("PD_METRIC scroll_wait_ms=\(Int((now - asked) * 1000))") }
         scrollEndedUptime = asked
-        scrollEndedDate = Date()
+        scrollEndedDate = Date(timeIntervalSinceReferenceDate: asked)
+        try await Task.sleep(for: .milliseconds(20))
         screenMoving = true
         var lastPulse = asked
         wanted = true
         beat?.yield()
-        // Wait for at least two post-lift captures (>=120 ms apart) to confirm list inertia settled,
-        // pulsing at ~130 ms intervals (never flooding WebRTC) and capping total wait at 1.4 s.
+        // Only a fresh capture can release another scroll early. A still display
+        // may stop producing frames, so invalidate the batch on timeout.
         while active, now - asked < 1.4 {
             try await Task.sleep(for: .milliseconds(20))
-            if sentAt >= asked && !screenMoving && now - asked >= 0.14 {
-                break
+            if lastCaptureSent > asked && (chained || !screenMoving || now - lastCaptureSent >= 0.16) {
+                return
             }
+            if now - asked > 0.45 && lastCaptureSent <= asked { break }
             if now - lastPulse >= 0.13 {
                 lastPulse = now
                 wanted = true
                 beat?.yield()
             }
         }
+        fence()
     }
 
     // MARK: - DataChannel Message Handling & Receipt Batching
@@ -949,6 +1039,8 @@ final class SkydiveClient: LiveSessionClient {
                                 if focusWait > 0 {
                                     try await Task.sleep(for: .seconds(focusWait))
                                 }
+                                try Task.checkCancellation()
+                                guard active, alive, entryView == scene.view, packet.arrival >= fenceAt else { return }
                                 let isDrag = gesture.isDrag
                                 let isNav: Bool = {
                                     switch gesture {
@@ -961,7 +1053,16 @@ final class SkydiveClient: LiveSessionClient {
                                 defer { scrolling = false }
                                 onPhase?(.acting, gesture.summary)
                                 onStep?(gesture.summary)
-                                ok = await controller.performSkydiveGesture(gesture)
+                                let actionStart = now
+                                let currentPID = controller.uiTree.frontPID
+                                if currentPID > 0 && currentFrontPID > 0 && currentPID != currentFrontPID {
+                                    fence()
+                                } else if UIApplication.shared.applicationState == .background &&
+                                            UIApplication.shared.isProtectedDataAvailable &&
+                                            currentPID != ProcessInfo.processInfo.processIdentifier {
+                                    ok = await controller.performSkydiveGesture(gesture)
+                                    onLog?("PD_METRIC dispatch_ms=\(Int((now - actionStart) * 1000)) ok=\(ok ? 1 : 0)")
+                                }
                                 scrolling = false
                                 if isDrag { movedAt = now }
                                 if ok {
@@ -970,7 +1071,9 @@ final class SkydiveClient: LiveSessionClient {
                                     lastActivityAt = now
                                     line.moved()
                                     if isDrag {
-                                        try await settleAfterScroll()
+                                        let nextBody = index + 1 < actions.count ? actions[index + 1]["command"] as? [String: Any] : nil
+                                        let chained = ScrollSequence.continues(body, nextBody)
+                                        try await settleAfterScroll(chained: chained)
                                     } else {
                                         confirmFrame()
                                     }

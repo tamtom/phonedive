@@ -2,13 +2,20 @@ import AVFoundation
 import SwiftUI
 import UIKit
 
-/// Sleek Dark Control Hub matching PhoneDive's dark aesthetic (`#090C12` / `#111622` / electric blue-cyan orb).
+/// Sunlit Sky & Origami Control Hub combining Mobile Dive's airy gradients and glass craft
+/// with PhoneDive's own AppIcon sky-blue, golden sunlight, and coral-amber palette.
 struct ContentView: View {
     @Bindable var agent: PhoneDiveAgent
+    @AppStorage("finishedPractice") private var finishedPractice = false
     @State private var quickCommand = ""
+    @State private var orbTurns = 0.0
     @FocusState private var commandFocused: Bool
     @State private var showPairingSheet = false
     @State private var showSettingsSheet = false
+    @State private var showModelSheet = false
+    @State private var settingsAfterModels = false
+    @State private var practiceStarted = false
+    @State private var tipOpen = false
     @State private var showReplyInbox = false
     @State private var showAdvanced = false
     @State private var showLogs = false
@@ -39,6 +46,7 @@ struct ContentView: View {
     @State private var showKeyboardLayoutSheet = false
     @State private var otherLanguageCode = ""
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessibilityReduceMotion) private var reduced
 
     /// The text for a key in the interface language. Reading the language here makes the view update when it changes.
     private func t(_ key: String) -> String { agent.loc(key) }
@@ -47,61 +55,73 @@ struct ContentView: View {
         String(format: agent.loc(key), arguments: args)
     }
 
-    private let bgPage = Color(red: 0.035, green: 0.047, blue: 0.071)
-    private let bgCard = Color(red: 0.067, green: 0.086, blue: 0.133)
-    private let bgField = Color(red: 0.043, green: 0.059, blue: 0.098)
-    private let strokeSubtle = Color(red: 0.122, green: 0.161, blue: 0.216)
-    private let textPrimary = Color(red: 0.973, green: 0.980, blue: 0.988)
-    private let textMuted = Color(red: 0.580, green: 0.639, blue: 0.722)
-    private let accentBlue = Color(red: 0.231, green: 0.510, blue: 0.965)
-    private let accentCyan = Color(red: 0.024, green: 0.714, blue: 0.831)
-    private let accentGreen = Color(red: 0.063, green: 0.725, blue: 0.506)
-    private let accentRed = Color(red: 0.937, green: 0.267, blue: 0.267)
+    /// A sheet does not inherit the layout direction from the app, so each sheet gets it again.
+    private var direction: LayoutDirection { agent.prefs.appLanguage.isRTL ? .rightToLeft : .leftToRight }
+
+    private let bgCard = DivePalette.cardFill
+    private let bgField = DivePalette.fieldFill
+    private let strokeSubtle = DivePalette.hairline
+    private let textPrimary = DivePalette.ink
+    private let textMuted = DivePalette.detail
+    private let accentBlue = DivePalette.skyBlue
+    private let accentCyan = DivePalette.skyDeep
+    private let accentGreen = DivePalette.sea
+    private let accentRed = DivePalette.coralDeep
 
     var body: some View {
         ZStack {
-            bgPage.ignoresSafeArea()
+            DiveSky()
 
-            ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    headerBar
-                    if needsOnboarding {
-                        setupChecklistCard
-                        if let err = agent.errorBanner, !err.isEmpty {
-                            errorCard(err)
+            // The dock is below the scroll area, so scrolled content never shows through it.
+            VStack(spacing: 0) {
+            GeometryReader { geo in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 18) {
+                        headerBar
+                        if needsOnboarding {
+                            setupChecklistCard
+                            if let err = agent.errorBanner, !err.isEmpty {
+                                errorCard(err)
+                            }
+                        } else {
+                            // The hero sits in the middle of the free space on a tall screen.
+                            Spacer(minLength: 0)
+                            heroControlCard(cloud: min(164, max(92, geo.size.height * 0.25)))
+                            if let q = agent.pendingConfirmQuestion {
+                                confirmCard(question: q)
+                            }
+                            if let err = agent.errorBanner, !err.isEmpty {
+                                errorCard(err)
+                            }
+                            if !agent.liveTranscript.isEmpty || agent.answerText != nil {
+                                transcriptAndAnswerCard
+                            }
+                            if !agent.prefs.dismissedShortcutTip && !agent.sessionActive {
+                                shortcutTip
+                            }
+                            Spacer(minLength: 0)
                         }
-                    } else {
-                        heroControlCard
-                        quickCommandBar
-                        quickModelStrip
-
-                        if let q = agent.pendingConfirmQuestion {
-                            confirmCard(question: q)
-                        }
-
-                        if let err = agent.errorBanner, !err.isEmpty {
-                            errorCard(err)
-                        }
-
-                        if !agent.liveTranscript.isEmpty || agent.answerText != nil {
-                            transcriptAndAnswerCard
-                        }
-
-                        if !agent.prefs.dismissedShortcutTip {
-                            oneTapShortcutTipCard
-                        }
-
-                        starterSuggestionsCard
                     }
+                    .padding(.horizontal, 18)
+                    .padding(.top, 10)
+                    .padding(.bottom, 16)
+                    .frame(minHeight: geo.size.height, alignment: .top)
+                    .animation(.snappy, value: needsOnboarding)
                 }
-                .padding(.horizontal, 18)
-                .padding(.top, 12)
-                .padding(.bottom, 32)
-                .animation(.snappy, value: needsOnboarding)
+                .scrollDismissesKeyboard(.interactively)
+                .scrollBounceBehavior(.basedOnSize)
             }
-            .scrollDismissesKeyboard(.interactively)
+            if !needsOnboarding { dock }
+            }
         }
+        .foregroundStyle(textPrimary)
+        .tint(accentBlue)
+        .preferredColorScheme(.light)
         .onAppear { refreshMicState() }
+        .onChange(of: agent.controller.isReady, initial: true) { _, ready in
+            if ready { agent.checkedDevice = agent.controller.reachableDevice?.id.rawValue }
+            else if agent.controller.lastFault != nil { agent.checkedDevice = nil }
+        }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active {
                 refreshMicState()
@@ -109,13 +129,25 @@ struct ContentView: View {
             }
         }
         .sheet(isPresented: $showPairingSheet, onDismiss: { refreshMicState() }) {
-            PairingSheet(agent: agent)
+            PairingSheet(agent: agent).environment(\.layoutDirection, direction)
         }
         .sheet(isPresented: $showSettingsSheet) {
-            settingsSheet
+            settingsSheet.environment(\.layoutDirection, direction)
+        }
+        .sheet(isPresented: $showModelSheet, onDismiss: {
+            if settingsAfterModels {
+                settingsAfterModels = false
+                showSettingsSheet = true
+            }
+        }) {
+            ModelSheet(agent: agent) {
+                settingsAfterModels = true
+                showModelSheet = false
+            }
+            .environment(\.layoutDirection, direction)
         }
         .sheet(isPresented: $showReplyInbox) {
-            ReplyInboxSheet(agent: agent)
+            ReplyInboxSheet(agent: agent).environment(\.layoutDirection, direction)
         }
     }
 
@@ -135,16 +167,16 @@ struct ContentView: View {
         #if DEBUG
         // A test launch with PD_SETUP_PREVIEW=0, 1 or 2 shows the setup at that step.
         if let raw = ProcessInfo.processInfo.environment["PD_SETUP_PREVIEW"], let at = Int(raw) {
-            return [SetupStep.microphone, .ai, .pairing].enumerated().map { ($1, $0 < at) }
+            return [SetupStep.pairing, .ai, .microphone].enumerated().map { ($1, $0 < at) }
         }
         #endif
-        var steps: [(step: SetupStep, done: Bool)] = []
+        let c = agent.controller
+        let checked = c.isReady || (c.lastFault == nil && c.lastError == nil &&
+            c.reachableDevice?.id.rawValue == agent.checkedDevice && agent.checkedDevice != nil)
+        var steps: [(step: SetupStep, done: Bool)] = [(.pairing, checked), (.ai, agent.prefs.hasActiveCredentials)]
         if agent.prefs.micMode != .type {
             steps.append((.microphone, micGranted))
         }
-        steps.append((.ai, agent.prefs.hasActiveCredentials))
-        // Before the controller loads its records, the pairing state is not known.
-        steps.append((.pairing, !agent.controller.initialized || !agent.controller.devices.isEmpty))
         return steps
     }
 
@@ -164,19 +196,23 @@ struct ContentView: View {
         let steps = setupSteps
         let current = steps.firstIndex { !$0.done } ?? 0
         return VStack(alignment: .leading, spacing: 14) {
-            VStack(alignment: .leading, spacing: 3) {
-                Text(t("setup.title"))
-                    .font(.title3.weight(.bold))
-                    .foregroundStyle(textPrimary)
-                Text(f("setup.step_of", current + 1, steps.count))
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(textMuted)
+            HStack(spacing: 14) {
+                DiveCloud(moving: authBusy || skydiveAuthBusy, paused: showPairingSheet || showSettingsSheet)
+                    .frame(width: 68, height: 68)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(t("setup.title"))
+                        .font(.title3.weight(.bold))
+                        .foregroundStyle(textPrimary)
+                    Text(f("setup.step_of", current + 1, steps.count))
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(textMuted)
+                }
             }
             HStack(spacing: 6) {
                 ForEach(steps.indices, id: \.self) { i in
                     Capsule()
-                        .fill(steps[i].done ? accentGreen : (i == current ? accentBlue : strokeSubtle))
-                        .frame(height: 4)
+                        .fill(steps[i].done ? AnyShapeStyle(accentGreen) : (i == current ? AnyShapeStyle(DivePalette.primaryGradient) : AnyShapeStyle(strokeSubtle)))
+                        .frame(height: 5)
                 }
             }
             ForEach(steps.indices, id: \.self) { i in
@@ -185,7 +221,7 @@ struct ContentView: View {
                 } else {
                     HStack(spacing: 10) {
                         Image(systemName: steps[i].done ? "checkmark.circle.fill" : "circle")
-                            .foregroundStyle(steps[i].done ? accentGreen : strokeSubtle)
+                            .foregroundStyle(steps[i].done ? accentGreen : DivePalette.muted.opacity(0.45))
                         Text(setupTitle(steps[i].step))
                             .font(.subheadline)
                             .foregroundStyle(textMuted)
@@ -194,9 +230,8 @@ struct ContentView: View {
                 }
             }
         }
-        .padding(16)
-        .background(bgCard, in: RoundedRectangle(cornerRadius: 18))
-        .overlay(RoundedRectangle(cornerRadius: 18).stroke(strokeSubtle, lineWidth: 1))
+        .padding(18)
+        .diveCard()
     }
 
     @ViewBuilder private func currentSetupStep(_ step: SetupStep) -> some View {
@@ -221,11 +256,7 @@ struct ContentView: View {
                         }
                     }
                 }
-                if micDenied {
-                    setupLinkButton(t("setup.type_instead")) {
-                        agent.prefs.micMode = .type
-                    }
-                }
+                setupLinkButton(t("setup.type_instead")) { agent.prefs.micMode = .type }
             case .ai:
                 setupDetail(t("setup.ai.detail"))
                 setupPrimaryButton(authBusy ? t("setup.opening") : t("setup.sign_in_chatgpt")) {
@@ -291,10 +322,10 @@ struct ContentView: View {
                 setupPrimaryButton(t("setup.start_pairing")) { showPairingSheet = true }
             }
         }
-        .padding(14)
+        .padding(15)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(bgField, in: RoundedRectangle(cornerRadius: 14))
-        .overlay(RoundedRectangle(cornerRadius: 14).stroke(accentBlue.opacity(0.5), lineWidth: 1))
+        .background(bgField, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(accentBlue.opacity(0.32), lineWidth: 1.2))
     }
 
     private func setupDetail(_ text: String) -> some View {
@@ -305,121 +336,184 @@ struct ContentView: View {
     }
 
     private func setupPrimaryButton(_ title: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Text(title)
-                .font(.subheadline.weight(.bold))
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 13)
-                .background(accentBlue, in: RoundedRectangle(cornerRadius: 12))
-                .foregroundStyle(.white)
-        }
-        .buttonStyle(.plain)
+        Button(title, action: action)
+            .buttonStyle(DiveButtonStyle(.primary))
     }
 
     private func setupLinkButton(_ title: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Text(title)
-                .font(.caption.weight(.semibold))
+                .font(.subheadline.weight(.medium))
                 .foregroundStyle(accentCyan)
                 .frame(maxWidth: .infinity)
-                .padding(.vertical, 4)
+                .padding(.vertical, 6)
         }
         .buttonStyle(.plain)
     }
 
-    private var oneTapShortcutTipCard: some View {
-        HStack(alignment: .top, spacing: 10) {
-            Image(systemName: "bolt.circle.fill")
-                .font(.title3)
-                .foregroundStyle(accentCyan)
-            VStack(alignment: .leading, spacing: 3) {
-                Text(t("tip.title"))
-                    .font(.caption.weight(.bold))
-                    .foregroundStyle(textPrimary)
-                Text(t("tip.body"))
-                    .font(.caption2)
-                    .foregroundStyle(textMuted)
+    /// A slim one-time tip. A tap shows how to do it.
+    private var shortcutTip: some View {
+        VStack(spacing: 2) {
+            HStack(spacing: 0) {
+                Button { withAnimation(.snappy) { tipOpen.toggle() } } label: {
+                    Text(t("tip.title"))
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(accentCyan)
+                        .frame(minHeight: 44)
+                }
+                Button { withAnimation { agent.prefs.dismissedShortcutTip = true } } label: {
+                    Image(systemName: "xmark")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(DivePalette.muted)
+                        .frame(width: 44, height: 44)
+                }
+                .accessibilityLabel(t("common.clear"))
             }
-            Spacer(minLength: 4)
-            Button {
-                withAnimation { agent.prefs.dismissedShortcutTip = true }
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.caption2.weight(.bold))
+            .buttonStyle(.plain)
+            if tipOpen {
+                Text(t("tip.body"))
+                    .font(.footnote)
                     .foregroundStyle(textMuted)
-                    .padding(6)
+                    .multilineTextAlignment(.center)
             }
         }
-        .padding(13)
-        .background(bgCard, in: RoundedRectangle(cornerRadius: 14))
-        .overlay(RoundedRectangle(cornerRadius: 14).stroke(strokeSubtle, lineWidth: 1))
+        .frame(maxWidth: .infinity)
     }
 
-    private var starterSuggestionsCard: some View {
-        let suggestions: [(icon: String, text: String)] = [
-            ("play.rectangle.fill", t("starter.youtube")),
-            ("battery.75percent", t("starter.battery")),
-            ("gearshape.fill", t("starter.settings")),
-            ("message.fill", t("starter.whatsapp"))
-        ]
-        return VStack(alignment: .leading, spacing: 10) {
-            sectionTitle(t("starter.title"))
-            LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 8) {
-                ForEach(suggestions, id: \.text) { item in
-                    Button {
-                        agent.handle(item.text)
-                    } label: {
-                        HStack(spacing: 8) {
-                            Image(systemName: item.icon)
-                                .font(.caption)
-                                .foregroundStyle(accentCyan)
-                            Text(item.text)
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(textPrimary)
-                                .lineLimit(1)
-                            Spacer(minLength: 0)
+    // MARK: - Home chips: the current choice is also the control for it
+
+    private func chipLabel(_ title: String, icon: Image, primary: Bool = false) -> some View {
+        HStack(spacing: 7) {
+            icon.resizable().scaledToFit()
+                .frame(width: primary ? 20 : 15, height: primary ? 20 : 15)
+                .foregroundStyle(primary ? accentCyan : textMuted)
+                .accessibilityHidden(true)
+            Text(title)
+                .font(primary ? .headline : .subheadline.weight(.semibold))
+                .foregroundStyle(textPrimary)
+                .lineLimit(1)
+            Image(systemName: "chevron.down")
+                .font(.caption2.weight(.bold))
+                .foregroundStyle(textMuted)
+        }
+        .padding(.horizontal, primary ? 16 : 13)
+        .frame(minHeight: primary ? 46 : 44)
+        .background(primary ? Color.white : bgCard, in: Capsule())
+        .overlay(Capsule().stroke(Color.white, lineWidth: 1))
+        .shadow(color: DivePalette.ink.opacity(primary ? 0.09 : 0.05), radius: primary ? 12 : 8, y: primary ? 5 : 3)
+        .contentShape(Capsule())
+    }
+
+    private func micTitle(_ mode: MicMode) -> String { t("mic.\(mode.rawValue).name") }
+
+    private func micSymbol(_ mode: MicMode) -> String {
+        switch mode {
+        case .live: "mic.fill"
+        case .smart: "hand.tap.fill"
+        case .type: "keyboard.fill"
+        }
+    }
+
+    private var heroChips: some View {
+        VStack(spacing: 10) {
+            Button { showModelSheet = true } label: {
+                chipLabel(agent.prefs.activeModelName, icon: agent.prefs.provider.icon, primary: true)
+            }
+            .buttonStyle(.plain)
+            HStack(spacing: 8) {
+                Menu {
+                    ForEach([MicMode.live, .smart, .type]) { mode in
+                        Toggle(isOn: Binding(get: { agent.prefs.micMode == mode }, set: { _ in
+                            agent.prefs.micMode = mode
+                            agent.applySettingsIfActive()
+                        })) {
+                            Text(micTitle(mode))
+                            Text(t("mic.\(mode.rawValue).about"))
+                            Image(systemName: micSymbol(mode))
                         }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 11)
-                        .background(bgCard, in: RoundedRectangle(cornerRadius: 13))
-                        .overlay(RoundedRectangle(cornerRadius: 13).stroke(strokeSubtle, lineWidth: 1))
                     }
-                    .buttonStyle(.plain)
+                } label: {
+                    chipLabel(micTitle(agent.prefs.micMode), icon: Image(systemName: micSymbol(agent.prefs.micMode)))
+                }
+                let current = VoiceLanguages.normalize(agent.prefs.languageMode)
+                Menu {
+                    ForEach(VoiceLanguages.presets) { option in
+                        Toggle(option.code == VoiceLanguages.autoCode ? t("lang.auto") : option.nativeName,
+                               isOn: Binding(get: { option.code == current }, set: { _ in setVoiceLanguage(option.code) }))
+                    }
+                    Divider()
+                    Button(t("lang.other")) { showSettingsSheet = true }
+                } label: {
+                    chipLabel(voiceLanguageTitle, icon: Image(systemName: "globe"))
                 }
             }
+            .menuOrder(.fixed)
         }
     }
 
-    private var quickModelStrip: some View {
+    // MARK: - Dock
+
+    private var dock: some View {
+        VStack(spacing: 8) {
+            suggestions
+            quickCommandBar.padding(.horizontal, 16)
+            Text(f("privacy.short", agent.prefs.provider.displayName))
+                .font(.caption2)
+                .foregroundStyle(textMuted)
+        }
+        .padding(.bottom, 6)
+    }
+
+    /// One row of requests to tap. The practice task comes first until the user tried it.
+    private var suggestions: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
-                ForEach(AIProvider.allCases) { p in
-                    let selected = agent.prefs.provider == p
-                    Button {
-                        agent.prefs.provider = p
-                        if p.isLive && agent.prefs.micMode == .smart {
-                            agent.prefs.micMode = .live
-                        }
-                        agent.applySettingsIfActive()
-                    } label: {
-                        Text(p.displayName)
-                            .font(.caption.weight(.bold))
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 8)
-                            .background(selected ? accentBlue : bgCard, in: Capsule())
-                            .overlay(Capsule().stroke(selected ? accentBlue : strokeSubtle, lineWidth: 1))
-                            .foregroundStyle(selected ? .white : textMuted)
+                if !finishedPractice {
+                    suggestion(t(practiceStarted ? "practice.next" : "practice.first"), icon: "plus.forwardslash.minus") {
+                        if practiceStarted { finishedPractice = true } else { practiceStarted = true }
                     }
-                    .buttonStyle(.plain)
                 }
+                suggestion(t("starter.battery"), icon: "battery.75percent")
+                suggestion(t("starter.youtube"), icon: "play.fill")
+                suggestion(t("starter.whatsapp"), icon: "message.fill")
+                suggestion(t("starter.settings"), icon: "gearshape.fill")
             }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 6)
         }
+        .scrollClipDisabled()
+    }
+
+    private func suggestion(_ text: String, icon: String, onSent: @escaping () -> Void = {}) -> some View {
+        Button {
+            onSent()
+            agent.handle(text)
+        } label: {
+            HStack(spacing: 7) {
+                Image(systemName: icon).font(.footnote).foregroundStyle(textMuted)
+                Text(text)
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(textPrimary)
+                    .lineLimit(1)
+                    .frame(maxWidth: 210)
+                    .fixedSize()
+            }
+            .padding(.horizontal, 14)
+            .frame(minHeight: 44)
+            .background(bgCard, in: Capsule())
+            .overlay(Capsule().stroke(Color.white, lineWidth: 1))
+            .shadow(color: DivePalette.ink.opacity(0.05), radius: 8, y: 3)
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .disabled(agent.starting)
+        .accessibilityLabel(text)
     }
 
     private var settingsSheet: some View {
         NavigationStack {
             ZStack {
-                bgPage.ignoresSafeArea()
+                DiveSky(calm: true)
                 ScrollView {
                     VStack(alignment: .leading, spacing: 18) {
                         appLanguageSection
@@ -428,6 +522,9 @@ struct ContentView: View {
                         voiceSection
                         startupSection
                         advancedSection
+                        recoveryHelp
+                            .padding(16)
+                            .diveCard(radius: 22)
                     }
                     .padding(.horizontal, 18)
                     .padding(.top, 12)
@@ -435,6 +532,7 @@ struct ContentView: View {
                 }
                 .scrollDismissesKeyboard(.interactively)
             }
+            .foregroundStyle(textPrimary)
             .navigationTitle(t("common.settings"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -442,7 +540,8 @@ struct ContentView: View {
                     Button(t("common.done")) { showSettingsSheet = false }
                 }
             }
-            .preferredColorScheme(.dark)
+            .preferredColorScheme(.light)
+            .tint(accentBlue)
         }
         .sheet(item: $openRouterPick) { target in
             openRouterPickerSheet(for: target)
@@ -487,9 +586,8 @@ struct ContentView: View {
                 }
             }
             .tint(accentBlue)
-            .padding(14)
-            .background(bgCard, in: RoundedRectangle(cornerRadius: 16))
-            .overlay(RoundedRectangle(cornerRadius: 16).stroke(strokeSubtle, lineWidth: 1))
+            .padding(16)
+            .diveCard(radius: 22)
         }
     }
 
@@ -514,16 +612,21 @@ struct ContentView: View {
                             .font(.subheadline.weight(.bold))
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 11)
-                            .background(selected ? accentBlue : bgField, in: Capsule())
-                            .overlay(Capsule().stroke(selected ? accentBlue : strokeSubtle, lineWidth: 1))
-                            .foregroundStyle(selected ? .white : textMuted)
+                            .background {
+                                if selected {
+                                    Capsule().fill(DivePalette.primaryGradient)
+                                } else {
+                                    Capsule().fill(bgField)
+                                }
+                            }
+                            .overlay(Capsule().stroke(selected ? Color.white.opacity(0.25) : strokeSubtle, lineWidth: 1))
+                            .foregroundStyle(selected ? .white : textPrimary)
                     }
                     .buttonStyle(.plain)
                 }
             }
             .padding(6)
-            .background(bgCard, in: RoundedRectangle(cornerRadius: 20))
-            .overlay(RoundedRectangle(cornerRadius: 20).stroke(strokeSubtle, lineWidth: 1))
+            .diveCard(radius: 24)
         }
     }
 
@@ -578,19 +681,25 @@ struct ContentView: View {
 
     // MARK: - Header
 
+    /// "Paired" is the normal state at rest, so the header shows only the other states.
+    private var showsStatusPill: Bool {
+        let c = agent.controller
+        return c.connecting || c.pairing || c.tunnelBusy || c.isReady || c.devices.isEmpty || c.lastFault != nil
+    }
+
     private var headerBar: some View {
         HStack {
-            VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 8) {
+                DiveGliderMark(shadowOpacity: 0.16, outlined: true)
+                    .frame(width: 28, height: 28)
                 Text("PhoneDive")
-                    .font(.system(size: 28, weight: .bold, design: .rounded))
+                    .font(.system(size: 23, weight: .bold, design: .rounded))
+                    .tracking(-0.5)
                     .foregroundStyle(textPrimary)
-                Text(t("header.tagline"))
-                    .font(.caption)
-                    .foregroundStyle(textMuted)
             }
             Spacer()
             HStack(spacing: 8) {
-                Button {
+                if showsStatusPill { Button {
                     showPairingSheet = true
                 } label: {
                     HStack(spacing: 6) {
@@ -598,7 +707,8 @@ struct ContentView: View {
                             ProgressView().controlSize(.mini).tint(textPrimary)
                         } else {
                             Circle()
-                                .fill(agent.controller.isReady ? accentGreen : (agent.controller.devices.isEmpty ? accentRed : accentCyan))
+                                .fill(agent.controller.isReady ? accentGreen
+                                      : ((agent.controller.devices.isEmpty || agent.controller.lastFault != nil) ? accentRed : accentBlue))
                                 .frame(width: 8, height: 8)
                         }
                         Text(agent.controller.connecting ? t("header.connecting")
@@ -606,12 +716,17 @@ struct ContentView: View {
                              : (agent.controller.devices.isEmpty ? t("header.set_up") : t("header.ready")))
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(textPrimary)
+                            .lineLimit(1)
+                            .fixedSize()
                     }
-                    .padding(.horizontal, 11)
-                    .padding(.vertical, 7)
+                    .padding(.horizontal, 12)
+                    .frame(minHeight: 44)
                     .background(bgCard, in: Capsule())
-                    .overlay(Capsule().stroke(strokeSubtle, lineWidth: 1))
+                    .overlay(Capsule().stroke(Color.white, lineWidth: 1))
+                    .shadow(color: DivePalette.ink.opacity(0.06), radius: 8, y: 3)
                 }
+                .buttonStyle(.plain) }
+
                 Button {
                     showReplyInbox = true
                 } label: {
@@ -619,28 +734,33 @@ struct ContentView: View {
                         Image(systemName: "bubble.left.and.bubble.right.fill")
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(textPrimary)
-                            .frame(width: 34, height: 34)
+                            .frame(width: 44, height: 44)
                             .background(bgCard, in: Circle())
-                            .overlay(Circle().stroke(strokeSubtle, lineWidth: 1))
+                            .overlay(Circle().stroke(Color.white, lineWidth: 1))
+                            .shadow(color: DivePalette.ink.opacity(0.06), radius: 8, y: 3)
                         if !ReplyInboxStore.shared.items.isEmpty {
                             Circle()
-                                .fill(accentCyan)
-                                .frame(width: 8, height: 8)
+                                .fill(DivePalette.coral)
+                                .frame(width: 9, height: 9)
                                 .offset(x: 1, y: -1)
                         }
                     }
                 }
+                .buttonStyle(.plain)
                 .accessibilityLabel(t("inbox.title"))
+
                 Button {
                     showSettingsSheet = true
                 } label: {
                     Image(systemName: "gearshape.fill")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(textPrimary)
-                        .frame(width: 34, height: 34)
+                        .frame(width: 44, height: 44)
                         .background(bgCard, in: Circle())
-                        .overlay(Circle().stroke(strokeSubtle, lineWidth: 1))
+                        .overlay(Circle().stroke(Color.white, lineWidth: 1))
+                        .shadow(color: DivePalette.ink.opacity(0.06), radius: 8, y: 3)
                 }
+                .buttonStyle(.plain)
                 .accessibilityLabel(t("common.settings"))
             }
         }
@@ -648,43 +768,41 @@ struct ContentView: View {
 
     // MARK: - Hero Orb & Session Controls
 
-    private var heroControlCard: some View {
-        VStack(spacing: 14) {
-            HStack(spacing: 14) {
-                Button {
+    private func heroControlCard(cloud: CGFloat) -> some View {
+        let isAlert = agent.phase == .error || agent.phase == .waitingConfirm
+        let isLive = agent.sessionActive
+        let isBusy = agent.starting || agent.phase == .thinking || agent.phase == .acting
+        return VStack(spacing: 16) {
+            DiveCloud(
+                symbol: orbSymbol,
+                level: Double(agent.micLevel),
+                live: isLive,
+                moving: isBusy,
+                alert: isAlert,
+                paused: showPairingSheet || showSettingsSheet || showModelSheet || showReplyInbox || scenePhase != .active
+            )
+            .frame(width: cloud, height: cloud)
+            .contentShape(Circle())
+            .rotationEffect(.degrees(orbTurns * 360))
+            .onTapGesture {
+                if agent.sessionActive {
                     agent.toggleMic()
-                } label: {
-                    ZStack {
-                        Circle()
-                            .fill(orbGradient)
-                            .frame(width: 66, height: 66)
-                            .shadow(color: orbGlow.opacity(0.45), radius: 14)
-                            .scaleEffect(1.0 + CGFloat(min(agent.micLevel, 0.45)) * 0.28)
-                            .animation(.easeOut(duration: 0.12), value: agent.micLevel)
-                        Image(systemName: orbSymbol)
-                            .font(.system(size: 26, weight: .semibold))
-                            .foregroundStyle(.white)
-                    }
                 }
-                .buttonStyle(.plain)
-
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(agent.statusText)
-                        .font(.headline)
-                        .foregroundStyle(textPrimary)
-                    Text("\(agent.prefs.provider.displayName) · \(agent.prefs.micMode.title) · \(voiceLanguageTitle)")
-                        .font(.caption)
-                        .foregroundStyle(textMuted)
-                    if agent.controller.receivedFrames > 0 {
-                        let via = agent.controller.lastTransportMode.isEmpty ? "" : " · \(agent.controller.lastTransportMode)"
-                        let axTag = (agent.prefs.uiTreeEnabled && agent.controller.uiTree.isAvailable) ? " · UI Tree" : ""
-                        Text(f("hero.vision_active", agent.controller.receivedFrames, via + axTag))
-                            .font(.caption2)
-                            .foregroundStyle(accentCyan)
-                    }
+                withAnimation(reduced ? nil : .spring(duration: 0.72, bounce: 0.30)) {
+                    orbTurns += 1
                 }
-                Spacer()
             }
+            .sensoryFeedback(.impact(weight: .light), trigger: orbTurns)
+            .modifier(DiveBob(active: !isLive && !isAlert && !showSettingsSheet && !showPairingSheet && scenePhase == .active))
+            .padding(.top, 6)
+
+            Text(!agent.sessionActive && agent.statusText == t("status.ready") ? t("hero.ready") : agent.statusText)
+                .font(.system(size: 28, weight: .bold, design: .rounded))
+                .tracking(-0.7)
+                .multilineTextAlignment(.center)
+                .foregroundStyle(textPrimary)
+
+            heroChips
 
             HStack(spacing: 10) {
                 Button {
@@ -704,20 +822,19 @@ struct ContentView: View {
                         }
                     }
                 } label: {
-                    HStack(spacing: 8) {
+                    HStack(spacing: 9) {
                         if agent.starting {
                             ProgressView().tint(.white).controlSize(.small)
+                        } else {
+                            Image(systemName: agent.sessionActive ? "stop.fill" : "mic.fill")
+                                .font(.body.weight(.semibold))
                         }
                         Text(agent.starting ? (agent.controller.connecting ? t("status.connecting_iphone") : t("status.starting"))
                              : (agent.sessionActive ? t("hero.stop") : t("hero.start")))
                             .contentTransition(.opacity)
                     }
-                        .font(.subheadline.weight(.bold))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 13)
-                        .background(agent.sessionActive ? accentRed : accentBlue.opacity(agent.starting ? 0.7 : 1), in: RoundedRectangle(cornerRadius: 14))
-                        .foregroundStyle(.white)
                 }
+                .buttonStyle(DiveButtonStyle(agent.sessionActive ? .stop : .primary, large: true))
                 .disabled(agent.starting)
                 .animation(.snappy, value: agent.starting)
 
@@ -727,50 +844,36 @@ struct ContentView: View {
                     } label: {
                         Image(systemName: agent.phase == .listening ? "mic.fill" : "mic")
                             .font(.headline)
-                            .frame(width: 50, height: 46)
-                            .background(agent.phase == .listening ? accentGreen : bgField, in: RoundedRectangle(cornerRadius: 14))
-                            .overlay(RoundedRectangle(cornerRadius: 14).stroke(strokeSubtle, lineWidth: 1))
-                            .foregroundStyle(.white)
+                            .frame(width: 58, height: 58)
+                            .background {
+                                if agent.phase == .listening {
+                                    Circle().fill(accentGreen)
+                                        .shadow(color: accentGreen.opacity(0.28), radius: 10, y: 4)
+                                } else {
+                                    Circle().fill(bgCard)
+                                }
+                            }
+                            .overlay(Circle().stroke(Color.white, lineWidth: 1))
+                            .foregroundStyle(agent.phase == .listening ? .white : textPrimary)
                     }
+                    .buttonStyle(.plain)
                 }
             }
+            .padding(.top, 4)
         }
-        .padding(16)
-        .background(bgCard, in: RoundedRectangle(cornerRadius: 18))
-        .overlay(RoundedRectangle(cornerRadius: 18).stroke(strokeSubtle, lineWidth: 1))
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 6)
     }
 
-    private var orbGradient: LinearGradient {
-        let colors: [Color] = switch agent.phase {
-        case .listening: [accentGreen, accentCyan]
-        case .thinking: [accentBlue, .purple]
-        case .acting: [accentCyan, accentBlue]
-        case .waitingConfirm: [.orange, accentRed]
-        case .answering: [accentCyan, .indigo]
-        case .error: [accentRed, .orange]
-        case .idle: [accentBlue.opacity(0.85), Color(red: 0.14, green: 0.24, blue: 0.45)]
-        }
-        return LinearGradient(colors: colors, startPoint: .topLeading, endPoint: .bottomTrailing)
-    }
-
-    private var orbGlow: Color {
-        switch agent.phase {
-        case .listening: return accentGreen
-        case .waitingConfirm: return .orange
-        case .error: return accentRed
-        default: return accentBlue
-        }
-    }
-
-    private var orbSymbol: String {
+    private var orbSymbol: String? {
         switch agent.phase {
         case .listening: return "waveform"
         case .thinking: return "sparkles"
         case .acting: return "bolt.fill"
         case .waitingConfirm: return "exclamationmark.shield.fill"
         case .answering: return "text.bubble.fill"
-        case .error: return "exclamationmark.triangle.fill"
-        case .idle: return "mic.fill"
+        case .error: return "exclamationmark"
+        case .idle: return nil
         }
     }
 
@@ -786,18 +889,25 @@ struct ContentView: View {
                 .submitLabel(.go)
                 .onSubmit { submitQuickCommand() }
 
-            Button(t("common.run")) { submitQuickCommand() }
-                .font(.subheadline.weight(.bold))
-                .padding(.horizontal, 16)
-                .padding(.vertical, 9)
-                .background(accentBlue, in: RoundedRectangle(cornerRadius: 11))
-                .foregroundStyle(.white)
+            Button { submitQuickCommand() } label: {
+                Image(systemName: "arrow.up")
+                    .font(.system(size: 15, weight: .bold))
+                    .foregroundStyle(.white)
+                    .frame(width: 38, height: 38)
+                    .background(DivePalette.primaryGradient, in: Circle())
+                    .shadow(color: accentBlue.opacity(0.26), radius: 6, y: 2)
+            }
+            .buttonStyle(.plain)
+            .disabled(quickCommand.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            .opacity(quickCommand.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? 0.42 : 1)
+            .accessibilityLabel(t("common.run"))
         }
-        .padding(.leading, 14)
-        .padding(.trailing, 6)
-        .padding(.vertical, 6)
-        .background(bgCard, in: RoundedRectangle(cornerRadius: 15))
-        .overlay(RoundedRectangle(cornerRadius: 15).stroke(strokeSubtle, lineWidth: 1))
+        .padding(.leading, 18)
+        .padding(.trailing, 7)
+        .padding(.vertical, 7)
+        .background(bgField, in: Capsule())
+        .overlay(Capsule().stroke(Color.white, lineWidth: 1.2))
+        .shadow(color: DivePalette.ink.opacity(0.06), radius: 12, y: 5)
     }
 
     private func submitQuickCommand() {
@@ -838,16 +948,16 @@ struct ContentView: View {
                     VStack(alignment: .leading, spacing: 6) {
                         GeometryReader { geo in
                             ZStack(alignment: .leading) {
-                                Capsule().fill(Color.white.opacity(0.12))
+                                Capsule().fill(DivePalette.ink.opacity(0.10))
                                 Capsule()
-                                    .fill(LinearGradient(colors: [.orange, accentRed], startPoint: .leading, endPoint: .trailing))
+                                    .fill(DivePalette.sunsetGradient)
                                     .frame(width: max(2, geo.size.width * frac))
                             }
                         }
                         .frame(height: 6)
                         Text(L10n.f("confirm.auto_proceed_hint", lang: lang, secLeft))
                             .font(.caption)
-                            .foregroundStyle(.orange.opacity(0.95))
+                            .foregroundStyle(DivePalette.coralDeep)
                     }
                 }
                 HStack(spacing: 10) {
@@ -857,37 +967,116 @@ struct ContentView: View {
                         Text(deadline != nil ? L10n.t("confirm.cancel", lang: lang) : Prompt.no(lang: lang))
                             .font(.subheadline.weight(.bold))
                             .frame(maxWidth: .infinity)
-                            .padding(.vertical, 10)
-                            .background(accentRed, in: RoundedRectangle(cornerRadius: 12))
+                            .padding(.vertical, 11)
+                            .background(DivePalette.stopGradient, in: Capsule())
                             .foregroundStyle(.white)
                     }
+                    .buttonStyle(.plain)
                     Button {
                         agent.resolveConfirm(true)
                     } label: {
                         Text(deadline != nil ? L10n.t("confirm.proceed_now", lang: lang) : Prompt.yes(lang: lang))
                             .font(.subheadline.weight(.bold))
                             .frame(maxWidth: .infinity)
-                            .padding(.vertical, 10)
-                            .background(accentGreen, in: RoundedRectangle(cornerRadius: 12))
+                            .padding(.vertical, 11)
+                            .background(accentGreen, in: Capsule())
                             .foregroundStyle(.white)
                     }
+                    .buttonStyle(.plain)
                 }
             }
-            .padding(14)
-            .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 16))
-            .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color.orange.opacity(0.5), lineWidth: 1))
+            .padding(16)
+            .background(Color.white.opacity(0.90), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).stroke(DivePalette.sunGold.opacity(0.65), lineWidth: 1.5))
+            .shadow(color: DivePalette.sunGold.opacity(0.18), radius: 14, y: 6)
         }
     }
 
-    private func errorCard(_ msg: String) -> some View {
-        HStack(spacing: 10) {
-            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(accentRed)
-            Text(msg).font(.caption).foregroundStyle(textPrimary)
-            Spacer()
+    private var recoveryHelp: some View {
+        DisclosureGroup(t("help.title")) {
+            VStack(alignment: .leading, spacing: 12) {
+                setupDetail(t("help.body"))
+                Button(t("setup.fix_control")) { showPairingSheet = true }
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(accentCyan)
+                DisclosureGroup(t("help.preview")) {
+                    Text(agent.controller.buildDiagnosticReport()).font(.caption.monospaced()).textSelection(.enabled)
+                }
+                .font(.caption)
+                .foregroundStyle(textMuted)
+            }
+            .padding(.top, 6)
         }
-        .padding(12)
-        .background(accentRed.opacity(0.14), in: RoundedRectangle(cornerRadius: 12))
-        .overlay(RoundedRectangle(cornerRadius: 12).stroke(accentRed.opacity(0.4), lineWidth: 1))
+        .font(.subheadline.weight(.semibold))
+        .foregroundStyle(textPrimary)
+    }
+
+    private func errorCard(_ msg: String) -> some View {
+        let providerName = agent.prefs.provider.displayName
+        let fault = DiagnosticFault.classifySession(provider: providerName, message: msg)
+        return HStack(alignment: .top, spacing: 10) {
+            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(accentRed).padding(.top, 2)
+            VStack(alignment: .leading, spacing: 8) {
+                Text(f(fault.titleKey, providerName))
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(textPrimary)
+                Text(msg).font(.caption).foregroundStyle(textPrimary)
+                Text(t(fault.stepsKey)).font(.caption2).foregroundStyle(textMuted)
+                HStack(spacing: 8) {
+                    switch fault.fix {
+                    case .switchAssistant:
+                        Button(t("fault.action.switch_assistant")) { showModelSheet = true }
+                            .font(.caption.weight(.bold))
+                            .padding(.horizontal, 10).padding(.vertical, 6)
+                            .background(accentBlue, in: Capsule())
+                            .foregroundStyle(.white)
+                    case .typeOnly:
+                        Button(t("setup.type_instead")) { agent.prefs.micMode = .type }
+                            .font(.caption.weight(.bold))
+                            .padding(.horizontal, 10).padding(.vertical, 6)
+                            .background(accentBlue, in: Capsule())
+                            .foregroundStyle(.white)
+                        Button(t("setup.open_settings")) {
+                            if let url = URL(string: UIApplication.openSettingsURLString) {
+                                UIApplication.shared.open(url)
+                            }
+                        }
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(accentCyan)
+                    case .checkControls, .pair, .prepareDDI:
+                        Button(t("setup.fix_control")) { showPairingSheet = true }
+                            .font(.caption.weight(.bold))
+                            .padding(.horizontal, 10).padding(.vertical, 6)
+                            .background(accentBlue, in: Capsule())
+                            .foregroundStyle(.white)
+                    case .retry:
+                        Button(t("fault.action.try_again")) {
+                            Task { await agent.startSession(listenNow: agent.prefs.micMode != .type) }
+                        }
+                        .font(.caption.weight(.bold))
+                        .padding(.horizontal, 10).padding(.vertical, 6)
+                        .background(accentBlue, in: Capsule())
+                        .foregroundStyle(.white)
+                    case .openSettings:
+                        Button(t("setup.open_settings")) {
+                            if let url = URL(string: UIApplication.openSettingsURLString) {
+                                UIApplication.shared.open(url)
+                            }
+                        }
+                        .font(.caption.weight(.bold))
+                        .padding(.horizontal, 10).padding(.vertical, 6)
+                        .background(accentBlue, in: Capsule())
+                        .foregroundStyle(.white)
+                    case .none:
+                        EmptyView()
+                    }
+                }
+            }
+        }
+        .padding(14)
+        .background(Color.white.opacity(0.90), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).stroke(accentRed.opacity(0.42), lineWidth: 1.2))
+        .shadow(color: accentRed.opacity(0.10), radius: 12, y: 5)
     }
 
     private var transcriptAndAnswerCard: some View {
@@ -927,9 +1116,8 @@ struct ContentView: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(14)
-        .background(bgCard, in: RoundedRectangle(cornerRadius: 16))
-        .overlay(RoundedRectangle(cornerRadius: 16).stroke(strokeSubtle, lineWidth: 1))
+        .padding(16)
+        .diveCard(radius: 22)
     }
 
     // MARK: - Phone Control Card
@@ -938,6 +1126,7 @@ struct ContentView: View {
         VStack(alignment: .leading, spacing: 10) {
             sectionTitle(t("phone.title"))
             HStack(spacing: 12) {
+                DiveIconBadge(systemName: "iphone", hue: .sky, size: 34)
                 VStack(alignment: .leading, spacing: 3) {
                     Text(agent.controller.isReady ? t("phone.connected") : agent.controller.statusMessage)
                         .font(.subheadline.weight(.medium))
@@ -953,12 +1142,11 @@ struct ContentView: View {
                 .font(.caption.weight(.bold))
                 .padding(.horizontal, 14)
                 .padding(.vertical, 8)
-                .background(accentBlue.opacity(0.2), in: Capsule())
-                .foregroundStyle(accentBlue)
+                .background(accentBlue.opacity(0.14), in: Capsule())
+                .foregroundStyle(accentCyan)
             }
-            .padding(14)
-            .background(bgCard, in: RoundedRectangle(cornerRadius: 16))
-            .overlay(RoundedRectangle(cornerRadius: 16).stroke(strokeSubtle, lineWidth: 1))
+            .padding(16)
+            .diveCard(radius: 22)
 
             if !agent.controller.devices.isEmpty {
                 VStack(alignment: .leading, spacing: 8) {
@@ -975,7 +1163,7 @@ struct ContentView: View {
                             }
                         } label: {
                             HStack(spacing: 6) {
-                                if probeBusy { ProgressView().controlSize(.mini).tint(.white) }
+                                if probeBusy { ProgressView().controlSize(.mini).tint(accentCyan) }
                                 Text(probeBusy ? t("phone.testing") : t("phone.test"))
                                     .font(.caption.weight(.semibold))
                             }
@@ -995,9 +1183,8 @@ struct ContentView: View {
                             .textSelection(.enabled)
                     }
                 }
-                .padding(12)
-                .background(bgCard, in: RoundedRectangle(cornerRadius: 14))
-                .overlay(RoundedRectangle(cornerRadius: 14).stroke(strokeSubtle, lineWidth: 1))
+                .padding(14)
+                .diveCard(radius: 20)
             }
         }
     }
@@ -1020,9 +1207,15 @@ struct ContentView: View {
                                     .font(.caption.weight(.bold))
                                     .padding(.horizontal, 13)
                                     .padding(.vertical, 8)
-                                    .background(selected ? accentBlue : bgField, in: Capsule())
-                                    .overlay(Capsule().stroke(selected ? accentBlue : strokeSubtle, lineWidth: 1))
-                                    .foregroundStyle(selected ? .white : textMuted)
+                                    .background {
+                                        if selected {
+                                            Capsule().fill(DivePalette.primaryGradient)
+                                        } else {
+                                            Capsule().fill(bgField)
+                                        }
+                                    }
+                                    .overlay(Capsule().stroke(selected ? Color.white.opacity(0.25) : strokeSubtle, lineWidth: 1))
+                                    .foregroundStyle(selected ? .white : textPrimary)
                             }
                         }
                     }
@@ -1039,9 +1232,8 @@ struct ContentView: View {
                     backupFailoverMenu
                 }
             }
-            .padding(14)
-            .background(bgCard, in: RoundedRectangle(cornerRadius: 16))
-            .overlay(RoundedRectangle(cornerRadius: 16).stroke(strokeSubtle, lineWidth: 1))
+            .padding(16)
+            .diveCard(radius: 22)
         }
     }
 
@@ -1314,9 +1506,8 @@ struct ContentView: View {
                         .foregroundStyle(textMuted)
                 }
             }
-            .padding(14)
-            .background(bgCard, in: RoundedRectangle(cornerRadius: 16))
-            .overlay(RoundedRectangle(cornerRadius: 16).stroke(strokeSubtle, lineWidth: 1))
+            .padding(16)
+            .diveCard(radius: 22)
         }
     }
 
@@ -1359,9 +1550,8 @@ struct ContentView: View {
                     }
                     .font(.subheadline)
                     .tint(accentBlue)
-                    .padding(14)
-                    .background(bgCard, in: RoundedRectangle(cornerRadius: 16))
-                    .overlay(RoundedRectangle(cornerRadius: 16).stroke(strokeSubtle, lineWidth: 1))
+                    .padding(16)
+                    .diveCard(radius: 22)
 
                     // Per-App Notes
                     VStack(alignment: .leading, spacing: 10) {
@@ -1375,7 +1565,7 @@ struct ContentView: View {
                             }
                             .font(.caption.weight(.bold))
                             .padding(.horizontal, 12).padding(.vertical, 9)
-                            .background(accentBlue, in: RoundedRectangle(cornerRadius: 10))
+                            .background(DivePalette.primaryGradient, in: RoundedRectangle(cornerRadius: 10))
                             .foregroundStyle(.white)
                         }
                         ForEach(Array(agent.memory.appNotes.keys.sorted()), id: \.self) { app in
@@ -1389,9 +1579,8 @@ struct ContentView: View {
                             }
                         }
                     }
-                    .padding(14)
-                    .background(bgCard, in: RoundedRectangle(cornerRadius: 16))
-                    .overlay(RoundedRectangle(cornerRadius: 16).stroke(strokeSubtle, lineWidth: 1))
+                    .padding(16)
+                    .diveCard(radius: 22)
 
                     // Saved Routines
                     VStack(alignment: .leading, spacing: 10) {
@@ -1412,9 +1601,8 @@ struct ContentView: View {
                             }
                         }
                     }
-                    .padding(14)
-                    .background(bgCard, in: RoundedRectangle(cornerRadius: 16))
-                    .overlay(RoundedRectangle(cornerRadius: 16).stroke(strokeSubtle, lineWidth: 1))
+                    .padding(16)
+                    .diveCard(radius: 22)
 
                     // Live Log
                     VStack(alignment: .leading, spacing: 6) {
@@ -1431,9 +1619,8 @@ struct ContentView: View {
                                 .foregroundStyle(textMuted)
                         }
                     }
-                    .padding(14)
-                    .background(bgCard, in: RoundedRectangle(cornerRadius: 16))
-                    .overlay(RoundedRectangle(cornerRadius: 16).stroke(strokeSubtle, lineWidth: 1))
+                    .padding(16)
+                    .diveCard(radius: 22)
                 }
             }
         }
@@ -1443,9 +1630,9 @@ struct ContentView: View {
 
     private func sectionTitle(_ title: String) -> some View {
         Text(title)
-            .font(.caption.weight(.bold))
-            .tracking(0.8)
+            .font(.subheadline.weight(.semibold))
             .foregroundStyle(textMuted)
+            .padding(.horizontal, 4)
     }
 
     private func chipButton(_ title: String, selected: Bool, action: @escaping () -> Void) -> some View {
@@ -1454,10 +1641,17 @@ struct ContentView: View {
                 .font(.caption.weight(.semibold))
                 .padding(.horizontal, 12)
                 .padding(.vertical, 7)
-                .background(selected ? accentBlue : bgField, in: RoundedRectangle(cornerRadius: 10))
-                .overlay(RoundedRectangle(cornerRadius: 10).stroke(selected ? accentBlue : strokeSubtle, lineWidth: 1))
-                .foregroundStyle(selected ? .white : textMuted)
+                .background {
+                    if selected {
+                        RoundedRectangle(cornerRadius: 11, style: .continuous).fill(DivePalette.primaryGradient)
+                    } else {
+                        RoundedRectangle(cornerRadius: 11, style: .continuous).fill(bgField)
+                    }
+                }
+                .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).stroke(selected ? Color.white.opacity(0.25) : strokeSubtle, lineWidth: 1))
+                .foregroundStyle(selected ? .white : textPrimary)
         }
+        .buttonStyle(.plain)
     }
 
     private func plainField(_ placeholder: String, text: Binding<String>) -> some View {
@@ -1467,8 +1661,8 @@ struct ContentView: View {
             .textInputAutocapitalization(.never)
             .autocorrectionDisabled()
             .padding(10)
-            .background(bgField, in: RoundedRectangle(cornerRadius: 10))
-            .overlay(RoundedRectangle(cornerRadius: 10).stroke(strokeSubtle, lineWidth: 1))
+            .background(bgField, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(strokeSubtle, lineWidth: 1))
     }
 
     private func secureField(_ placeholder: String, text: Binding<String>) -> some View {
@@ -1478,8 +1672,8 @@ struct ContentView: View {
             .textInputAutocapitalization(.never)
             .autocorrectionDisabled()
             .padding(10)
-            .background(bgField, in: RoundedRectangle(cornerRadius: 10))
-            .overlay(RoundedRectangle(cornerRadius: 10).stroke(strokeSubtle, lineWidth: 1))
+            .background(bgField, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(strokeSubtle, lineWidth: 1))
     }
 }
 
@@ -1521,8 +1715,10 @@ extension ContentView {
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                     .font(.caption)
-                    .padding(8)
-                    .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
+                    .foregroundStyle(textPrimary)
+                    .padding(9)
+                    .background(bgField, in: RoundedRectangle(cornerRadius: 10))
+                    .overlay(RoundedRectangle(cornerRadius: 10).stroke(strokeSubtle, lineWidth: 1))
                 Button(t("common.use")) {
                     let id = customModel.trimmingCharacters(in: .whitespacesAndNewlines)
                     if !id.isEmpty { agent.prefs.chatGptModel = id; customModel = "" }
@@ -1578,14 +1774,14 @@ extension ContentView {
 
     func pickerLabel(_ text: String) -> some View {
         HStack {
-            Text(text).font(.subheadline).foregroundStyle(.white)
+            Text(text).font(.subheadline).foregroundStyle(textPrimary)
             Spacer()
-            Image(systemName: "chevron.up.chevron.down").font(.caption).foregroundStyle(.secondary)
+            Image(systemName: "chevron.up.chevron.down").font(.caption).foregroundStyle(textMuted)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
-        .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
-        .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.white.opacity(0.08)))
+        .background(bgField, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(strokeSubtle, lineWidth: 1))
     }
 }
 
@@ -1647,7 +1843,42 @@ extension ContentView {
         }
 
         VStack(alignment: .leading, spacing: 6) {
-            Text(t("openrouter.main_model")).font(.caption.weight(.bold)).foregroundStyle(.secondary)
+            let matchedPreset = OpenRouterPreset.matching(modelID: prefs.openrouterModel)
+            HStack {
+                Text(t("openrouter.preset_label")).font(.caption.weight(.bold)).foregroundStyle(.secondary)
+                Spacer()
+                if matchedPreset == nil {
+                    Text(t("openrouter.preset_custom")).font(.caption2).foregroundStyle(accentCyan)
+                }
+            }
+            HStack(spacing: 6) {
+                ForEach(OpenRouterPreset.allCases) { preset in
+                    let selected = matchedPreset == preset
+                    Button {
+                        agent.prefs.openrouterModel = preset.modelID
+                        if agent.prefs.openrouterBackupModel.isEmpty {
+                            agent.prefs.openrouterBackupModel = preset.backupModelID
+                        }
+                    } label: {
+                        Text(t("openrouter.preset.\(preset.rawValue)"))
+                            .font(.caption.weight(.semibold))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 8)
+                            .background {
+                                if selected {
+                                    Capsule().fill(DivePalette.primaryGradient)
+                                } else {
+                                    Capsule().fill(bgField)
+                                }
+                            }
+                            .overlay(Capsule().stroke(selected ? Color.white.opacity(0.25) : strokeSubtle, lineWidth: 1))
+                            .foregroundStyle(selected ? .white : textPrimary)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            Text(t("openrouter.main_model")).font(.caption.weight(.bold)).foregroundStyle(.secondary).padding(.top, 4)
             Button { openRouterPick = .main } label: {
                 pickerLabel(OpenRouterCatalog.displayName(for: prefs.openrouterModel, in: models))
             }
@@ -1749,11 +1980,29 @@ extension ContentView {
         if !openRouterStatus.isEmpty {
             Text(openRouterStatus).font(.caption2).foregroundStyle(textMuted)
         }
-        let sessionSpend = OpenRouterSpendTracker.shared.total
-        if sessionSpend > 0 {
-            Text(f("openrouter.session_spend", sessionSpend))
-                .font(.caption2.monospacedDigit())
-                .foregroundStyle(textMuted)
+        let tracker = OpenRouterSpendTracker.shared
+        if tracker.requests > 0 || tracker.total > 0 || tracker.remainingCredit != nil {
+            VStack(alignment: .leading, spacing: 3) {
+                if tracker.requests > 0 {
+                    let avg = tracker.avgStepSeconds.map { String(format: "%.1fs", $0) } ?? "–"
+                    Text(f("openrouter.session_tally", tracker.requests, avg, tracker.total))
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(textMuted)
+                } else if tracker.total > 0 {
+                    Text(f("openrouter.session_spend", tracker.total))
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(textMuted)
+                }
+                if let credit = tracker.remainingCredit {
+                    Text(f("openrouter.credit_remaining", credit))
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(accentGreen)
+                }
+            }
+        }
+        Color.clear.frame(height: 0).task(id: prefs.openrouterKey) {
+            guard !prefs.openrouterKey.isEmpty else { return }
+            await OpenRouterPlanner(apiKey: prefs.openrouterKey, model: prefs.openrouterModel).warm(system: "")
         }
     }
 
@@ -1819,7 +2068,7 @@ extension ContentView {
 
 // MARK: - OpenRouter model picker sheet
 
-/// A searchable model list on dark Liquid Glass. It sets one model id and closes.
+/// A searchable model list on sunlit frosted glass. It sets one model id and closes.
 struct OpenRouterModelPickerSheet: View {
     let title: String
     let models: [OpenRouterModelInfo]
@@ -1834,11 +2083,10 @@ struct OpenRouterModelPickerSheet: View {
     @State private var showCustom = false
     @State private var customID = ""
 
-    private let bgPage = Color(red: 0.035, green: 0.047, blue: 0.071)
-    private let textPrimary = Color(red: 0.973, green: 0.980, blue: 0.988)
-    private let textMuted = Color(red: 0.580, green: 0.639, blue: 0.722)
-    private let accentBlue = Color(red: 0.231, green: 0.510, blue: 0.965)
-    private let accentGreen = Color(red: 0.063, green: 0.725, blue: 0.506)
+    private let textPrimary = DivePalette.ink
+    private let textMuted = DivePalette.detail
+    private let accentBlue = DivePalette.skyBlue
+    private let accentGreen = DivePalette.sea
 
     private var filtered: [OpenRouterModelInfo] {
         OpenRouterCatalog.filter(models, query: query, visionOnly: visionOnly)
@@ -1850,7 +2098,7 @@ struct OpenRouterModelPickerSheet: View {
     var body: some View {
         NavigationStack {
             ZStack {
-                bgPage.opacity(0.55).ignoresSafeArea()
+                DiveSky(calm: true)
                 VStack(spacing: 10) {
                     searchBar
                     Picker("", selection: $visionOnly) {
@@ -1896,6 +2144,7 @@ struct OpenRouterModelPickerSheet: View {
                 .padding(.horizontal, 16)
                 .padding(.top, 8)
             }
+            .foregroundStyle(textPrimary)
             .navigationTitle(title)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -1906,8 +2155,8 @@ struct OpenRouterModelPickerSheet: View {
         }
         .presentationDetents([.large])
         .presentationDragIndicator(.visible)
-        .presentationBackground(.ultraThinMaterial)
-        .preferredColorScheme(.dark)
+        .preferredColorScheme(.light)
+        .tint(accentBlue)
     }
 
     private var searchBar: some View {
@@ -1926,7 +2175,7 @@ struct OpenRouterModelPickerSheet: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 11)
-        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 14))
+        .diveCard(radius: 16)
     }
 
     private func header(_ text: String, systemImage: String) -> some View {
@@ -1942,7 +2191,7 @@ struct OpenRouterModelPickerSheet: View {
             .padding(.horizontal, 14)
             .padding(.vertical, 11)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 14))
+            .diveCard(radius: 16)
     }
 
     private func choose(_ id: String) {
@@ -2018,14 +2267,14 @@ struct OpenRouterModelPickerSheet: View {
                         .font(.system(size: 13, design: .monospaced))
                         .foregroundStyle(textPrimary)
                         .padding(.horizontal, 12).padding(.vertical, 10)
-                        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 12))
+                        .diveCard(radius: 14)
                     Button(t("common.use")) {
                         let id = customID.trimmingCharacters(in: .whitespacesAndNewlines)
                         if !id.isEmpty { choose(id) }
                     }
                     .font(.caption.weight(.bold))
                     .padding(.horizontal, 14).padding(.vertical, 10)
-                    .background(accentBlue, in: RoundedRectangle(cornerRadius: 10))
+                    .background(DivePalette.primaryGradient, in: RoundedRectangle(cornerRadius: 12))
                     .foregroundStyle(.white)
                     .disabled(customID.trimmingCharacters(in: .whitespaces).isEmpty)
                 }
@@ -2044,11 +2293,10 @@ struct KeyboardLayoutPickerSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var query = ""
 
-    private let bgPage = Color(red: 0.035, green: 0.047, blue: 0.071)
-    private let textPrimary = Color(red: 0.973, green: 0.980, blue: 0.988)
-    private let textMuted = Color(red: 0.580, green: 0.639, blue: 0.722)
-    private let accentBlue = Color(red: 0.231, green: 0.510, blue: 0.965)
-    private let accentGreen = Color(red: 0.063, green: 0.725, blue: 0.506)
+    private let textPrimary = DivePalette.ink
+    private let textMuted = DivePalette.detail
+    private let accentBlue = DivePalette.skyBlue
+    private let accentGreen = DivePalette.sea
 
     private static let quickIDs = [
         TypingLayout.defaultID,
@@ -2079,7 +2327,7 @@ struct KeyboardLayoutPickerSheet: View {
     var body: some View {
         NavigationStack {
             ZStack {
-                bgPage.opacity(0.55).ignoresSafeArea()
+                DiveSky(calm: true)
                 VStack(spacing: 10) {
                     HStack(spacing: 8) {
                         Image(systemName: "magnifyingglass").foregroundStyle(textMuted)
@@ -2096,7 +2344,7 @@ struct KeyboardLayoutPickerSheet: View {
                     }
                     .padding(.horizontal, 14)
                     .padding(.vertical, 11)
-                    .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 14))
+                    .diveCard(radius: 16)
 
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 8) {
@@ -2122,6 +2370,7 @@ struct KeyboardLayoutPickerSheet: View {
                 .padding(.horizontal, 16)
                 .padding(.top, 8)
             }
+            .foregroundStyle(textPrimary)
             .navigationTitle(t("keyboard.title"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -2132,8 +2381,8 @@ struct KeyboardLayoutPickerSheet: View {
         }
         .presentationDetents([.large])
         .presentationDragIndicator(.visible)
-        .presentationBackground(.ultraThinMaterial)
-        .preferredColorScheme(.dark)
+        .preferredColorScheme(.light)
+        .tint(accentBlue)
     }
 
     private func layoutRow(_ layout: TypingLayout) -> some View {
@@ -2160,7 +2409,7 @@ struct KeyboardLayoutPickerSheet: View {
             .padding(.horizontal, 14)
             .padding(.vertical, 11)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 14))
+            .diveCard(radius: 16)
         }
         .buttonStyle(.plain)
     }

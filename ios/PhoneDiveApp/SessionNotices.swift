@@ -248,7 +248,7 @@ final class NoticeDesk: NSObject, UNUserNotificationCenterDelegate {
 
     /// Shows an actionable Allow / Don't Allow banner when the app is not in front.
     @discardableResult
-    func showConfirm(id: UUID, question: String, autoProceedSeconds: Int = 0) async -> Bool {
+    func showConfirm(id: UUID, question: String) async -> Bool {
         guard UIApplication.shared.applicationState != .active,
               UIApplication.shared.isProtectedDataAvailable,
               await canDisplayBanner() else {
@@ -256,9 +256,6 @@ final class NoticeDesk: NSObject, UNUserNotificationCenterDelegate {
         }
         let content = UNMutableNotificationContent()
         content.title = L10n.t("notif.title.confirm", lang: appLanguage)
-        if autoProceedSeconds > 0 {
-            content.subtitle = L10n.f("confirm.auto_proceed_hint", lang: appLanguage, autoProceedSeconds)
-        }
         content.body = question
         content.categoryIdentifier = Self.consentCategory
         content.threadIdentifier = Self.threadIdentifier

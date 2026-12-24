@@ -151,6 +151,9 @@ struct ReplyInboxSheet: View {
                     }
                 }
             }
+            .scrollContentBackground(.hidden)
+            .background { DiveSky(calm: true) }
+            .foregroundStyle(DivePalette.ink)
             .overlay {
                 if store.items.isEmpty {
                     ContentUnavailableView(
@@ -177,7 +180,8 @@ struct ReplyInboxSheet: View {
             .confirmationDialog(t("inbox.clear_confirm"), isPresented: $confirmClear, titleVisibility: .visible) {
                 Button(t("inbox.clear_all"), role: .destructive) { store.clear() }
             }
-            .preferredColorScheme(.dark)
+            .preferredColorScheme(.light)
+            .tint(DivePalette.skyBlue)
         }
     }
 }

@@ -6,6 +6,8 @@ options:
 settings:
   base:
     SWIFT_VERSION: "6.0"
+    CURRENT_PROJECT_VERSION: 5
+    MARKETING_VERSION: "1.0.1"
     IPHONEOS_DEPLOYMENT_TARGET: "27.0"
     "EXCLUDED_ARCHS[sdk=iphonesimulator*]": x86_64
 packages:
@@ -86,6 +88,7 @@ targets:
         CODE_SIGN_STYLE: Automatic
         TARGETED_DEVICE_FAMILY: "1"
         APPLICATION_EXTENSION_API_ONLY: YES
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) PHONE_WIDGET"
         SKIP_INSTALL: YES
   PhoneDive:
     type: application

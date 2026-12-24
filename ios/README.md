@@ -1,10 +1,16 @@
 # PhoneDive for iOS 27
 
-**Standalone on-device iPhone voice & screen operator** — full capability parity with PhoneDive Android, powered by an embedded loopback packet tunnel + Rust `idevice` runtime, Apple Vision OCR + Set-of-Marks (`#N`), Dynamic Island / Live Activity, Control Center & Action Button `AppIntents`, and 7 AI providers with automatic backup failover and zero lock-in.
+**Standalone on-device iPhone voice & screen operator** — full capability parity with PhoneDive Android, powered by an embedded loopback packet tunnel + Rust `idevice` runtime, Apple Vision OCR + Set-of-Marks (`#N`), Dynamic Island / Live Activity, Control Center & Action Button `AppIntents`, and eight AI options with optional backup failover.
+
+## Internal beta
+
+On iOS 27 or later, use your team invitation in TestFlight. Join trusted Wi-Fi and follow Pair this iPhone, then run the local tap test before signing in. Choose Type Only to skip microphone permission. Try Calculator, verify 56 and then 60, and tap Stop.
+
+For maintainers, run `BUILD_NUMBER=3 tools/ios-beta.sh` from the repository root after configuring signing. Use a new build number each time. The script exports an internal-only IPA under `ios/DerivedData/Internal/export`, with developer keys removed. Upload is a separate step. See the [device checks](../docs/phone-control-checks.md).
 
 ## Capabilities
 
-- **7-Provider AI Brain + Backup Failover:** Gemini Live (`gemini-live-1` / `gemini-4-live`), OpenAI Realtime (`gpt-realtime`), OpenRouter (100+ vision models with searchable live picker & model backup), ChatGPT Subscription (official SIWC PKCE OAuth → Responses API), DeepSeek (`deepseek-flash` / `deepseek-chat`), Gemini Flash (`gemini-3.8-flash`), and Claude Code Bridge (`bridge/claude-bridge.mjs`), plus automatic cross-provider failover.
+- **Eight AI options:** Skydive (eligible accounts only), Gemini Live (`gemini-live-1` / `gemini-4-live`), OpenAI Realtime (`gpt-realtime`), OpenRouter (100+ vision models with searchable live picker & model backup), ChatGPT Subscription (official SIWC PKCE OAuth → Responses API), DeepSeek (`deepseek-flash` / `deepseek-chat`), Gemini Flash (`gemini-3.8-flash`), and Claude Code Bridge (`bridge/claude-bridge.mjs`), plus automatic cross-provider failover.
 - **0-LLM Instant Voice Commands:** Say *"stop"*, *"wait / hold on"*, *"continue"*, *"be quiet"*, *"talk to me"*, *"close this app"*, or *"what are you doing?"* for instant 0ms local execution without calling an AI model.
 - **Universal Voice & Localized UI:** English default UI with instant in-app Arabic (`العربية`) + RTL switching; universal audio input & AI reply language picker (English, Auto-detect, 16+ global presets, and custom BCP-47 codes).
 - **On-Device Vision & HID Control:** Embedded `NEPacketTunnelProvider` loopback tunnel (`PhoneDiveTunnel`) + on-device screen capture with visual settle detection + full HID gestures (`tap`, `double`, `long`, `drag`, `swipe`, `scroll`, `type` with ASCII HID + Unicode paste, `key`, `home`, `back` edge-swipe, `recents`, `spotlight`, `notifications`, `quicksettings`).

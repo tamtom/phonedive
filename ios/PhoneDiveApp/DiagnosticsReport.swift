@@ -6,7 +6,7 @@ import Foundation
 /// and timing milestones — never credentials, pairing secrets, screen contents, or user text.
 struct DiagnosticFault: Equatable, Sendable {
     enum Fix: Equatable, Sendable {
-        case retry, pair, prepareDDI, openSettings, none
+        case retry, pair, prepareDDI, openSettings, switchAssistant, typeOnly, checkControls, none
     }
 
     let code: Int
@@ -123,7 +123,7 @@ struct DiagnosticFault: Equatable, Sendable {
         fix: .prepareDDI
     )
 
-    // MARK: 50–59 Session
+    // MARK: 50–59 Session setup
     static let busyController = DiagnosticFault(
         code: 50,
         titleKey: "fault.pd50.title",
@@ -131,6 +131,78 @@ struct DiagnosticFault: Equatable, Sendable {
         stepsKey: "fault.pd50.steps",
         fix: .retry
     )
+
+    // MARK: 60–65 Live & Planner Session Faults
+    static let sessionAccount = DiagnosticFault(
+        code: 60,
+        titleKey: "fault.pd60.title",
+        messageKey: "fault.pd60.msg",
+        stepsKey: "fault.pd60.steps",
+        fix: .switchAssistant
+    )
+    static let sessionSharing = DiagnosticFault(
+        code: 61,
+        titleKey: "fault.pd61.title",
+        messageKey: "fault.pd61.msg",
+        stepsKey: "fault.pd61.steps",
+        fix: .retry
+    )
+    static let sessionMicrophone = DiagnosticFault(
+        code: 62,
+        titleKey: "fault.pd62.title",
+        messageKey: "fault.pd62.msg",
+        stepsKey: "fault.pd62.steps",
+        fix: .typeOnly
+    )
+    static let sessionControls = DiagnosticFault(
+        code: 63,
+        titleKey: "fault.pd63.title",
+        messageKey: "fault.pd63.msg",
+        stepsKey: "fault.pd63.steps",
+        fix: .checkControls
+    )
+    static let sessionService = DiagnosticFault(
+        code: 64,
+        titleKey: "fault.pd64.title",
+        messageKey: "fault.pd64.msg",
+        stepsKey: "fault.pd64.steps",
+        fix: .retry
+    )
+    static let sessionUsageLimit = DiagnosticFault(
+        code: 65,
+        titleKey: "fault.pd65.title",
+        messageKey: "fault.pd65.msg",
+        stepsKey: "fault.pd65.steps",
+        fix: .switchAssistant
+    )
+
+    /// Only transient connection faults may auto-retry; denied permissions, unconfirmed taps, and account refusals never auto-retry.
+    var isTransient: Bool {
+        code == 21 || code == 31 || code == 50 || code == 64
+    }
+
+    static func classifySession(provider: String, message: String) -> DiagnosticFault {
+        let lower = message.lowercased()
+        if lower.contains("usage limit") || lower.contains("rate limit") || lower.contains("429") ||
+            lower.contains("quota") || lower.contains("credit") || lower.contains("402") {
+            return sessionUsageLimit.traced(provider)
+        }
+        if lower.contains("microphone") || lower.contains("record permission") || lower.contains("no microphone") {
+            return sessionMicrophone.traced(provider)
+        }
+        if lower.contains("screen sharing") || lower.contains("share entire screen") || lower.contains("locked") {
+            return sessionSharing.traced(provider)
+        }
+        if lower.contains("control") || lower.contains("pair") || lower.contains("tunnel") || lower.contains("home") {
+            return sessionControls.traced(provider)
+        }
+        if lower.contains("401") || lower.contains("403") || lower.contains("api key") ||
+            lower.contains("sign in") || lower.contains("account") || lower.contains("declined") ||
+            lower.contains("skydive access") || lower.contains("unauthorized") {
+            return sessionAccount.traced(provider)
+        }
+        return sessionService.traced(provider)
+    }
 }
 
 enum DiagnosticsReport {
@@ -171,20 +243,23 @@ enum DiagnosticsReport {
         lines.append(head)
         lines.append("Device: \(deviceLine)")
         lines.append("Network: \(network.rawValue)")
-        lines.append("Route: \(routeMode)")
+        lines.append(routeMode.hasPrefix("PhoneDive Tunnel") ? "Route: PhoneDive Tunnel" : "Route: Shared VPN")
         lines.append("Developer Mode: \(devMode.map { $0 ? "on" : "off" } ?? "unknown")")
         if let port {
             lines.append("Port: \(port == LoopbackPortFinder.usual ? "49152 (default)" : "\(port) (moved)")")
         }
-        if !transport.isEmpty {
-            lines.append("Transport: \(transport)")
+        let known = Set(["pair-start", "pair-complete", "pair-err", "connect-start", "tunnel-start",
+                         "tunnel-up", "tunnel-err", "devmode-off", "ddi-missing", "proxy-intercept",
+                         "loopback-fallback", "connected-bonjour", "bonjour-err", "retry-err"])
+        let events = steps.suffix(24).filter { line in
+            let fields = line.split(separator: " ", omittingEmptySubsequences: false)
+            guard fields.count == 2, known.contains(String(fields[1])), fields[0].last == "s",
+                  let time = Double(fields[0].dropLast()), (0...10000).contains(time) else { return false }
+            return fields[0].count <= 9
         }
-        if let trace = fault?.trace, !trace.isEmpty {
-            lines.append("Cause: \(trace)")
-        }
-        if !steps.isEmpty {
+        if !events.isEmpty {
             lines.append("Timeline:")
-            lines.append(contentsOf: steps.suffix(24).map { "  \($0)" })
+            lines.append(contentsOf: events)
         }
         return lines.joined(separator: "\n")
     }

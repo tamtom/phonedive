@@ -5,6 +5,75 @@ import XCTest
 
 final class SkydiveProtocolTests: XCTestCase {
 
+    func testGestureReplay() throws {
+        let drag = ["type": "computer.drag", "button": "left"]
+        let release = ["type": "computer.release"]
+        let scroll: [String: Any] = ["type": "computer.scroll", "dy": -20]
+        func move(_ y: Double) -> [String: Any] { ["type": "computer.move", "x": 360, "y": y] }
+        func replay(_ steps: [[String: Any]], _ elapsed: Double = 0) throws -> SkydiveAction {
+            var cursor = SkydiveCursor(width: 720, height: 1280)
+            for step in steps.dropLast() { _ = try cursor.decode(step, now: 1) }
+            guard case let .action(action) = try cursor.decode(steps.last!, now: 1 + elapsed) else {
+                throw SkydiveCursor.Invalid.order
+            }
+            return action
+        }
+        func check(_ steps: [[String: Any]], _ start: Double, _ end: Double, _ dt: Double = 0) throws {
+            guard case let .drag(a, b, _) = try replay(steps, dt) else { return XCTFail("Expected a stroke") }
+            XCTAssertEqual(a.y, start, accuracy: 0.001)
+            XCTAssertEqual(b.y, end, accuracy: 0.001)
+        }
+        try check([scroll], 0.85, 0.15)
+        try check([move(512), scroll], 0.53, 0.12)
+        try check([move(512), scroll], 0.85, 0.15, 2.1)
+        try check([move(256), ["type": "computer.scroll", "dx": -20]], 0.2, 0.2)
+        try check([move(640), ["type": "computer.scroll", "dy": 120]], 0.453125, 0.546875)
+        let path = [move(915.2), drag, move(293.12), release]
+        try check(path, 0.84, 0.12, 0.05)
+        try check(path, 0.715, 0.229, 0.5)
+        let p = CGPoint(x: 0.5, y: 0.25)
+        XCTAssertEqual(try replay([move(320), drag, release], 1.6), .hold(p, 1.6))
+        XCTAssertEqual(try replay([["type": "computer.hold", "x": 360, "y": 320], release], 1), .hold(p, 1))
+        XCTAssertThrowsError(try replay([move(320), drag, release], 7))
+        XCTAssertThrowsError(try replay([["type": "computer.click", "x": 720, "y": 300]]))
+
+        // Short, diagonal, and bottom-edge drags stay precise and never collapse to zero length.
+        try check([move(768), drag, move(512), release], 0.6, 0.4, 0.05)
+        try check([["type": "computer.move", "x": 288, "y": 915.2], drag, ["type": "computer.move", "x": 432, "y": 293.12], release], 0.715, 0.229, 0.05)
+        try check([move(1254.4), drag, move(1203.2), release], 0.955, 0.94, 0.1)
+        let horizEdge = try replay([["type": "computer.move", "x": 216, "y": 1254.4], drag, ["type": "computer.move", "x": 504, "y": 1254.4], release], 0.1)
+        XCTAssertTrue(horizEdge.phoneGesture?.valid == true)
+        if case let .drag(a, b, _) = horizEdge {
+            XCTAssertEqual(a.y, 0.955, accuracy: 0.001)
+            XCTAssertEqual(b.y, 0.955, accuracy: 0.001)
+        } else { XCTFail("Expected horizontal edge drag") }
+
+        // A hold discarded by a view reset must never turn into a tap on a later release.
+        var split = SkydiveCursor(width: 720, height: 1280)
+        _ = try split.decode(move(320), now: 1)
+        _ = try split.decode(drag, now: 1.05)
+        XCTAssertTrue(split.holding)
+        split = split.idle
+        XCTAssertFalse(split.holding)
+        XCTAssertThrowsError(try split.decode(release, now: 2.0))
+    }
+
+    func testStableForegroundAndScrollGuard() {
+        var gate = StableForeground()
+        XCTAssertFalse(gate.sample(1, at: 1))
+        XCTAssertFalse(gate.sample(1, at: 1.2))
+        XCTAssertFalse(gate.sample(2, at: 1.3))
+        XCTAssertFalse(gate.sample(2, at: 1.5))
+        XCTAssertTrue(gate.sample(2, at: 1.6))
+        XCTAssertFalse(gate.sample(2, at: 2))
+        XCTAssertFalse(gate.sample(0, at: 2.2))
+        let a: [String: Any] = ["type": "computer.scroll", "dy": 4]
+        XCTAssertTrue(ScrollSequence.continues(a, a))
+        XCTAssertFalse(ScrollSequence.continues(a, nil))
+        XCTAssertFalse(ScrollSequence.continues(a, ["type": "computer.scroll", "dy": -2]))
+        XCTAssertFalse(ScrollSequence.continues(a, ["type": "computer.click", "dy": 4]))
+    }
+
     func testClickMoveAndBounds() throws {
         var cursor = SkydiveCursor(width: 720, height: 1280)
         let cmd = try cursor.decode(["type": "computer.click", "x": 360, "y": 640], now: 1.0)

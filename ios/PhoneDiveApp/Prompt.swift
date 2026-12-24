@@ -122,7 +122,6 @@ enum Prompt {
 /// Risk gate matching Android `Safety` — intercepts irreversible actions (send, pay, buy, delete, uninstall, post, call).
 /// Reversible app installs/downloads (`install`, `get`, `download`) proceed smoothly with zero confirmation friction.
 enum SafetyGuard {
-    static let autoProceedSeconds: TimeInterval = 6
 
     private static let riskyKeywords: [String] = [
         "send", "pay", "buy", "purchase", "checkout", "check out", "place order", "confirm payment",
@@ -156,18 +155,6 @@ enum SafetyGuard {
     static func requiresManualApproval(_ text: String) -> Bool {
         let n = Words.norm(text)
         return manualKeywords.contains { n.contains(Words.norm($0)) }
-    }
-
-    /// Groups related multi-step risky buttons (e.g. WhatsApp "Delete" -> "Delete for Everyone" -> "Confirm Delete")
-    /// under one approval category so the user only confirms ONCE per 25-second window instead of 3 times in a row!
-    static func category(for risk: String) -> String {
-        let n = Words.norm(risk)
-        if ["delete", "remove", "erase", "uninstall", "حذف", "احذف", "امسح", "مسح"].contains(where: { n.contains($0) }) { return "delete" }
-        if ["send", "ارسال", "ارسل", "ابعث", "ابعت"].contains(where: { n.contains($0) }) { return "send" }
-        if ["pay", "buy", "purchase", "checkout", "order", "transfer", "wire", "دفع", "ادفع", "شراء", "اشتري", "تحويل", "تأكيد الطلب"].contains(where: { n.contains($0) }) { return "pay" }
-        if ["post", "publish", "tweet", "share", "نشر", "انشر"].contains(where: { n.contains($0) }) { return "post" }
-        if ["call", "dial", "اتصال", "اتصل"].contains(where: { n.contains($0) }) { return "call" }
-        return n
     }
 
     static func risk(for cmd: Cmd, observation: ScreenObservation?) -> String? {

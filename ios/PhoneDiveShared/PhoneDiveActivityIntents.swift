@@ -22,18 +22,24 @@ public enum PhoneDiveActivityActions {
 }
 
 /// Control Center & Lock Screen 1-tap button that opens PhoneDive and starts listening immediately.
-public struct StartPhoneDiveControlIntent: AppIntent {
+public struct StartPhoneDiveControlIntent: AudioRecordingIntent, AudioPlaybackIntent, LiveActivityIntent {
     public static let title = LocalizedStringResource("intent.start.title", defaultValue: "Start PhoneDive")
     public static let description = IntentDescription(
         LocalizedStringResource("intent.control.description", defaultValue: "Open PhoneDive and start voice control.")
     )
-    public static let openAppWhenRun = true
+    public static var supportedModes: IntentModes { [.background, .foreground(.dynamic)] }
+    public static var allowedExecutionTargets: IntentExecutionTargets { .main }
+    public static let authenticationPolicy: IntentAuthenticationPolicy = .requiresAuthentication
 
     public init() {}
 
     @MainActor
     public func perform() async throws -> some IntentResult {
+        #if !PHONE_WIDGET
+        if await PhoneDiveAgent.shared.toggleFromCurrentApp() { return .result() }
+        if systemContext.currentMode.canContinueInForeground { try await continueInForeground(alwaysConfirm: false) }
         PhoneDiveActivityActions.dispatch("start")
+        #endif
         return .result()
     }
 }

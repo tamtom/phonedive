@@ -79,8 +79,6 @@ final class GeminiLiveClient: LiveSessionClient {
     private var confirmShownAt = Date.distantPast
     private var confirmHeardStart = false
     private var confirmContinuation: CheckedContinuation<Bool, Never>?
-    private var approvedRisk: String?
-    private var approvedUntil = Date.distantPast
     private var cancelledToolCallIDs: Set<String> = []
     private var activeToolCallID: String?
 
@@ -100,6 +98,7 @@ final class GeminiLiveClient: LiveSessionClient {
     }
 
     func setMicActive(_ active: Bool) {
+        if active && prefs.micMode == .type { return }
         guard micStreaming != active else { return }
         micStreaming = active
         lastActivityAt = Date()
@@ -1170,8 +1169,6 @@ final class GeminiLiveClient: LiveSessionClient {
     }
 
     private func requestConfirmation(risk: String) async -> Bool {
-        let riskCategory = SafetyGuard.category(for: risk)
-        if riskCategory == approvedRisk && Date() < approvedUntil { return true }
         let promptLang = (Words.hasArabic(userTurn) || VoiceLanguages.iso639Code(for: prefs.languageMode) == "ar") ? "ar" : prefs.appLanguage.rawValue
         let question = risk.hasPrefix("!")
             ? Prompt.confirmQuestion(lang: promptLang, what: String(risk.dropFirst()))
@@ -1179,7 +1176,7 @@ final class GeminiLiveClient: LiveSessionClient {
         awaitingConfirm = true
         confirmHeardStart = false
         confirmShownAt = Date()
-        if !micStreaming { setMicActive(true) }
+        if !micStreaming && prefs.micMode != .type { setMicActive(true) }
 
         let approved: Bool
         if let handler = onConfirmRequest {
@@ -1189,10 +1186,6 @@ final class GeminiLiveClient: LiveSessionClient {
         }
         awaitingConfirm = false
         lastActivityAt = Date()
-        if approved {
-            approvedRisk = riskCategory
-            approvedUntil = Date().addingTimeInterval(25)
-        }
         return approved
     }
 

@@ -20,6 +20,35 @@ public struct OpenRouterModelInfo: Codable, Identifiable, Hashable, Sendable {
     public var isFree: Bool { (pricingPromptPerMillion ?? 1) <= 0 }
 }
 
+/// Three simple speed-vs-accuracy presets for OpenRouter (matching Mobile Dive's 3-stop selector).
+public enum OpenRouterPreset: String, CaseIterable, Identifiable, Sendable {
+    case fastest
+    case balanced
+    case careful
+
+    public var id: String { rawValue }
+
+    public var modelID: String {
+        switch self {
+        case .fastest: "deepseek/deepseek-v4.1-flash-1214"
+        case .balanced: "google/gemini-2.5-flash"
+        case .careful: "anthropic/claude-sonnet-4"
+        }
+    }
+
+    public var backupModelID: String {
+        switch self {
+        case .fastest: "google/gemini-2.5-flash"
+        case .balanced: "openai/gpt-4o-mini"
+        case .careful: "google/gemini-2.5-flash"
+        }
+    }
+
+    public static func matching(modelID: String) -> OpenRouterPreset? {
+        allCases.first { $0.modelID == modelID }
+    }
+}
+
 /// The offline presets and the pure helpers for the OpenRouter model catalog.
 /// The network call lives in `Planners.swift`, so this file stays testable with `swift test`.
 public enum OpenRouterCatalog {

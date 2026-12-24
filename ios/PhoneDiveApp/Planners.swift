@@ -57,31 +57,82 @@ private enum PlannerHTTP {
         guard let hedgeAfter else {
             return try await http.bytes(for: sent)
         }
-        return try await withThrowingTaskGroup(of: (URLSession.AsyncBytes, URLResponse).self) { group in
-            group.addTask { try await http.bytes(for: sent) }
+        return try await withThrowingTaskGroup(of: Result<(URLSession.AsyncBytes, URLResponse), Error>.self) { group in
             group.addTask {
-                try await Task.sleep(for: hedgeAfter)
-                return try await http.bytes(for: sent)
+                do { return .success(try await http.bytes(for: sent)) }
+                catch { return .failure(error) }
+            }
+            group.addTask {
+                do {
+                    try await Task.sleep(for: hedgeAfter)
+                    return .success(try await http.bytes(for: sent))
+                } catch {
+                    return .failure(error)
+                }
             }
             defer { group.cancelAll() }
-            return try await group.next()!
+            var fallback: (URLSession.AsyncBytes, URLResponse)?
+            var lastError: Error?
+            while let result = try await group.next() {
+                switch result {
+                case .success(let pair):
+                    let code = (pair.1 as? HTTPURLResponse)?.statusCode ?? 200
+                    // Return immediately on 2xx or non-retryable 4xx (except 429); wait for hedge on 429/5xx.
+                    if (200...299).contains(code) || ((400...499).contains(code) && code != 429) {
+                        return pair
+                    }
+                    fallback = pair
+                case .failure(let error):
+                    if error is CancellationError { throw error }
+                    lastError = error
+                }
+            }
+            if let fallback { return fallback }
+            throw lastError ?? URLError(.unknown)
         }
     }
 }
 
-/// Tracks cumulative OpenRouter spend (`usage.cost` in USD) for the current app run.
+/// Tracks OpenRouter session requests, average step latency, cumulative spend (`usage.cost`), and remaining credit.
 final class OpenRouterSpendTracker: @unchecked Sendable {
     static let shared = OpenRouterSpendTracker()
     private let lock = NSLock()
     private var totalUSD: Double = 0
+    private var stepCount: Int = 0
+    private var totalDuration: Double = 0
+    private var creditUSD: Double?
 
     func add(_ usd: Double) {
         guard usd.isFinite, usd > 0 else { return }
         lock.withLock { totalUSD += usd }
     }
 
+    func recordStep(seconds: Double) {
+        guard seconds.isFinite, seconds >= 0 else { return }
+        lock.withLock {
+            stepCount += 1
+            totalDuration += seconds
+        }
+    }
+
+    func setCredit(_ usd: Double?) {
+        lock.withLock { creditUSD = usd }
+    }
+
     var total: Double { lock.withLock { totalUSD } }
-    func reset() { lock.withLock { totalUSD = 0 } }
+    var requests: Int { lock.withLock { stepCount } }
+    var avgStepSeconds: Double? {
+        lock.withLock { stepCount > 0 ? totalDuration / Double(stepCount) : nil }
+    }
+    var remainingCredit: Double? { lock.withLock { creditUSD } }
+
+    func reset() {
+        lock.withLock {
+            totalUSD = 0
+            stepCount = 0
+            totalDuration = 0
+        }
+    }
 }
 
 private func readErrorDetail(from bytes: URLSession.AsyncBytes, limit: Int = 300) async -> String {
@@ -228,6 +279,21 @@ struct DeepSeekPlanner: Planner {
             if turn.thinking && !emitted.emitted {
                 try await streamOnce(turn: turn, includeImage: false, enableThinking: false, onText: tracking)
             }
+        }
+    }
+
+    func warm(system: String) async {
+        let trimmed = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let url = URL(string: "https://openrouter.ai/api/v1/key") else { return }
+        var req = URLRequest(url: url, timeoutInterval: 8)
+        req.networkServiceType = .responsiveData
+        req.setValue("Bearer \(trimmed)", forHTTPHeaderField: "Authorization")
+        guard let (data, resp) = try? await PlannerHTTP.session.data(for: req),
+              let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let info = root["data"] as? [String: Any] else { return }
+        if let remaining = info["limit_remaining"] as? Double, remaining.isFinite, remaining >= 0 {
+            OpenRouterSpendTracker.shared.setCredit(remaining)
         }
     }
 
@@ -520,6 +586,21 @@ struct OpenRouterPlanner: Planner {
         }
     }
 
+    func warm(system: String) async {
+        let trimmed = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let url = URL(string: "https://openrouter.ai/api/v1/key") else { return }
+        var req = URLRequest(url: url, timeoutInterval: 8)
+        req.networkServiceType = .responsiveData
+        req.setValue("Bearer \(trimmed)", forHTTPHeaderField: "Authorization")
+        guard let (data, resp) = try? await PlannerHTTP.session.data(for: req),
+              let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let info = root["data"] as? [String: Any] else { return }
+        if let remaining = info["limit_remaining"] as? Double, remaining.isFinite, remaining >= 0 {
+            OpenRouterSpendTracker.shared.setCredit(remaining)
+        }
+    }
+
     private func streamOnce(
         turn: PlannerTurn,
         includeImage: Bool,
@@ -562,6 +643,7 @@ struct OpenRouterPlanner: Planner {
         req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
         req.httpBody = try JSONSerialization.data(withJSONObject: body)
 
+        let stepStart = ProcessInfo.processInfo.systemUptime
         let (bytes, resp) = try await PlannerHTTP.hedgedBytes(
             for: req,
             hedgeAfter: turn.thinking ? nil : .milliseconds(2200)
@@ -571,6 +653,7 @@ struct OpenRouterPlanner: Planner {
             let detail = await readErrorDetail(from: bytes)
             throw OpenRouterHTTPError(code: code, detail: detail)
         }
+        defer { OpenRouterSpendTracker.shared.recordStep(seconds: ProcessInfo.processInfo.systemUptime - stepStart) }
         for try await line in bytes.lines {
             try Task.checkCancellation()
             guard line.hasPrefix("data:") else { continue }

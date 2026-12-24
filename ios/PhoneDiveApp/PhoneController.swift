@@ -364,13 +364,13 @@ final class PhoneController {
         return devices.first(where: { $0.reachability == .reachable }) ?? devices.first
     }
 
-    func prepare(useEmbeddedTunnel: Bool = true, peerIP: String = "10.7.0.1") async {
+    func prepare(useEmbeddedTunnel: Bool = true, peerIP: String = "10.7.0.1", loadOnly: Bool = false) async {
         if useEmbeddedTunnel {
             // Without a saved profile, iOS shows the VPN question. The setup explains it first,
             // so do not start the tunnel at launch in that case.
             let saved = (try? await NETunnelProviderManager.loadAllFromPreferences()) ?? []
             tunnelProfileMissing = saved.isEmpty
-            if !tunnelProfileMissing { await ensureTunnelUp() }
+            if !loadOnly && !tunnelProfileMissing { await ensureTunnelUp() }
         }
         guard !initialized else { return }
         do {
@@ -411,7 +411,7 @@ final class PhoneController {
                 : L10n.t("ctrl.paired_ready")
             // Discovery makes iOS show the local network question. During the first setup,
             // wait for the pairing step, which explains the question.
-            if !devices.isEmpty && !tunnelProfileMissing { startDiscovery() }
+            if !loadOnly && !devices.isEmpty && !tunnelProfileMissing { startDiscovery() }
         } catch {
             lastError = error.localizedDescription
             statusMessage = L10n.f("ctrl.setup_failed", error.localizedDescription)
@@ -543,8 +543,13 @@ final class PhoneController {
                 return
             }
             do {
+                let network = await NetworkKind.current()
+                if network == .cellular || network == .offline {
+                    lastFault = .pairWiFi
+                    pairingError = L10n.t("fault.pd11.msg")
+                    return
+                }
                 let authCenter = UNUserNotificationCenter.current()
-                _ = try? await authCenter.requestAuthorization(options: [.alert, .sound])
                 for try await event in client.pair(PairingRequest()) {
                     guard !Task.isCancelled else { return }
                     switch event {
@@ -2391,6 +2396,18 @@ final class PhoneController {
             }
             do {
                 switch gesture {
+                case let .hold(x, y, seconds):
+                    let target = mapped(x, y)
+                    do {
+                        try await session.command(.touch(TouchCommand(contactID: 0, point: target, phase: .began)))
+                        try await Task.sleep(for: .seconds(seconds))
+                        try await session.command(.touch(TouchCommand(contactID: 0, point: target, phase: .ended)))
+                    } catch {
+                        try? await session.command(.releaseAllInput)
+                        throw error
+                    }
+                    self.markScreenMutated()
+                    return true
                 case let .tap(x, y):
                     try await session.command(.tap(mapped(x, y)))
                     self.markScreenMutated()

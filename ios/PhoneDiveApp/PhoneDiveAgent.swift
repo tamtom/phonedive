@@ -1,5 +1,6 @@
 @preconcurrency import ActivityKit
 import Foundation
+import AVFoundation
 import Observation
 import OSLog
 import PhoneProbeCore
@@ -10,6 +11,14 @@ import UIKit
 @MainActor
 @Observable
 final class PhoneDiveAgent {
+    static let shared = PhoneDiveAgent()
+    var checkedDevice: String? {
+        get { UserDefaults.standard.string(forKey: "verifiedControlDevice") }
+        set { UserDefaults.standard.set(newValue, forKey: "verifiedControlDevice") }
+    }
+    private var startingInPlace = false
+    private var controlApproved = false
+
     nonisolated static let osLog = Logger(subsystem: Bundle.main.bundleIdentifier ?? "app.phonedive", category: "agent")
     var prefs: PhoneDivePrefs
     let controller = PhoneController()
@@ -187,6 +196,7 @@ final class PhoneDiveAgent {
         if debugBridge == nil { debugBridge = DebugBridge(agent: self) }
         #endif
         controller.installOpenPromptHandler()
+        guard !startingInPlace && !sessionActive && UIApplication.shared.applicationState != .background else { return }
         // Clear any orphaned Live Activities left over from an earlier termination.
         let box = liveActivityBox
         await box.clearAll()
@@ -217,26 +227,35 @@ final class PhoneDiveAgent {
 
     /// True while "Start Diving" connects. The button shows a spinner and ignores more taps.
     private(set) var starting = false
+    private var sessionGeneration = 0
 
     func startSession(listenNow: Bool = true) async {
-        guard !starting, !sessionActive else { return }
+        guard !starting, !sessionActive, prefs.hasActiveCredentials else { return }
+        let generation = sessionGeneration
         starting = true
         defer { starting = false }
         errorBanner = nil
-        if !controller.isReady {
+        if !controller.isReady && !startingInPlace {
             setPhase(.thinking, status: loc("status.connecting_iphone"))
             let connected = await controller.connect()
             if !connected {
                 appendLog("control not connected yet: \(controller.lastError ?? "unpaired")")
             }
         }
-        guard controller.isReady else {
+        guard generation == sessionGeneration, !Task.isCancelled else { return }
+        guard controller.isReady || startingInPlace else {
+            checkedDevice = nil
+            errorBanner = controller.lastError ?? loc("status.ready_no_control")
             setPhase(.error, status: loc("status.ready_no_control"))
             return
         }
         if prefs.shareDisplay && prefs.provider != .skydive {
             let started = await controller.beginDisplaySharing { [weak self] in
                 Task { @MainActor in await self?.stopSession() }
+            }
+            guard generation == sessionGeneration, !Task.isCancelled else {
+                controller.endDisplaySharing()
+                return
             }
             guard started else {
                 setPhase(.idle, status: loc("adv.share_failed"))
@@ -245,17 +264,20 @@ final class PhoneDiveAgent {
         }
         sessionActive = true
         noticeDesk.registerCategories(lang: prefs.appLanguage.rawValue)
-        await SessionNotices.requestIfNeeded()
+        if !startingInPlace && UserDefaults.standard.bool(forKey: "finishedPractice") {
+            await SessionNotices.requestIfNeeded()
+            guard generation == sessionGeneration, sessionActive else { return }
+        }
         // PhoneDive opens other apps, so it is often in the background during a task.
         // Without this, iOS suspends it after about 30 s and the task stops on "Acting…".
-        BackgroundKeepAlive.shared.acquire("session")
+        if !startingInPlace { BackgroundKeepAlive.shared.acquire("session") }
         setPhase(.idle, status: controller.isReady ? loc("status.ready") : loc("status.ready_no_control"))
-        startLiveActivity()
+        if !startingInPlace { startLiveActivity() }
 
         if prefs.provider.isLive {
             if prefs.provider == .skydive {
                 // Pre-warm audio output engine while PhoneDive is still in the foreground (iOS 27 ScreenCaptureKit fix).
-                skydiveSpeaker.prepare()
+                if !startingInPlace { skydiveSpeaker.prepare() }
             }
             setupLiveClient()
             liveClient?.start()
@@ -273,6 +295,33 @@ final class PhoneDiveAgent {
     }
 
     /// Action Button / Siri toggle: starts a session if idle, or cleanly stops an active session.
+    func toggleFromCurrentApp() async -> Bool {
+        if sessionActive {
+            await stopSession()
+            return true
+        }
+        guard !starting, UIApplication.shared.applicationState == .background,
+              UIApplication.shared.isProtectedDataAvailable,
+              prefs.provider == .skydive, prefs.skydiveSignedIn, checkedDevice != nil,
+              prefs.micMode == .type || AVAudioApplication.shared.recordPermission == .granted else { return false }
+        await controller.prepare(useEmbeddedTunnel: prefs.useEmbeddedTunnel, peerIP: prefs.vpnPeerIP, loadOnly: true)
+        guard !controller.tunnelProfileMissing, controller.reachableDevice?.id.rawValue == checkedDevice,
+              !sessionActive, !starting else { return false }
+        startingInPlace = true
+        await startSession(listenNow: prefs.micMode != .type)
+        guard sessionActive else {
+            startingInPlace = false
+            controlApproved = false
+            return false
+        }
+        let limit = ContinuousClock.now.advanced(by: .seconds(60))
+        while sessionActive && !controlApproved && !Task.isCancelled && ContinuousClock.now < limit {
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+        if !controlApproved && sessionActive { await stopSession() }
+        return true
+    }
+
     func toggleSessionFromIntent() async {
         if sessionActive || starting {
             await stopSession()
@@ -282,6 +331,7 @@ final class PhoneDiveAgent {
     }
 
     func stopSession() async {
+        sessionGeneration &+= 1
         sessionActive = false
         echoFilter.clear()
         controller.endDisplaySharing()
@@ -301,9 +351,11 @@ final class PhoneDiveAgent {
         sessionNotices.finish(nil)
         setPhase(.idle, status: loc("status.stopped"))
         endLiveActivity()
-        if !prefs.keepTunnelWhenStopped {
+        if !prefs.keepTunnelWhenStopped && (!startingInPlace || controlApproved) {
             await controller.stopTunnel()
         }
+        startingInPlace = false
+        controlApproved = false
         appendLog("session stopped (tunnel=\(controller.tunnelText))")
     }
 
@@ -392,6 +444,19 @@ final class PhoneDiveAgent {
         switch prefs.provider {
         case .skydive:
             let sd = SkydiveClient(prefs: prefs, auth: skydiveAuth, controller: controller)
+            sd.inPlace = startingInPlace
+            sd.prepareControl = { [weak self, weak sd] in
+                guard let self, self.sessionActive, self.liveClient === sd else { return false }
+                self.controlApproved = true
+                BackgroundKeepAlive.shared.acquire("session")
+                self.startLiveActivity()
+                self.skydiveSpeaker.prepare()
+                self.controller.warmForSkydive()
+                let ok = await self.controller.connect()
+                guard self.sessionActive, self.liveClient === sd else { return false }
+                self.controller.setNativePNGPaused(true)
+                return ok
+            }
             sd.isSpeakingReply = { [weak self] in
                 self?.skydiveSpeaker.isTalking == true
             }
@@ -464,7 +529,6 @@ final class PhoneDiveAgent {
             return
         }
 
-        // 0b. If waiting on a 6s confirmation countdown (or manual confirm), resolve or steer directly without starting a new task!
         if pendingConfirmQuestion != nil {
             if Words.isStop(text) {
                 resolveConfirm(false)
@@ -1168,16 +1232,13 @@ final class PhoneDiveAgent {
             if SafetyGuard.isReversibleInstall(what) {
                 appendLog("auto-skipped confirmation for reversible install: \(what)")
                 task.log.append("confirm \"\(what)\" -> auto-approved (reversible install)")
-                task.approved = true
                 return (false, false, false, nil)
             }
             let promptLang = arabic ? "ar" : prefs.appLanguage.rawValue
             let question = Prompt.confirmQuestion(lang: promptLang, what: what)
-            let autoProceed = !SafetyGuard.requiresManualApproval(what)
-            switch await askUserConfirmOutcome(question: question, autoProceed: autoProceed) {
+            switch await askUserConfirmOutcome(question: question) {
             case .approved:
                 task.log.append("confirm \"\(what)\" -> approved")
-                task.approved = true
                 await controller.returnToLastTargetAppIfForeground()
                 return (false, false, false, nil)
             case .steered(let reply):
@@ -1213,17 +1274,14 @@ final class PhoneDiveAgent {
             return (false, false, false, nil)
 
         default:
-            // Safety confirmation gate (6s Skydive-style auto-proceed cooldown for irreversible actions).
-            if !task.approved, let risk = SafetyGuard.risk(for: cmd, observation: obs) {
+            if let risk = SafetyGuard.risk(for: cmd, observation: obs) {
                 let promptLang = arabic ? "ar" : prefs.appLanguage.rawValue
                 let question = risk.hasPrefix("!")
                     ? Prompt.confirmQuestion(lang: promptLang, what: String(risk.dropFirst()))
                     : Prompt.riskyTap(lang: promptLang, label: risk)
-                let autoProceed = !SafetyGuard.requiresManualApproval(risk)
-                switch await askUserConfirmOutcome(question: question, autoProceed: autoProceed) {
+                switch await askUserConfirmOutcome(question: question) {
                 case .approved:
                     task.log.append("safety check for \"\(risk)\" -> approved")
-                    task.approved = true
                     await controller.returnToLastTargetAppIfForeground()
                 case .steered(let reply):
                     task.log.append("safety check for \"\(risk)\" -> user replied: \(reply)")
@@ -1434,8 +1492,7 @@ final class PhoneDiveAgent {
     }
 
     func askUserConfirm(question: String, manualOnly: Bool = false) async -> Bool {
-        let autoProceed = !manualOnly && !SafetyGuard.requiresManualApproval(question)
-        switch await askUserConfirmOutcome(question: question, autoProceed: autoProceed, manualTimeout: manualOnly ? 90 : 30) {
+        switch await askUserConfirmOutcome(question: question, manualTimeout: manualOnly ? 90 : 30) {
         case .approved:
             await controller.returnToLastTargetAppIfForeground()
             return true
@@ -1444,19 +1501,14 @@ final class PhoneDiveAgent {
         }
     }
 
-    /// Skydive-style 6-second auto-proceed cooldown for irreversible actions:
-    /// shows a live countdown progress bar on Dynamic Island & in-app, listens hands-free for "Cancel"/"No"/"Stop"
-    /// (or "Yes" to skip wait), and proceeds automatically at 0s unless cancelled.
-    private func askUserConfirmOutcome(question: String, autoProceed: Bool, manualTimeout: Double = 30) async -> ConfirmOutcome {
+    private func askUserConfirmOutcome(question: String, manualTimeout: Double = 30) async -> ConfirmOutcome {
+        guard sessionActive, confirmCont == nil, !Task.isCancelled else { return .declined }
         let lang = uiLang(for: question)
-        let cooldown = autoProceed ? SafetyGuard.autoProceedSeconds : 0
-        let deadline: Date? = autoProceed ? Date().addingTimeInterval(cooldown) : nil
         pendingConfirmQuestion = question
-        pendingConfirmDeadline = deadline
-        pendingConfirmDuration = autoProceed ? cooldown : nil
-
-        let yesLabel = autoProceed ? L10n.t("confirm.proceed_now", lang: lang) : Prompt.yes(lang: lang)
-        let noLabel = autoProceed ? L10n.t("confirm.cancel", lang: lang) : Prompt.no(lang: lang)
+        pendingConfirmDeadline = nil
+        pendingConfirmDuration = nil
+        let yesLabel = Prompt.yes(lang: lang)
+        let noLabel = Prompt.no(lang: lang)
         setPhase(
             .waitingConfirm,
             status: loc("status.confirm"),
@@ -1465,20 +1517,15 @@ final class PhoneDiveAgent {
             immediateIsland: true
         )
 
-        // Keep mic active hands-free during cooldown so user can say "No" / "Cancel" / "Stop" without touching the phone!
         if !prefs.provider.isLive && prefs.micMode != .type {
             transcriber.start(continuous: true, followUpSeconds: nil)
         }
 
         // Speak a crisp offline cue without disturbing the live mic audio session.
-        let cleanQ = question.trimmingCharacters(in: CharacterSet(charactersIn: "?\u{061F} "))
-        let cue = autoProceed
-            ? L10n.f("confirm.cue_countdown", lang: lang, cleanQ, Int(cooldown))
-            : question
-        if prefs.provider == .skydive {
-            skydiveSpeaker.say(cue)
-        } else {
-            speaker.speakCue(cue)
+        let cue = question
+        if prefs.micMode != .type {
+            if prefs.provider == .skydive { skydiveSpeaker.say(cue) }
+            else { speaker.speakCue(cue) }
         }
 
         confirmToken += 1
@@ -1487,24 +1534,19 @@ final class PhoneDiveAgent {
         activeConfirmNoticeID = noticeID
         Task { @MainActor [weak self] in
             guard let self else { return }
-            let shown = await self.noticeDesk.showConfirm(id: noticeID, question: question, autoProceedSeconds: Int(cooldown))
+            let shown = await self.noticeDesk.showConfirm(id: noticeID, question: question)
             if !shown && UIApplication.shared.applicationState != .active {
                 await self.controller.bringPhoneDiveToFront()
             }
         }
-        let timeoutSeconds: Double = autoProceed ? cooldown : manualTimeout
+        let timeoutSeconds: Double = manualTimeout
         let outcome = await withCheckedContinuation { (cont: CheckedContinuation<ConfirmOutcome, Never>) in
             self.confirmCont = cont
             Task { @MainActor [weak self] in
                 try? await Task.sleep(for: .seconds(timeoutSeconds))
                 // Only this confirmation times out, not a later one.
                 guard let self, self.confirmToken == token else { return }
-                if autoProceed {
-                    self.appendLog("confirm cooldown (\(Int(cooldown))s) completed -> auto-proceeding")
-                    self.resolveConfirm(true)
-                } else {
-                    self.resolveConfirm(false)
-                }
+                self.resolveConfirm(false)
             }
         }
         if activeConfirmNoticeID == noticeID {
