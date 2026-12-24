@@ -1,0 +1,387 @@
+<!doctype html>
+<html lang="en" data-os="android">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light">
+<meta name="theme-color" content="#4cb0fb">
+<title>Download PhoneDive</title>
+<meta name="description" content="Install PhoneDive on Android or iPhone, one simple step at a time.">
+<meta property="og:title" content="Download PhoneDive">
+<meta property="og:description" content="Install PhoneDive on Android or iPhone, one simple step at a time.">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://omartamimi.com/tools/phonedive/">
+<meta property="og:image" content="https://omartamimi.com/tools/phonedive/assets/phonedive-social-preview.jpg">
+<meta property="og:image:width" content="1280">
+<meta property="og:image:height" content="640">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="canonical" href="https://omartamimi.com/tools/phonedive/">
+<link rel="icon" href="assets/phonedive-icon.png">
+<script>
+/* Runs before the page is drawn, so the wrong platform or language never flashes. */
+(() => {
+  const root = document.documentElement, ua = navigator.userAgent, hash = location.hash.slice(1);
+  const wanted = /^(android|iphone)$/.test(hash) ? hash : /^pd-[1-5]\d$/.test(hash) || /iPhone|iPad|iPod/.test(ua) ? 'iphone' : 'android';
+  root.dataset.os = wanted === 'iphone' ? 'ios' : 'android';
+  if (/^ar\b/i.test(navigator.language)) { root.lang = 'ar'; root.dir = 'rtl'; }
+})();
+</script>
+<style>
+:root{--ink:#0c1e38;--detail:#47607f;--blue:#218dfa;--deep:#0f62cf;--line:#d5e6f6;--sheet:#eff7fe;--amber:#f5ad3d;--coral:#f0654a;--teal:#0b7f75}
+*{box-sizing:border-box;min-width:0}
+html{scroll-behavior:smooth;-webkit-text-size-adjust:100%}
+body{margin:0;background:#fff;color:var(--ink);font:17px/1.6 ui-rounded,"SF Pro Rounded",system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;overflow-x:clip}
+html[lang=en] [lang=ar],html[lang=ar] [lang=en],html[data-os=android] [data-os=ios],html[data-os=ios] [data-os=android],[hidden]{display:none!important}
+h1,h2,h3,p,ol,ul{margin:0}
+h1{font-size:clamp(2.25rem,6.4vw,3.6rem);line-height:1.07;letter-spacing:-.025em;font-weight:800}
+h2{font-size:clamp(1.6rem,3.6vw,2.2rem);line-height:1.2;letter-spacing:-.015em}
+h3{font-size:1.28rem;line-height:1.35}
+html[lang=ar] :is(h1,h2){letter-spacing:0;line-height:1.35}
+a{color:var(--deep);text-underline-offset:.2em}
+button,select{font:inherit;color:inherit}
+:is(a,button,summary,select):focus-visible{outline:3px solid var(--ink);outline-offset:3px;border-radius:14px}
+.wrap{width:min(100%,1080px);margin-inline:auto;padding-inline:max(20px,env(safe-area-inset-left))}
+
+.sky{position:relative;isolation:isolate;overflow:hidden;background:radial-gradient(46% 52% at 74% -10%,#fff4d6 0,#fff6e0b3 38%,#ffffff00 100%),linear-gradient(#58b2fd 0,#8bd0fd 48%,#d6effe 84%,#fff)}
+.bar{display:flex;align-items:center;justify-content:space-between;padding-block:18px}
+.brand{display:flex;align-items:center;gap:10px;font-weight:800;font-size:1.15rem}
+.brand img{width:42px;height:42px;border-radius:12px}
+#language{min-height:44px;padding:0 18px;border:0;border-radius:99px;background:#ffffffb8;font-weight:700;cursor:pointer}
+.hero{display:grid;grid-template-columns:minmax(0,1.1fr) minmax(0,.9fr);align-items:center;gap:20px;padding-block:20px 100px}
+.hero p{font-size:1.12rem;max-width:31em}
+.hero h1+p{margin-top:16px}
+.plane{width:100%;max-width:450px;justify-self:center;overflow:visible}
+.clouds{position:absolute;inset:auto 0 -2px;width:100%;height:110px;z-index:-1}
+.pick{display:grid;grid-template-columns:1fr 1fr;gap:6px;max-width:400px;margin-top:26px;padding:6px;border-radius:22px;background:#ffffff8c}
+.pick button{display:flex;align-items:center;justify-content:center;gap:9px;min-height:56px;border:0;border-radius:17px;background:none;font-weight:750;font-size:1.08rem;cursor:pointer}
+.pick svg{width:23px;height:23px;fill:currentColor}
+.pick [aria-pressed=true]{background:#fff;color:var(--deep);box-shadow:0 5px 16px #0c1e3824}
+.go{display:flex;align-items:center;flex-wrap:wrap;gap:12px 18px;margin-top:18px}
+.cta{display:inline-flex;align-items:center;justify-content:center;min-height:58px;padding:10px 28px;border-radius:99px;background:linear-gradient(135deg,#1a7bea,#0f5cc6);color:#fff;font-weight:750;font-size:1.1rem;text-decoration:none;box-shadow:0 9px 22px #0f62cf47}
+.cta:hover{background:#0f5cc6}
+.go+.need{margin-top:14px}.need a{color:var(--ink)}
+.hero .need{font-size:1rem;font-weight:600}
+.qr{display:none}
+@media(min-width:861px) and (hover:hover){.qr{display:flex;align-items:center;gap:14px;margin-top:20px;font-size:.98rem;font-weight:600}.qr svg{width:104px;flex:none;border-radius:14px;background:#fff}.qr span{max-width:15em}}
+
+.steps{padding-block:44px 30px}
+.steps>p{margin-top:8px;color:var(--detail)}
+ol.list{list-style:none;padding:0;margin-top:18px;counter-reset:s}
+.list>li{counter-increment:s;display:grid;grid-template-columns:52px minmax(0,1fr) minmax(0,330px);gap:6px 22px;padding-block:32px;border-bottom:1px solid var(--line)}
+.list>li:last-child{border:0}
+.list>li::before{content:counter(s);width:52px;height:52px;border-radius:50%;display:grid;place-items:center;background:linear-gradient(135deg,#1a7bea,#0f5cc6);color:#fff;font-weight:800;font-size:1.3rem}
+html[lang=ar] .list>li::before{content:counter(s,arabic-indic)}
+.txt{padding-top:9px}
+.txt ul{list-style:disc;padding-inline-start:1.2em;margin-top:8px}
+.txt li{padding-block:4px}
+.txt li::marker{color:var(--blue)}
+.txt p{margin-top:8px}
+.txt b,.hint b{font-weight:750}
+.txt>.cta{margin-top:16px;min-height:50px;font-size:1rem;padding-inline:24px}
+.hint{margin-top:14px;border-radius:16px;background:var(--sheet)}
+.hint summary{min-height:48px;padding:11px 16px;font-weight:700;color:var(--deep);cursor:pointer}
+.hint p{margin:0;padding:0 16px 14px}
+.where{margin-top:14px;padding:14px 16px 16px;border-radius:16px;background:var(--sheet)}
+.where label{display:block;font-weight:700}
+.where select{width:100%;min-height:48px;margin-top:8px;padding-inline:12px;border:1px solid #a9c7e4;border-radius:12px;background:#fff}
+
+.pic{align-self:start;border-radius:26px;padding:22px 18px;background:linear-gradient(160deg,#bfe5ff,#e9f6ff);font-size:.95rem;line-height:1.4}
+.pic.sun{background:linear-gradient(160deg,#ffe3a8,#fff3d9)}
+.pic.coral{background:linear-gradient(160deg,#ffcdbf,#ffece6)}
+.ui{border-radius:18px;background:#fff;padding:14px 16px;box-shadow:0 7px 20px #0c1e381c}
+.ui+.ui{margin-top:10px}
+.row{display:flex;align-items:center;justify-content:space-between;gap:12px;font-weight:650}
+.row img{width:36px;height:36px;border-radius:10px;flex:none}
+.row span{flex:1}
+.sw{flex:none;width:48px;height:28px;border-radius:99px;background:var(--teal);position:relative}
+.sw::after{content:"";position:absolute;inset-block:3px;inset-inline-end:3px;width:22px;border-radius:50%;background:#fff}
+.btns{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:12px;text-align:center;font-weight:700}
+.btns i{font-style:normal;padding:9px 6px;border-radius:99px;background:#e8eff7}
+.btns i:last-child{background:#1a73e0;color:#fff}
+.code{font:750 2rem/1.2 ui-monospace,Menlo,monospace;letter-spacing:.2em;text-align:center;direction:ltr}
+.say{width:fit-content;border-radius:20px 20px 6px 20px;background:#1467d3;color:#fff;padding:11px 16px;margin-inline-start:auto;font-weight:650}
+.say+.say{margin:10px 0 0;margin-inline-end:auto;border-radius:20px 20px 20px 6px;background:#fff;color:var(--ink)}
+
+.free{background:linear-gradient(#e3f3ff,#fff);scroll-margin-top:0}
+.free .wrap{padding-block:52px 40px}
+.free .lead{margin-top:10px;max-width:44em}
+.free .list>li{border-color:#c3def4}
+.free .url{font-size:.95rem;color:var(--detail);text-align:start}
+html[lang=ar] .free .url{text-align:right}
+.free .hint{background:#fff}
+.know{border-radius:24px;padding:24px 26px;background:#fff;border:1px solid var(--line)}
+.know ul{margin-top:8px;padding-inline-start:1.2em}.know li{padding-block:5px}.know li::marker{color:var(--coral)}
+.safe{background:#0e3a75;color:#fff}
+.safe .wrap{display:grid;grid-template-columns:minmax(0,.8fr) minmax(0,1.2fr);gap:18px 50px;padding-block:52px}
+.safe ul{padding-inline-start:1.2em}.safe li{padding-block:5px}.safe li::marker{color:var(--amber)}
+.fix{padding-block:56px 64px}
+.fix .items{margin-top:16px;border-top:1px solid var(--line)}
+.fix details{border-bottom:1px solid var(--line);scroll-margin-top:16px}
+.fix summary{padding-block:16px;font-weight:700;font-size:1.06rem;cursor:pointer}
+.fix details p{padding:0 0 18px;max-width:44em}
+.fix small{font-size:.86rem;font-weight:600;color:var(--detail);white-space:nowrap}
+footer{background:var(--sheet);font-size:.96rem}
+footer .wrap{display:flex;flex-wrap:wrap;gap:6px 26px;padding-block:22px}
+footer a{display:inline-flex;align-items:center;min-height:44px}
+
+@media(max-width:860px){
+  .hero{grid-template-columns:minmax(0,1fr);gap:0;padding-block:0 84px}
+  .plane{order:-1;width:min(56vw,250px);margin-block:-14px 4px}
+  .pick{max-width:none}
+  .go .cta{width:100%}
+  .list>li{grid-template-columns:44px minmax(0,1fr);column-gap:14px;padding-block:28px}
+  .list>li::before{width:44px;height:44px;font-size:1.15rem}
+  .pic{grid-column:2;margin-top:14px;max-width:400px;width:100%}
+  .safe .wrap{grid-template-columns:minmax(0,1fr);padding-block:42px}
+}
+@media(prefers-reduced-motion:no-preference){.plane g{animation:fly 7s ease-in-out infinite alternate}@keyframes fly{to{transform:translateY(-12px)}}}
+@media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}}
+</style>
+</head>
+<body>
+<header class="sky">
+<div class="wrap">
+<div class="bar"><span class="brand"><img src="assets/phonedive-icon.png" alt="" width="42" height="42">PhoneDive</span><button id="language" type="button" lang="ar">العربية</button></div>
+<div class="hero">
+<div>
+<h1><span lang="en">Get PhoneDive on your phone</span><span lang="ar">ثبّت PhoneDive على هاتفك</span></h1>
+<p><span lang="en">Say what you want done. PhoneDive taps, types and scrolls for you. Pick your phone to see how to install it.</span><span lang="ar">قل ما تريد، وPhoneDive ينقر ويكتب ويمرّر نيابةً عنك. اختر نوع هاتفك لترى طريقة التثبيت.</span></p>
+<div class="pick" role="group" aria-label="Phone type">
+<button id="android" type="button" aria-pressed="true"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M17.6 9.5l1.8-3.2a.4.4 0 0 0-.7-.4l-1.9 3.3a11.5 11.5 0 0 0-9.6 0L5.300 5.900a.4.4 0 0 0-.7.4l1.800 3.200A10.700 10.700 0 0 0 1 18h22a10.700 10.700 0 0 0-5.400-8.500zM7 15.300a1 1 0 1 1 0-2 1 1 0 0 1 0 2zm10 0a1 1 0 1 1 0-2 1 1 0 0 1 0 2z"/></svg><span lang="en">Android</span><span lang="ar">أندرويد</span></button>
+<button id="ios" type="button" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path fill-rule="evenodd" d="M8 1.500h8A2.500 2.500 0 0 1 18.500 4v16a2.500 2.500 0 0 1-2.500 2.500H8A2.500 2.500 0 0 1 5.500 20V4A2.500 2.500 0 0 1 8 1.500zM7.500 4v16c0 .3.2.5.5.5h8c.3 0 .5-.2.5-.5V4c0-.3-.2-.5-.5-.5h-1.300a.9.900 0 0 1-.9.900h-3.600a.9.900 0 0 1-.9-.9H8c-.3 0-.5.2-.5.5z"/></svg><span lang="en">iPhone</span><span lang="ar">آيفون</span></button>
+</div>
+<div class="go">
+<a class="cta" data-os="android" href="https://github.com/tamtom/phonedive/releases/latest/download/PhoneDive.apk"><span lang="en">Download for Android</span><span lang="ar">تنزيل لأندرويد</span></a>
+<a class="cta" data-os="ios" data-beta href="https://apps.apple.com/app/testflight/id899247664"><span lang="en">Get TestFlight</span><span lang="ar">تنزيل TestFlight</span></a>
+<p class="need" data-os="android"><span lang="en">Android 13 or later. About 170 MB, so use Wi-Fi.</span><span lang="ar">أندرويد 13 أو أحدث. الحجم نحو 170 ميغابايت، لذا استخدم Wi-Fi.</span></p>
+<p class="need" data-os="ios"><span lang="en">iOS 27 or later. <span data-invite>You need an invitation for now.</span></span><span lang="ar">iOS 27 أو أحدث. <span data-invite>تحتاج إلى دعوة حاليًا.</span></span></p>
+</div>
+<p class="need"><a href="#free"><span lang="en">Use it free with Gemini Live</span><span lang="ar">استخدمه مجانًا مع Gemini Live</span></a></p>
+<div class="qr"><svg viewBox="-3 -3 35 35" shape-rendering="crispEdges" aria-hidden="true"><path d="M0 0h7v1h-7zM9 0h2v1h-2zM12 0h1v1h-1zM15 0h1v1h-1zM17 0h4v1h-4zM22 0h7v1h-7zM0 1h1v1h-1zM6 1h1v1h-1zM9 1h1v1h-1zM12 1h4v1h-4zM18 1h1v1h-1zM20 1h1v1h-1zM22 1h1v1h-1zM28 1h1v1h-1zM0 2h1v1h-1zM2 2h3v1h-3zM6 2h1v1h-1zM9 2h3v1h-3zM16 2h2v1h-2zM20 2h1v1h-1zM22 2h1v1h-1zM24 2h3v1h-3zM28 2h1v1h-1zM0 3h1v1h-1zM2 3h3v1h-3zM6 3h1v1h-1zM9 3h1v1h-1zM11 3h1v1h-1zM14 3h1v1h-1zM18 3h1v1h-1zM22 3h1v1h-1zM24 3h3v1h-3zM28 3h1v1h-1zM0 4h1v1h-1zM2 4h3v1h-3zM6 4h1v1h-1zM9 4h1v1h-1zM11 4h1v1h-1zM13 4h4v1h-4zM22 4h1v1h-1zM24 4h3v1h-3zM28 4h1v1h-1zM0 5h1v1h-1zM6 5h1v1h-1zM8 5h6v1h-6zM15 5h1v1h-1zM18 5h2v1h-2zM22 5h1v1h-1zM28 5h1v1h-1zM0 6h7v1h-7zM8 6h1v1h-1zM10 6h1v1h-1zM12 6h1v1h-1zM14 6h1v1h-1zM16 6h1v1h-1zM18 6h1v1h-1zM20 6h1v1h-1zM22 6h7v1h-7zM11 7h1v1h-1zM14 7h2v1h-2zM17 7h1v1h-1zM19 7h2v1h-2zM0 8h1v1h-1zM3 8h1v1h-1zM5 8h2v1h-2zM8 8h2v1h-2zM12 8h2v1h-2zM16 8h1v1h-1zM19 8h1v1h-1zM21 8h1v1h-1zM23 8h1v1h-1zM0 9h2v1h-2zM3 9h1v1h-1zM9 9h4v1h-4zM16 9h1v1h-1zM20 9h1v1h-1zM22 9h1v1h-1zM25 9h1v1h-1zM28 9h1v1h-1zM3 10h1v1h-1zM6 10h3v1h-3zM11 10h2v1h-2zM16 10h2v1h-2zM19 10h1v1h-1zM21 10h1v1h-1zM25 10h3v1h-3zM0 11h3v1h-3zM5 11h1v1h-1zM7 11h1v1h-1zM11 11h3v1h-3zM15 11h2v1h-2zM18 11h1v1h-1zM20 11h2v1h-2zM26 11h2v1h-2zM0 12h1v1h-1zM2 12h1v1h-1zM5 12h2v1h-2zM9 12h1v1h-1zM11 12h1v1h-1zM14 12h1v1h-1zM16 12h2v1h-2zM20 12h4v1h-4zM25 12h1v1h-1zM27 12h2v1h-2zM0 13h2v1h-2zM4 13h2v1h-2zM7 13h3v1h-3zM13 13h1v1h-1zM19 13h3v1h-3zM1 14h1v1h-1zM6 14h1v1h-1zM8 14h7v1h-7zM16 14h1v1h-1zM22 14h1v1h-1zM24 14h5v1h-5zM0 15h2v1h-2zM4 15h2v1h-2zM7 15h5v1h-5zM16 15h3v1h-3zM20 15h1v1h-1zM23 15h1v1h-1zM25 15h1v1h-1zM27 15h1v1h-1zM0 16h1v1h-1zM2 16h1v1h-1zM4 16h1v1h-1zM6 16h2v1h-2zM10 16h4v1h-4zM15 16h1v1h-1zM17 16h1v1h-1zM20 16h2v1h-2zM27 16h1v1h-1zM5 17h1v1h-1zM7 17h1v1h-1zM9 17h1v1h-1zM11 17h4v1h-4zM16 17h2v1h-2zM20 17h4v1h-4zM25 17h1v1h-1zM28 17h1v1h-1zM0 18h1v1h-1zM2 18h3v1h-3zM6 18h3v1h-3zM10 18h1v1h-1zM14 18h1v1h-1zM21 18h1v1h-1zM23 18h2v1h-2zM27 18h2v1h-2zM2 19h3v1h-3zM10 19h2v1h-2zM14 19h1v1h-1zM17 19h1v1h-1zM22 19h1v1h-1zM24 19h1v1h-1zM27 19h2v1h-2zM0 20h1v1h-1zM3 20h1v1h-1zM6 20h2v1h-2zM9 20h1v1h-1zM12 20h1v1h-1zM15 20h2v1h-2zM19 20h6v1h-6zM26 20h1v1h-1zM8 21h1v1h-1zM10 21h1v1h-1zM14 21h1v1h-1zM16 21h5v1h-5zM24 21h1v1h-1zM26 21h3v1h-3zM0 22h7v1h-7zM9 22h1v1h-1zM17 22h2v1h-2zM20 22h1v1h-1zM22 22h1v1h-1zM24 22h1v1h-1zM27 22h1v1h-1zM0 23h1v1h-1zM6 23h1v1h-1zM8 23h3v1h-3zM14 23h2v1h-2zM18 23h1v1h-1zM20 23h1v1h-1zM24 23h3v1h-3zM28 23h1v1h-1zM0 24h1v1h-1zM2 24h3v1h-3zM6 24h1v1h-1zM10 24h1v1h-1zM12 24h1v1h-1zM15 24h4v1h-4zM20 24h5v1h-5zM27 24h2v1h-2zM0 25h1v1h-1zM2 25h3v1h-3zM6 25h1v1h-1zM8 25h1v1h-1zM12 25h1v1h-1zM19 25h1v1h-1zM22 25h6v1h-6zM0 26h1v1h-1zM2 26h3v1h-3zM6 26h1v1h-1zM10 26h1v1h-1zM12 26h2v1h-2zM16 26h1v1h-1zM19 26h2v1h-2zM24 26h3v1h-3zM28 26h1v1h-1zM0 27h1v1h-1zM6 27h1v1h-1zM9 27h1v1h-1zM15 27h1v1h-1zM17 27h6v1h-6zM24 27h1v1h-1zM27 27h1v1h-1zM0 28h7v1h-7zM8 28h1v1h-1zM10 28h1v1h-1zM12 28h3v1h-3zM16 28h2v1h-2zM20 28h2v1h-2zM23 28h1v1h-1zM25 28h1v1h-1zM27 28h1v1h-1z"/></svg><span><span lang="en">On a computer? Scan this to open the page on your phone.</span><span lang="ar">على الحاسوب؟ امسح الرمز لفتح الصفحة على هاتفك.</span></span></div>
+</div>
+<svg class="plane" viewBox="0 0 400 360" aria-hidden="true">
+<defs><linearGradient id="w1" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#fff"/><stop offset="1" stop-color="#d3e6f8"/></linearGradient><linearGradient id="w2" x1="0" y1="0" x2="1" y2=".6"><stop stop-color="#fff"/><stop offset="1" stop-color="#eef6fd"/></linearGradient><linearGradient id="u" x1="0" y1="0" x2="1" y2=".5"><stop stop-color="#f9c04f"/><stop offset="1" stop-color="#ee5a43"/></linearGradient></defs>
+<g><path d="M22 34c26 34 54 52 80 40 20-10 8-38-10-28-22 12 0 58 40 68" fill="none" stroke="#fff" stroke-width="6" stroke-linecap="round"/>
+<path d="M104 194l270 76-198 36-52-40z" fill="url(#u)"/><path d="M104 194l270 76-250-4z" fill="#d9483a" opacity=".35"/>
+<path d="M190 50l184 220-214-104z" fill="url(#w1)"/><path d="M160 166l214 104-254-56z" fill="#b9d3ec"/><path d="M28 146l118-20 228 144-286-66z" fill="url(#w2)"/><path d="M146 126l14 40 214 104z" fill="#dbeaf8"/></g>
+</svg>
+</div>
+</div>
+<svg class="clouds" viewBox="0 0 1200 110" preserveAspectRatio="none" aria-hidden="true"><path d="M0 62c90-44 170-30 240-6 80-44 190-40 260 4 90-34 180-26 250 6 90-46 200-36 260-2 70-24 130-20 190 2v44H0z" fill="#fff" opacity=".55"/><path d="M0 88c120-34 200-22 300 0 110-32 220-26 320 2 110-34 220-24 310 0 90-22 180-20 270-4v24H0z" fill="#fff"/></svg>
+</header>
+
+<main>
+<section class="wrap steps">
+<h2><span data-os="android"><span lang="en">Install on Android</span><span lang="ar">التثبيت على أندرويد</span></span><span data-os="ios"><span lang="en">Install on iPhone</span><span lang="ar">التثبيت على الآيفون</span></span></h2>
+<p><span lang="en">Do these on your phone, in order.</span><span lang="ar">نفّذ هذه الخطوات على هاتفك بالترتيب.</span></p>
+<ol class="list">
+
+<li data-os="android"><div class="txt">
+<h3><span lang="en">Download the app</span><span lang="ar">نزّل التطبيق</span></h3>
+<p lang="en"><a href="https://github.com/tamtom/phonedive/releases/latest/download/PhoneDive.apk">Download PhoneDive.apk</a> and wait for it to finish. Your browser may warn you because the app does not come from Google Play. If you want to continue, choose to keep the file.</p>
+<p lang="ar"><a href="https://github.com/tamtom/phonedive/releases/latest/download/PhoneDive.apk">نزّل PhoneDive.apk</a> وانتظر حتى يكتمل. قد يحذّرك المتصفح لأن التطبيق ليس من Google Play. إذا أردت المتابعة، فاختر الاحتفاظ بالملف.</p>
+</div></li>
+
+<li data-os="android"><div class="txt">
+<h3><span lang="en">Open the file and install it</span><span lang="ar">افتح الملف وثبّته</span></h3>
+<ul lang="en"><li>Tap the finished download, then tap <b>Install</b>.</li><li>If Android stops you, tap <b>Settings</b>, turn on <b>Allow from this source</b>, then go back and tap <b>Install</b>.</li></ul>
+<ul lang="ar"><li>اضغط على الملف بعد اكتمال تنزيله، ثم اضغط <b>تثبيت</b>.</li><li>إذا أوقفك أندرويد، فاضغط <b>الإعدادات</b> وفعّل <b>السماح من هذا المصدر</b>، ثم ارجع واضغط <b>تثبيت</b>.</li></ul>
+</div>
+<div class="pic sun" aria-hidden="true"><div class="ui row"><span><span lang="en">Allow from this source</span><span lang="ar">السماح من هذا المصدر</span></span><i class="sw"></i></div></div></li>
+
+<li data-os="android"><div class="txt">
+<h3><span lang="en">Turn on phone control</span><span lang="ar">فعّل التحكم بالهاتف</span></h3>
+<p><span lang="en">This lets PhoneDive see the screen and tap for you.</span><span lang="ar">يسمح هذا لتطبيق PhoneDive برؤية الشاشة والنقر نيابةً عنك.</span></p>
+<ul lang="en"><li>Open PhoneDive and tap <b>Open Accessibility settings</b>.</li><li>Open <b data-menu></b>.</li><li>Tap <b>PhoneDive Controls</b> and turn on the switch.</li></ul>
+<ul lang="ar"><li>افتح PhoneDive واضغط <b>فتح إعدادات إمكانية الوصول</b>.</li><li>افتح <b data-menu></b>.</li><li>اضغط <b>تحكم PhoneDive</b> وفعّل المفتاح.</li></ul>
+<div class="where"><label for="brand"><span lang="en">Which phone do you have?</span><span lang="ar">ما نوع هاتفك؟</span></label><select id="brand"></select></div>
+<details class="hint"><summary><span lang="en">Is the switch grey?</span><span lang="ar">هل المفتاح رمادي؟</span></summary><p lang="en">Android blocks it for apps from outside Google Play. Open <b>Settings → Apps → PhoneDive</b>, tap <b>⋮</b> at the top, then <b>Allow restricted settings</b>. Now try the switch again.</p><p lang="ar">يحظره أندرويد للتطبيقات من خارج Google Play. افتح <b>الإعدادات ← التطبيقات ← PhoneDive</b>، واضغط <b>⋮</b> في الأعلى، ثم <b>السماح بالإعدادات المقيّدة</b>. جرّب المفتاح مرة أخرى.</p></details>
+</div>
+<div class="pic" aria-hidden="true"><div class="ui row"><img src="assets/phonedive-icon.png" alt=""><span><span lang="en">PhoneDive Controls</span><span lang="ar">تحكم PhoneDive</span></span><i class="sw"></i></div></div></li>
+
+<li data-os="ios" data-invite><div class="txt">
+<h3><span lang="en">Get TestFlight</span><span lang="ar">نزّل TestFlight</span></h3>
+<p lang="en"><a href="https://apps.apple.com/app/testflight/id899247664">TestFlight</a> is Apple's free app for trying apps before they reach the App Store. PhoneDive installs through it.</p>
+<p lang="ar"><a href="https://apps.apple.com/app/testflight/id899247664">TestFlight</a> تطبيق مجاني من Apple لتجربة التطبيقات قبل وصولها إلى App Store. يُثبَّت PhoneDive من خلاله.</p>
+</div></li>
+
+<li data-os="ios" data-invite><div class="txt">
+<h3><span lang="en">Open your invitation</span><span lang="ar">افتح الدعوة</span></h3>
+<p lang="en">Open the TestFlight invitation email on your iPhone. Tap <b>View in TestFlight</b>, then <b>Accept</b> and <b>Install</b>.</p>
+<p lang="ar">افتح رسالة دعوة TestFlight على الآيفون. اضغط <b>View in TestFlight</b>، ثم <b>قبول</b> و<b>تثبيت</b>.</p>
+<details class="hint"><summary><span lang="en">No invitation?</span><span lang="ar">ليست لديك دعوة؟</span></summary><p lang="en">The iPhone app is in a private test, and there is no public link yet. You can't install it without an invitation.</p><p lang="ar">تطبيق الآيفون في مرحلة اختبار خاصة ولا يوجد رابط عام بعد. لا يمكنك تثبيته من دون دعوة.</p></details>
+</div></li>
+
+<li data-os="ios" data-public hidden><div class="txt">
+<h3><span lang="en">Join the beta</span><span lang="ar">انضم إلى النسخة التجريبية</span></h3>
+<p lang="en"><a data-beta>Open the PhoneDive beta</a>. It uses TestFlight, Apple's free app for trying apps early. Install TestFlight if asked, then tap <b>Accept</b> and <b>Install</b>.</p>
+<p lang="ar"><a data-beta>افتح نسخة PhoneDive التجريبية</a>. تعمل عبر TestFlight، تطبيق Apple المجاني لتجربة التطبيقات مبكرًا. ثبّت TestFlight إذا طُلب منك، ثم اضغط <b>قبول</b> و<b>تثبيت</b>.</p>
+</div></li>
+
+<li data-os="ios"><div class="txt">
+<h3><span lang="en">Allow the connection</span><span lang="ar">اسمح بالاتصال</span></h3>
+<ul lang="en"><li>Connect to Wi-Fi you trust and keep your iPhone unlocked.</li><li>Open PhoneDive, tap <b>Check my iPhone</b>, then <b>Continue</b>.</li><li>iOS asks two questions, about a VPN and your local network. Tap <b>Allow</b> for both.</li></ul>
+<ul lang="ar"><li>اتصل بشبكة Wi-Fi تثق بها وأبقِ الآيفون مفتوحًا.</li><li>افتح PhoneDive واضغط <b>تحقق من الآيفون</b>، ثم <b>متابعة</b>.</li><li>يطرح iOS سؤالين عن VPN والشبكة المحلية. اضغط <b>سماح</b> لكليهما.</li></ul>
+<p><span lang="en">This VPN only connects PhoneDive to your own iPhone. It may pause another VPN you use.</span><span lang="ar">يربط هذا الـ VPN تطبيق PhoneDive بجهازك فقط. قد يوقف VPN آخر تستخدمه مؤقتًا.</span></p>
+</div>
+<div class="pic sun" aria-hidden="true"><div class="ui"><b lang="en">PhoneDive would like to add VPN configurations</b><b lang="ar">يريد PhoneDive إضافة إعدادات VPN</b><div class="btns"><i><span lang="en">Don't Allow</span><span lang="ar">عدم السماح</span></i><i><span lang="en">Allow</span><span lang="ar">سماح</span></i></div></div></div></li>
+
+<li data-os="ios"><div class="txt">
+<h3><span lang="en">Pair your iPhone</span><span lang="ar">اقرن الآيفون</span></h3>
+<p><span lang="en">PhoneDive shows a code and copies it for you. You do this only once.</span><span lang="ar">يعرض PhoneDive رمزًا وينسخه لك. تفعل هذا مرة واحدة فقط.</span></p>
+<ul lang="en"><li>Tap <b>Open Settings</b>, then go to <b>Privacy &amp; Security → Developer Mode</b>.</li><li>Tap <b>Pair with PhoneDive</b>.</li><li>Enter your iPhone passcode, then the code.</li><li>Go back to PhoneDive.</li></ul>
+<ul lang="ar"><li>اضغط <b>فتح الإعدادات</b>، ثم انتقل إلى <b>الخصوصية والأمان ← وضع المطوّر</b>.</li><li>اضغط <b>Pair with PhoneDive</b>.</li><li>أدخل رمز مرور الآيفون، ثم الرمز الظاهر.</li><li>ارجع إلى PhoneDive.</li></ul>
+<details class="hint"><summary><span lang="en">Can't find Developer Mode?</span><span lang="ar">لا تجد وضع المطوّر؟</span></summary><p lang="en">Wait 10 seconds after the code appears. Close Settings completely, open it again, and go back to Privacy &amp; Security. If it is still missing, connect the iPhone once to a Mac that has Xcode.</p><p lang="ar">انتظر 10 ثوانٍ بعد ظهور الرمز. أغلق الإعدادات تمامًا وافتحها من جديد، ثم ارجع إلى الخصوصية والأمان. إذا لم يظهر، فوصّل الآيفون مرة واحدة بجهاز Mac عليه Xcode.</p></details>
+<details class="hint"><summary><span lang="en">Asked to turn on Developer Mode?</span><span lang="ar">طُلب منك تفعيل وضع المطوّر؟</span></summary><p lang="en">Turn it on and let the iPhone restart. Unlock it, confirm, then open PhoneDive and continue.</p><p lang="ar">فعّله ودع الآيفون يعيد التشغيل. افتح القفل وأكّد التفعيل، ثم افتح PhoneDive وتابع.</p></details>
+</div>
+<div class="pic" aria-hidden="true"><div class="ui code">482 915</div><div class="ui row"><span><span lang="en">Pair with PhoneDive</span><span dir="ltr" lang="ar">Pair with PhoneDive</span></span></div></div></li>
+
+<li data-os="ios"><div class="txt">
+<h3><span lang="en">Check that it can tap</span><span lang="ar">تأكد من أنه يستطيع النقر</span></h3>
+<ul lang="en"><li>If you see <b>Prepare iPhone</b>, tap it. It downloads 20.5 MB from Apple.</li><li>When PhoneDive is connected, tap <b>Test One Tap</b> and keep your hands off the screen.</li></ul>
+<ul lang="ar"><li>إذا ظهر <b>تجهيز الآيفون</b>، فاضغط عليه. ينزّل 20.5 ميغابايت من Apple.</li><li>عندما يتصل PhoneDive، اضغط <b>اختبار ضغطة واحدة</b> ولا تلمس الشاشة.</li></ul>
+</div></li>
+
+<li><div class="txt">
+<h3><span lang="en">Connect an AI</span><span lang="ar">اربط الذكاء الاصطناعي</span></h3>
+<p><span lang="en">The AI is what understands your requests. Choose one:</span><span lang="ar">الذكاء الاصطناعي هو ما يفهم طلباتك. اختر واحدًا:</span></p>
+<ul lang="en"><li><b>ChatGPT:</b> sign in with the account you already have. Your plan's limits apply.</li><li><b>Gemini Live:</b> free with a key from Google. <a href="#free">See how to get your free key</a>.</li></ul>
+<ul lang="ar"><li><b>ChatGPT:</b> سجّل الدخول بحسابك الحالي. تنطبق حدود خطتك.</li><li><b>Gemini Live:</b> مجاني بمفتاح من Google. <a href="#free">اعرف كيف تحصل على مفتاحك المجاني</a>.</li></ul>
+</div></li>
+
+<li><div class="txt">
+<h3><span lang="en">Allow the microphone</span><span lang="ar">اسمح بالميكروفون</span></h3>
+<p><span lang="en">Tap <b>Allow microphone</b> to talk to PhoneDive. If you prefer typing, choose to type instead.</span><span lang="ar">اضغط <b>السماح بالميكروفون</b> لتتحدث إلى PhoneDive. إذا كنت تفضّل الكتابة، فاختر الكتابة بدل التحدث.</span></p>
+</div></li>
+
+<li><div class="txt">
+<h3><span lang="en">Try your first request</span><span lang="ar">جرّب طلبك الأول</span></h3>
+<p><span lang="en">Start with something small, such as asking about your battery. To end it at any time, tap <b>Stop</b>.</span><span lang="ar">ابدأ بشيء بسيط، مثل السؤال عن البطارية. لإنهاء الجلسة في أي وقت، اضغط <b>إيقاف</b>.</span></p>
+</div>
+<div class="pic coral" aria-hidden="true"><div class="say"><span lang="en">What's my battery?</span><span lang="ar">كم نسبة البطارية؟</span></div><div class="say"><span lang="en">You're at 82%.</span><span lang="ar">البطارية 82%.</span></div></div></li>
+</ol>
+</section>
+
+<section class="free" id="free"><div class="wrap">
+<h2><span lang="en">Use it free with Gemini Live</span><span lang="ar">استخدمه مجانًا مع Gemini Live</span></h2>
+<p class="lead"><span lang="en">Gemini Live is Google's AI that listens, talks and sees your screen. You need a free key from Google. It is a long code that you paste into PhoneDive once. You don't need a bank card.</span><span lang="ar">Gemini Live هو ذكاء اصطناعي من Google يسمعك ويتحدث معك ويرى شاشتك. تحتاج إلى مفتاح مجاني من Google، وهو رمز طويل تلصقه في PhoneDive مرة واحدة. لا تحتاج إلى بطاقة بنكية.</span></p>
+<ol class="list">
+<li><div class="txt">
+<h3><span lang="en">Open Google AI Studio</span><span lang="ar">افتح Google AI Studio</span></h3>
+<p><span lang="en">Sign in with your Google account and accept the terms.</span><span lang="ar">سجّل الدخول بحساب Google ووافق على الشروط.</span></p>
+<a class="cta" href="https://aistudio.google.com/apikey" target="_blank" rel="noopener"><span lang="en">Get my free key</span><span lang="ar">احصل على مفتاحي المجاني</span></a>
+<p class="url" dir="ltr">aistudio.google.com/apikey</p>
+</div></li>
+<li><div class="txt">
+<h3><span lang="en">Copy your key</span><span lang="ar">انسخ مفتاحك</span></h3>
+<ul lang="en"><li>If a key is already in the list, open it and copy it. Google makes one for most new users.</li><li>If the list is empty, tap <b>Create API key</b>, then copy the new key.</li></ul>
+<ul lang="ar"><li>إذا وجدت مفتاحًا في القائمة، فافتحه وانسخه. تنشئ Google مفتاحًا لمعظم المستخدمين الجدد.</li><li>إذا كانت القائمة فارغة، فاضغط <b>Create API key</b>، ثم انسخ المفتاح الجديد.</li></ul>
+<details class="hint"><summary><span lang="en">It asks for a project?</span><span lang="ar">يطلب منك مشروعًا؟</span></summary><p lang="en">This happens if your account already uses Google Cloud. Open <b>Projects</b>, tap <b>Import projects</b> and choose one without billing. Then go back to <b>API Keys</b> and create the key.</p><p lang="ar">يحدث هذا إذا كان حسابك يستخدم Google Cloud من قبل. افتح <b>Projects</b>، واضغط <b>Import projects</b>، واختر مشروعًا من دون فوترة. ثم ارجع إلى <b>API Keys</b> وأنشئ المفتاح.</p></details>
+</div>
+<div class="pic sun" aria-hidden="true"><div class="ui"><b>API Keys</b><div class="btns"><i dir="ltr">••••••••4kQ</i><i><span lang="en">Copy</span><span lang="ar">نسخ</span></i></div></div></div></li>
+<li><div class="txt">
+<h3><span lang="en">Paste it into PhoneDive</span><span lang="ar">الصقه في PhoneDive</span></h3>
+<ul lang="en"><li>During setup, tap <b>Use a free Gemini key instead</b>.</li><li>Paste the key and tap <b>Save</b>.</li></ul>
+<ul lang="ar"><li>أثناء الإعداد، اضغط <b>استخدم مفتاح Gemini مجانيًا</b>.</li><li>الصق المفتاح واضغط <b>حفظ</b>.</li></ul>
+<p><span lang="en">Already finished setup? Open Settings in PhoneDive, choose <b>Gemini Live</b> and paste the key there.</span><span lang="ar">هل أنهيت الإعداد من قبل؟ افتح الإعدادات في PhoneDive، واختر <b>Gemini Live</b>، والصق المفتاح هناك.</span></p>
+</div>
+<div class="pic" aria-hidden="true"><div class="ui"><span lang="en">Paste the Gemini API key</span><span lang="ar">الصق مفتاح Gemini API</span><div class="btns"><i dir="ltr">••••••••4kQ</i><i><span lang="en">Save</span><span lang="ar">حفظ</span></i></div></div></div></li>
+<li><div class="txt">
+<h3><span lang="en">Start talking</span><span lang="ar">ابدأ التحدث</span></h3>
+<p><span lang="en">Start PhoneDive and say what you want. If Google refuses a new key, wait one minute and try again.</span><span lang="ar">شغّل PhoneDive وقل ما تريد. إذا رفضت Google المفتاح الجديد، فانتظر دقيقة وحاول مرة أخرى.</span></p>
+</div></li>
+</ol>
+<div class="know"><h3><span lang="en">Good to know about the free plan</span><span lang="ar">معلومات مهمة عن الخطة المجانية</span></h3>
+<ul lang="en"><li><b>It stays free</b> if you don't set up billing for that project in Google AI Studio.</li><li><b>There is a daily limit.</b> When you reach it, wait until the next day or switch to another AI. <a href="https://aistudio.google.com/rate-limit" target="_blank" rel="noopener">See your limits</a>.</li><li><b>Google can use what you send</b> to improve its products, and people may review it. Don't use the free plan with private things on your screen.</li><li><b>You must be 18 or older,</b> in a <a href="https://aistudio.google.com/docs/available-regions" target="_blank" rel="noopener">supported country</a>.</li><li><b>Keep your key secret.</b> Anyone who has it can use up your limit.</li></ul>
+<ul lang="ar"><li><b>يبقى مجانيًا</b> ما دمت لا تفعّل الفوترة لهذا المشروع في Google AI Studio.</li><li><b>يوجد حد يومي.</b> عندما تبلغه، انتظر حتى اليوم التالي أو انتقل إلى ذكاء اصطناعي آخر. <a href="https://aistudio.google.com/rate-limit" target="_blank" rel="noopener">اطّلع على حدودك</a>.</li><li><b>يمكن لـ Google استخدام ما ترسله</b> لتحسين منتجاتها، وقد يراجعه أشخاص. لا تستخدم الخطة المجانية وعلى شاشتك أشياء خاصة.</li><li><b>يجب أن يكون عمرك 18 عامًا أو أكثر،</b> وأن تكون في <a href="https://aistudio.google.com/docs/available-regions" target="_blank" rel="noopener">بلد مدعوم</a>.</li><li><b>أبقِ مفتاحك سريًا.</b> أي شخص يملكه يستطيع استهلاك حدّك.</li></ul></div>
+</div></section>
+
+<section class="safe"><div class="wrap">
+<h2><span lang="en">Before you use it</span><span lang="ar">قبل أن تستخدمه</span></h2>
+<ul lang="en"><li>PhoneDive can see what is on your screen. The AI you choose receives your requests and screen content.</li><li>Close private things first, such as banking apps and personal chats.</li><li>Watch the first few tasks, and read each question before you approve it.</li><li data-os="android">To switch it off, turn off <b>PhoneDive Controls</b> in Accessibility settings.</li><li data-os="ios">To switch it off, tap <b>Stop</b> and turn off the PhoneDive VPN in Settings.</li></ul>
+<ul lang="ar"><li>يستطيع PhoneDive رؤية ما على شاشتك. ويتلقى الذكاء الاصطناعي الذي تختاره طلباتك ومحتوى الشاشة.</li><li>أغلق الأشياء الخاصة أولًا، مثل تطبيقات البنوك والمحادثات الشخصية.</li><li>راقب المهام الأولى واقرأ كل سؤال قبل الموافقة عليه.</li><li data-os="android">لإيقافه تمامًا، عطّل <b>تحكم PhoneDive</b> في إعدادات إمكانية الوصول.</li><li data-os="ios">لإيقافه تمامًا، اضغط <b>إيقاف</b> وعطّل VPN الخاص بـ PhoneDive من الإعدادات.</li></ul>
+</div></section>
+
+<section class="wrap fix">
+<h2><span lang="en">Something not working?</span><span lang="ar">هل هناك مشكلة؟</span></h2>
+<div class="items">
+<details data-os="android"><summary><span lang="en">The app won't install</span><span lang="ar">التطبيق لا يُثبَّت</span></summary><p lang="en">Check that your phone has Android 13 or later and enough free space. If the download stopped early, delete the file and download it again on Wi-Fi.</p><p lang="ar">تأكد من أن هاتفك يعمل بأندرويد 13 أو أحدث وأن فيه مساحة كافية. إذا توقف التنزيل، فاحذف الملف ونزّله من جديد عبر Wi-Fi.</p></details>
+<details data-os="android"><summary><span lang="en">It listens but doesn't tap</span><span lang="ar">يستمع لكنه لا ينقر</span></summary><p lang="en">Open Accessibility settings, turn <b>PhoneDive Controls</b> off and on again, then try a small request.</p><p lang="ar">افتح إعدادات إمكانية الوصول، وعطّل <b>تحكم PhoneDive</b> ثم فعّله من جديد، وجرّب طلبًا بسيطًا.</p></details>
+<details data-os="android"><summary><span lang="en">It stops in the background</span><span lang="ar">يتوقف في الخلفية</span></summary><p lang="en">Some phones close apps to save battery. Open <b>Settings → Apps → PhoneDive → Battery</b> and choose <b>Unrestricted</b>. The name can differ on your phone.</p><p lang="ar">تغلق بعض الهواتف التطبيقات لتوفير البطارية. افتح <b>الإعدادات ← التطبيقات ← PhoneDive ← البطارية</b> واختر <b>غير مقيّد</b>. قد يختلف الاسم على هاتفك.</p></details>
+<details data-os="ios" id="pd-10" data-codes="10-29"><summary><span lang="en">Pairing fails</span><span lang="ar">فشل الاقتران</span> <small dir="ltr">PD-10 to PD-21</small></summary><p lang="en">Connect to Wi-Fi. In <b>Settings → Privacy &amp; Security → Local Network</b>, turn on PhoneDive. Pause any other VPN, then get a new code. If your work or school manages your VPN, ask them first.</p><p lang="ar">اتصل بشبكة Wi-Fi. في <b>الإعدادات ← الخصوصية والأمان ← الشبكة المحلية</b>، فعّل PhoneDive. أوقف أي VPN آخر مؤقتًا، ثم اطلب رمزًا جديدًا. إذا كانت جهة عملك أو مدرستك تدير الـ VPN، فاسألها أولًا.</p></details>
+<details data-os="ios" id="pd-30" data-codes="30-59"><summary><span lang="en">PhoneDive can't control the iPhone</span><span lang="ar">لا يستطيع PhoneDive التحكم بالآيفون</span> <small dir="ltr">PD-30 to PD-50</small></summary><p lang="en">Unlock the iPhone and connect to Wi-Fi. Close Xcode or iPhone Mirroring on your Mac. Check that Developer Mode is on, then tap <b>Try again</b>. If it still fails, restart the iPhone once.</p><p lang="ar">افتح قفل الآيفون واتصل بشبكة Wi-Fi. أغلق Xcode أو iPhone Mirroring على جهاز Mac. تأكد من تفعيل وضع المطوّر، ثم اضغط <b>حاول مرة أخرى</b>. إذا استمرت المشكلة، فأعد تشغيل الآيفون مرة واحدة.</p></details>
+<details id="pd-60" data-codes="60,64,65"><summary><span lang="en">The AI account is declined or at its limit</span><span lang="ar">رُفض حساب الذكاء الاصطناعي أو بلغ حدّه</span> <small dir="ltr">PD-60, PD-64, PD-65</small></summary><p lang="en">Check your internet connection and your plan, then try again later. You can also switch to another AI in PhoneDive. You don't need to repeat the setup.</p><p lang="ar">تحقق من الإنترنت ومن خطتك، ثم حاول لاحقًا. يمكنك أيضًا التبديل إلى ذكاء اصطناعي آخر داخل PhoneDive من دون إعادة الإعداد.</p></details>
+<details id="pd-61" data-codes="61-63"><summary><span lang="en">Screen sharing, sound or taps stop</span><span lang="ar">توقفت مشاركة الشاشة أو الصوت أو النقر</span> <small dir="ltr">PD-61 to PD-63</small></summary><p lang="en">Unlock the phone and end any other screen sharing. Check that PhoneDive can use the microphone, then start again.</p><p lang="ar">افتح قفل الهاتف وأوقف أي مشاركة أخرى للشاشة. تأكد من أن PhoneDive يستطيع استخدام الميكروفون، ثم ابدأ من جديد.</p></details>
+</div>
+</section>
+</main>
+<footer><div class="wrap"><a href="https://github.com/tamtom/phonedive/issues"><span lang="en">Report a problem</span><span lang="ar">أبلغ عن مشكلة</span></a><a data-os="android" href="https://github.com/tamtom/phonedive/releases"><span lang="en">All Android versions</span><span lang="ar">كل إصدارات أندرويد</span></a><a href="https://github.com/tamtom/phonedive"><span lang="en">Source code</span><span lang="ar">الشيفرة المصدرية</span></a></div></footer>
+
+<script>
+{
+/* Put the public TestFlight link here when there is one. The iPhone steps then change by themselves. */
+const TESTFLIGHT_LINK = '';
+
+/* Where each brand lists PhoneDive in Accessibility settings. */
+const BRANDS = [
+  ['Samsung', 'Samsung', 'Installed apps', 'التطبيقات المثبّتة', /SM-|Samsung/i],
+  ['Google Pixel', 'Google Pixel', 'Downloaded apps', 'التطبيقات التي تم تنزيلها', /Pixel/i],
+  ['Xiaomi, Redmi or POCO', 'Xiaomi أو Redmi أو POCO', 'Downloaded apps', 'التطبيقات التي تم تنزيلها', /Xiaomi|Redmi|POCO/i],
+  ['OnePlus, Oppo or Realme', 'OnePlus أو Oppo أو Realme', 'Downloaded apps or Installed services', 'التطبيقات التي تم تنزيلها أو الخدمات المثبّتة', /OnePlus|OPPO|CPH\d|RMX\d/i],
+  ['Vivo or iQOO', 'Vivo أو iQOO', 'Installed services', 'الخدمات المثبّتة', /vivo|iQOO|V2\d{3}/i],
+  ['Motorola or Nothing', 'Motorola أو Nothing', 'Downloaded apps', 'التطبيقات التي تم تنزيلها', /moto|Nothing/i],
+  ['Another phone', 'هاتف آخر', 'Downloaded apps, Installed apps or Installed services', 'التطبيقات التي تم تنزيلها أو التطبيقات المثبّتة أو الخدمات المثبّتة', /$^/],
+];
+const root = document.documentElement, el = id => document.getElementById(id), all = s => document.querySelectorAll(s);
+const found = BRANDS.findIndex(b => b[4].test(navigator.userAgent));
+let brand = found < 0 ? BRANDS.length - 1 : found;
+
+function showBrand() {
+  const ar = root.lang === 'ar';
+  el('brand').replaceChildren(...BRANDS.map((b, i) => new Option(b[ar ? 1 : 0], i, false, i === brand)));
+  all('[data-menu]').forEach(m => { m.textContent = BRANDS[brand][m.closest('[lang=ar]:not(html)') ? 3 : 2]; });
+}
+function platform(os) {
+  root.dataset.os = os;
+  for (const id of ['android', 'ios']) el(id).setAttribute('aria-pressed', String(id === os));
+}
+function language(lang) {
+  const ar = lang === 'ar';
+  root.lang = lang; root.dir = ar ? 'rtl' : 'ltr';
+  document.title = ar ? 'تنزيل PhoneDive' : 'Download PhoneDive';
+  el('language').textContent = ar ? 'English' : 'العربية';
+  el('language').removeAttribute('lang');
+  showBrand();
+}
+/* #android and #iphone open that platform. #pd-31 opens the answer that covers the code PD-31. */
+function openHash() {
+  const hash = location.hash.slice(1), code = +(hash.match(/^pd-(\d\d)$/) || [])[1];
+  if (hash === 'android') platform('android');
+  if (hash === 'iphone') platform('ios');
+  if (!code) return;
+  const item = [...all('[data-codes]')].find(d => d.dataset.codes.split(',').some(r => { const [a, b = a] = r.split('-'); return code >= a && code <= b; }));
+  if (!item) return;
+  if (item.dataset.os) platform(item.dataset.os);
+  item.open = true;
+  item.scrollIntoView();
+}
+el('android').onclick = () => { platform('android'); history.replaceState(null, '', '#android'); };
+el('ios').onclick = () => { platform('ios'); history.replaceState(null, '', '#iphone'); };
+el('language').onclick = () => language(root.lang === 'ar' ? 'en' : 'ar');
+el('brand').onchange = e => { brand = +e.target.value; showBrand(); };
+if (TESTFLIGHT_LINK) {
+  all('[data-invite]').forEach(n => { n.hidden = true; });
+  all('[data-public]').forEach(n => { n.hidden = false; });
+  all('[data-beta]').forEach(a => { a.href = TESTFLIGHT_LINK; });
+  const cta = document.querySelector('.cta[data-beta]');
+  cta.querySelector('[lang=en]').textContent = 'Join the iPhone beta';
+  cta.querySelector('[lang=ar]').textContent = 'انضم إلى نسخة الآيفون التجريبية';
+}
+platform(root.dataset.os);
+language(root.lang);
+openHash();
+addEventListener('hashchange', openHash);
+}
+</script>
+</body>
+</html>

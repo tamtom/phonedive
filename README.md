@@ -8,24 +8,26 @@
   <p>
     <img src="https://img.shields.io/badge/Android-13%E2%80%9316%20(Kotlin)-3DDC84?style=flat-square&logo=android&logoColor=white" alt="Android" />
     <img src="https://img.shields.io/badge/iOS-27%20(Swift%206%20%2B%20Rust)-007AFF?style=flat-square&logo=apple&logoColor=white" alt="iOS" />
-    <img src="https://img.shields.io/badge/AI%20Providers-7%20Built--in-3B82F6?style=flat-square" alt="7 Providers" />
+    <img src="https://img.shields.io/badge/AI%20Providers-8%20Built--in-3B82F6?style=flat-square" alt="8 Providers" />
     <img src="https://img.shields.io/badge/Voice%20Languages-18%2B%20%26%20Custom-06B6D4?style=flat-square" alt="Languages" />
   </p>
 </div>
 
 ---
 
-**PhoneDive** is a free, open-source **Skydive alternative for Android and iOS (iPhone)**. It sees your live screen, hears your voice, and drives any app directly from your phone — no cloud relay, no desktop tether after setup, and full choice of AI model (Gemini Live, OpenAI Realtime, OpenRouter, ChatGPT, DeepSeek, Gemini Flash, or Claude).
+**PhoneDive** controls Android phones and iPhones by voice or text. Start with a local tap test, then connect an assistant. The app is open source. Your AI provider may require paid access.
+
+[Download and install page, English and Arabic](https://omartamimi.com/tools/phonedive/) · [Use it free with Gemini Live](https://omartamimi.com/tools/phonedive/#free) · [Test and measure phone control](docs/phone-control-checks.md)
 
 ## Highlights
 
 - **Real-Time Screen & Voice Control:** Full-duplex live audio + visual grounding with event-driven settle detection (waits for animations to finish instead of hardcoded sleeps), numbered Set-of-Marks (`#N`), split-screen awareness, and sub-second direct app launch.
-- **7 AI Providers + Automatic Backup Failover:** Switch live between **Gemini Live**, **OpenAI Realtime**, **OpenRouter (100+ vision models with searchable picker)**, **ChatGPT (Sign in with ChatGPT)**, **DeepSeek**, **Gemini Flash**, and **Claude Code** — with automatic failover to your backup model/provider if the primary rate-limits or drops before acting.
+- **8 AI options.** ChatGPT handles individual requests. Skydive uses live screen sharing and requires eligible access. You can select the other providers in Settings. Cross-provider backup is off for new users.
 - **Hardware Echo Cancellation (AEC) & 0-LLM Instant Commands:** Android 13+ native hardware AEC lets you talk over YouTube videos or TTS replies without headphones. Instant 0ms voice commands (*"stop"*, *"wait / hold on"*, *"continue"*, *"be quiet"*, *"talk to me"*, *"close this app"*, *"close all apps"*, *"what are you doing?"*, *"split screen with YouTube and Calculator"*) run locally with zero LLM calls.
 - **Universal Voice & UI Languages:**
   - **Voice & AI Language:** English (default), Auto-detect (no mid-reply language mixing), 16+ built-in global presets (Arabic, Spanish, French, German, Italian, Portuguese, Turkish, Russian, Hindi, Urdu, Chinese, Japanese, Korean, Indonesian, Dutch, Polish), plus any custom BCP-47 code.
   - **App UI Language:** English (default) & Arabic (`العربية`) with instant runtime switching and full RTL/LTR layout support.
-- **Fast Deterministic Shortcuts & Safety Guard:** 0ms offline tools (battery, storage, time, world clock, calculator, conversions), 1-step URL/intent teleportation (`maps`, `navigate`, `yt`, `settings`, `whatsapp`, `shortcut`), teach-by-showing **Routines** (0-LLM replay), **Phone Brain** (clipboard / OTP context), and explicit **Yes / No** confirmation before sending, calling, deleting, paying, or entering passwords.
+- **Local tools and confirmations.** Run shortcuts, calculations and routines locally. When PhoneDive requests confirmation, silence declines the action. Detection depends on the provider and available screen information. Supervise sensitive tasks and stop before entering private details.
 
 ---
 
@@ -33,6 +35,7 @@
 
 | Provider | Mode | Highlights | Auth |
 |---|---|---|---|
+| **Skydive** | Live screen, voice or typed requests | Experimental OpenAI integration, separate from the ChatGPT planner | Eligible account with Skydive access |
 | **Gemini Live** | Full-duplex voice + vision | Real-time `BidiGenerateContent` WebSocket, live screen frames, silent-action mode, session resumption | Free / paid Gemini API key |
 | **OpenAI Realtime** | Full-duplex voice + vision | `gpt-realtime` WebSocket GA protocol, Whisper transcription locked to your language, live tool calls | OpenAI API key |
 | **OpenRouter** | Streaming multimodal turns | Searchable live model picker (100+ vision models, pricing tags, latency-sorted routing, backup model failover) | OpenRouter API key |
@@ -61,7 +64,7 @@
 
 #### Option A: Download Prebuilt APK
 1. Open **[Latest Release](https://github.com/tamtom/phonedive/releases/latest)** on your Android phone and install `PhoneDive.apk`.
-2. Open **PhoneDive** and complete the guided 3-step setup (**Microphone**, **AI Provider**, **Accessibility Controls**).
+2. Enable phone control, test one tap, then connect an assistant. Choose Type Only to skip microphone access. Published APKs may still have an older setup flow.
 
 #### Option B: Build from Source
 ```bash
@@ -86,7 +89,11 @@ The menu name depends on your phone brand:
 > 2. Tap the **⋮** menu (top right) → **Allow restricted settings** and confirm with your PIN/fingerprint.
 > 3. Return to **Accessibility** and turn **PhoneDive Controls** ON.
 
-### iOS (iOS 27 + Xcode 27)
+### iPhone (iOS 27+)
+
+Internal testers can install PhoneDive from their team invitation in TestFlight. There is no public invitation yet. Pair on a trusted Wi-Fi network and check the target before connecting an assistant. The local VPN can interrupt another VPN. Review the Developer Mode and download prompts.
+
+#### Build from source with Xcode 27
 
 ```bash
 # 1. Configure your personal Bundle ID and Apple Developer Team ID (gitignored)
@@ -106,7 +113,7 @@ See [ios/README.md](ios/README.md) for detailed iOS build options and [docs/term
 ## Security & Privacy
 
 - **Encrypted Local Secrets:** API keys and OAuth tokens are stored strictly on-device in **Android Keystore (AES-GCM)** and **iOS Keychain**. Local config files (`android/local.properties`, `ios/Config/Local.xcconfig`) are gitignored and never checked in.
-- **Direct Connections Only:** PhoneDive talks directly from your phone to your chosen AI provider — there is no PhoneDive backend or third-party proxy.
+- **Screen sharing.** AI services may receive visible notifications, screen content, requests and shared audio. Review the selected assistant, bridge and optional backups before starting. End the session before opening private content.
 - **No Unwanted Cloud Audio:** Smart PTT keeps the microphone off at rest; *"Hey Jarvis"* wake word detection and Silero VAD run locally on-device.
 - **Local-Only Bridge:** `bridge/claude-bridge.mjs` binds exclusively to `127.0.0.1`, disables Claude CLI tools/MCP, and strips API billing environment variables.
 
