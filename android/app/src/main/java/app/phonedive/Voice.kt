@@ -58,6 +58,15 @@ class Voice(private val context: Context, private val prefs: Prefs, private val 
     private var lastSpokenEndedAt = 0L
 
     val listening get() = wanted
+    /** Push-to-talk is down. */
+    val held get() = pttHeld
+    /** The user asked for this turn, or speaks now. */
+    val conversing get() = wanted && (pttHeld || SystemClock.uptimeMillis() - heardAt < SPEECH_GAP_MS ||
+        (singleShot && !inFollowUp && SystemClock.uptimeMillis() - startedAt < NO_SPEECH_MS))
+    @Volatile private var startedAt = 0L
+    /** The last sign of speech. A recognizer can report a start and then never an end. */
+    @Volatile private var heardAt = 0L
+    private val guard get() = (context as? AgentService)?.mediaGuard
     val isFollowUp get() = inFollowUp
 
     private inline fun onMain(crossinline block: () -> Unit) {
@@ -80,14 +89,21 @@ class Voice(private val context: Context, private val prefs: Prefs, private val 
     fun start(oneShot: Boolean = prefs.micMode == "smart" || prefs.micMode == "wake", followUpMs: Long = 0L) {
         onMain {
             if (prefs.micMode == "type" && !oneShot && followUpMs <= 0L) { stop(); return@onMain }
+            // A video plays and the user did not ask to talk: a follow-up or an open microphone would hear the video.
+            if ((!oneShot || followUpMs > 0L) && guard?.blocks == true) { stop(); guard?.rest(); return@onMain }
             main.removeCallbacks(sleepTimer)
             cancelPendingRestart()
+            heardAt = 0L
+            startedAt = SystemClock.uptimeMillis()
             wanted = true
             singleShot = oneShot
             inFollowUp = followUpMs > 0L
             peakRms = 0f
             if (followUpMs > 0L) main.postDelayed(sleepTimer, followUpMs)
-            begin()
+            // The last sound of a video that stopped just now must not start the turn.
+            val wait = if (fromEar) 0L else guard?.settleMs() ?: 0L
+            if (wait <= 0L) begin()
+            else Runnable { pendingRestart = null; begin() }.let { pendingRestart = it; main.postDelayed(it, wait) }
         }
     }
 
@@ -147,6 +163,19 @@ class Voice(private val context: Context, private val prefs: Prefs, private val 
         }
     }
 
+    /** PhoneDive listens for a voice with its own microphone. The speech recognizer is closed. */
+    val earOpen get() = echoInput != null && !wanted
+    private var fromEar = false
+
+    /** Main thread. False when this phone or this engine cannot do it. */
+    fun openEar(): Boolean = !wanted && !geminiUsable() && ensureEchoInput() != null
+
+    /** Main thread. The voice started already, so the recognizer also gets the sound from just before. */
+    fun startFromEar() {
+        fromEar = true
+        start(oneShot = true)
+    }
+
     private fun closeEchoInput() {
         runCatching { echoInput?.close() }
         echoInput = null
@@ -163,7 +192,8 @@ class Voice(private val context: Context, private val prefs: Prefs, private val 
                 },
                 onRead = {
                     L.i(TAG, "Native AEC confirmed: recognizer reading processed audio")
-                }
+                },
+                onLevel = { rms, ms -> guard?.heard(rms, ms) }
             )
         }.onFailure {
             L.i(TAG, "Standard microphone (Native AEC unavailable: ${it.message})")
@@ -238,7 +268,9 @@ class Voice(private val context: Context, private val prefs: Prefs, private val 
             }
         }
         ensureEchoInput()?.let { aec ->
-            runCatching { aec.attach(this) }.onFailure {
+            val withEarlier = fromEar
+            fromEar = false
+            runCatching { aec.attach(this, withEarlier) }.onFailure {
                 L.w(TAG, "Native AEC attach failed (${it.message}) -> standard microphone")
                 aecFailed = true
                 closeEchoInput()
@@ -303,6 +335,7 @@ class Voice(private val context: Context, private val prefs: Prefs, private val 
         if (engine != ENGINE_GEMINI || !wanted) return
         main.removeCallbacks(sleepTimer)
         inFollowUp = false
+        heardAt = SystemClock.uptimeMillis()
         listener.onSpeechStart()
     }
 
@@ -314,6 +347,7 @@ class Voice(private val context: Context, private val prefs: Prefs, private val 
 
     override fun sttPartial(text: String) {
         if (engine != ENGINE_GEMINI || !wanted || testDry) return
+        heardAt = SystemClock.uptimeMillis()
         listener.onSpeech(text, false, pttHeld || singleShot || peakRms >= NEAR_FIELD_RMS)
     }
 
@@ -322,6 +356,7 @@ class Voice(private val context: Context, private val prefs: Prefs, private val 
     }
 
     override fun sttResumeListening() {
+        heardAt = 0L
         if (engine == ENGINE_GEMINI && wanted) listener.onListening(true, inFollowUp)
     }
 
@@ -361,6 +396,7 @@ class Voice(private val context: Context, private val prefs: Prefs, private val 
 
     /** One final text from one of the two engines. */
     private fun deliver(t: String) {
+        heardAt = 0L
         if (t.isNotEmpty() && isSelfEcho(t)) {
             L.i(TAG, "ignored self-speech echo: $t")
             if (wanted && !singleShot && engine == ENGINE_ANDROID) restart()
@@ -404,6 +440,7 @@ class Voice(private val context: Context, private val prefs: Prefs, private val 
             if (engine != ENGINE_ANDROID) return
             main.removeCallbacks(sleepTimer)
             inFollowUp = false
+            heardAt = SystemClock.uptimeMillis()
             listener.onSpeechStart()
         }
         override fun onRmsChanged(rmsdB: Float) {
@@ -416,6 +453,7 @@ class Voice(private val context: Context, private val prefs: Prefs, private val 
         override fun onPartialResults(partial: Bundle?) {
             if (engine != ENGINE_ANDROID) return
             val t = best(partial)
+            if (t.isNotEmpty()) heardAt = SystemClock.uptimeMillis()
             if (t.isNotEmpty()) listener.onSpeech(t, false, pttHeld || singleShot || peakRms >= NEAR_FIELD_RMS)
         }
         override fun onResults(results: Bundle?) {
@@ -424,6 +462,7 @@ class Voice(private val context: Context, private val prefs: Prefs, private val 
         }
         override fun onError(error: Int) {
             if (engine != ENGINE_ANDROID) return
+            heardAt = 0L
             L.d(TAG, "recognizer error $error (onDevice=$onDevice, oneShot=$singleShot)")
             // If Native AEC pipe was attached but never consumed by this ROM's recognizer, drop AEC immediately.
             val aec = echoInput
@@ -467,6 +506,7 @@ class Voice(private val context: Context, private val prefs: Prefs, private val 
         private const val ENGINE_ANDROID = 2
         /** One-shot listening stops when no speech starts in this time. */
         private const val NO_SPEECH_MS = 15_000L
+        private const val SPEECH_GAP_MS = 10_000L
         /** After a Gemini failure the Android recognizer does the work for this time. */
         private const val GEMINI_BLOCK_MS = 60_000L
         private val BASE_VOCABULARY = listOf(

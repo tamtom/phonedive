@@ -13,6 +13,7 @@ import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.media.audiofx.AcousticEchoCanceler
 import android.media.ToneGenerator
 import android.os.Build
 import android.os.Bundle
@@ -67,7 +68,8 @@ class WakeWord(private val context: Context, private val prefs: Prefs, private v
             val e = OrtEnvironment.getEnvironment()
             env = e
             val opts = OrtSession.SessionOptions().apply {
-                setIntraOpNumThreads(2)
+                // A second thread spins between the 80 ms steps and uses a full CPU core all the time.
+                setIntraOpNumThreads(1)
                 setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
             }
             fun load(asset: String): OrtSession {
@@ -313,38 +315,44 @@ class WakeWord(private val context: Context, private val prefs: Prefs, private v
         return "samples=${shorts.size} int16_peak=${"%.4f".format(pInt16)}@chunk$idx1 norm_peak=${"%.4f".format(pNorm)}@chunk$idx2"
     }
 
+    private val echoCheck = EchoMicCheck(frameMs = 80, heard = prefs.echoMicWorks) { prefs.echoMicWorks = true }
+    private fun echoWanted() = !echoCheck.dead && (context as? AgentService)?.mediaGuard?.playing == true
+
+    private fun echoFilter(rec: AudioRecord): AcousticEchoCanceler? = runCatching {
+        if (AcousticEchoCanceler.isAvailable()) AcousticEchoCanceler.create(rec.audioSessionId)?.apply { enabled = true } else null
+    }.getOrNull()
+
     @SuppressLint("MissingPermission")
+    private fun openMic(rate: Int, step: Int, echo: Boolean): AudioRecord? {
+        val minBuf = AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+        val source = if (echo) MediaRecorder.AudioSource.VOICE_COMMUNICATION else MediaRecorder.AudioSource.MIC
+        // Retry briefly in case SpeechRecognizer is still releasing the mic HAL right after a task/cancel.
+        for (attempt in 0 until 4) {
+            if (!running || released) return null
+            val candidate = runCatching {
+                AudioRecord(source, rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, maxOf(minBuf * 2, step * 8))
+            }.getOrNull()
+            if (candidate != null && candidate.state == AudioRecord.STATE_INITIALIZED) return candidate
+            runCatching { candidate?.release() }
+            runCatching { Thread.sleep(220) }
+        }
+        return null
+    }
+
     private fun loop() {
         if (!ensureModelsLoaded()) { running = false; return }
         val rate = 16000
         val step = 1280 // 80ms
         val overlap = 480 // 3 * 160
-        val minBuf = AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
-        var rec: AudioRecord? = null
-        // Retry briefly in case SpeechRecognizer is still releasing the mic HAL right after a task/cancel.
-        for (attempt in 0 until 4) {
-            if (!running || released) return
-            val candidate = runCatching {
-                AudioRecord(
-                    MediaRecorder.AudioSource.MIC,
-                    rate,
-                    AudioFormat.CHANNEL_IN_MONO,
-                    AudioFormat.ENCODING_PCM_16BIT,
-                    maxOf(minBuf * 2, step * 8)
-                )
-            }.getOrNull()
-            if (candidate != null && candidate.state == AudioRecord.STATE_INITIALIZED) {
-                rec = candidate
-                break
-            }
-            runCatching { candidate?.release() }
-            runCatching { Thread.sleep(220) }
-        }
+        var echo = echoWanted()
+        var rec = openMic(rate, step, echo)
+        if (rec == null && echo) { echoCheck.failed(); echo = false; rec = openMic(rate, step, false) }
         if (rec == null) {
-            L.w(TAG, "WakeWord AudioRecord init failed after retries")
+            if (running && !released) L.w(TAG, "WakeWord AudioRecord init failed after retries")
             running = false
             return
         }
+        var aec = if (echo) echoFilter(rec) else null
 
         val pcm = ShortArray(step)
         val rawWindow = FloatArray(step + overlap)
@@ -359,12 +367,25 @@ class WakeWord(private val context: Context, private val prefs: Prefs, private v
         var triggered = false
 
         rec.startRecording()
-        L.i(TAG, "WakeWord armed ('Hey Jarvis', src=MIC, threshold=$THRESHOLD)")
+        L.i(TAG, "WakeWord armed ('Hey Jarvis', src=${if (echo) "echo-cancelled" else "MIC"}, threshold=${threshold(echo)})")
+        if (echo) echoCheck.opened()
         try {
             while (running && !released) {
+                if (echo != echoWanted()) {
+                    // A video started or stopped. Change the microphone source and keep the detector state.
+                    echo = !echo
+                    runCatching { aec?.release() }; aec = null
+                    runCatching { rec?.stop(); rec?.release() }
+                    rec = openMic(rate, step, echo) ?: break
+                    if (echo) aec = echoFilter(rec)
+                    rec.startRecording()
+                    if (echo) echoCheck.opened()
+                    L.i(TAG, "WakeWord source: ${if (echo) "echo-cancelled" else "MIC"}")
+                }
+                val mic = rec ?: break
                 var read = 0
                 while (read < step && running && !released) {
-                    val n = rec.read(pcm, read, step - read)
+                    val n = mic.read(pcm, read, step - read)
                     if (n <= 0) break
                     read += n
                 }
@@ -378,6 +399,10 @@ class WakeWord(private val context: Context, private val prefs: Prefs, private v
                     sumSq += v * v
                 }
                 val rms = sqrt(sumSq / step)
+                if (echo) {
+                    echoCheck.frame(silent = sumSq == 0.0)
+                    (context as? AgentService)?.mediaGuard?.heard(rms, 80)
+                }
                 if (rms > logPeakRms) logPeakRms = rms
                 if (rms >= 90.0) activeHangover = 32 // 32 * 80ms = ~2.5s hangover after voice activity!
                 else if (activeHangover > 0) activeHangover--
@@ -403,7 +428,7 @@ class WakeWord(private val context: Context, private val prefs: Prefs, private v
                     lastLogAt = now; logPeakScore = 0f; logPeakRms = 0.0
                 }
 
-                if (score >= THRESHOLD && now - lastTriggerAt > COOLDOWN_MS) {
+                if (score >= threshold(echo) && now - lastTriggerAt > COOLDOWN_MS) {
                     lastTriggerAt = now
                     L.i(TAG, "WakeWord TRIGGERED! ('Hey Jarvis' score=${"%.3f".format(score)}, rms=${rms.toInt()})")
                     triggered = true
@@ -414,7 +439,10 @@ class WakeWord(private val context: Context, private val prefs: Prefs, private v
         } catch (e: Exception) {
             L.w(TAG, "WakeWord loop error: ${e.message}")
         } finally {
-            runCatching { rec.stop(); rec.release() }
+            runCatching { aec?.release() }
+            runCatching { rec?.stop(); rec?.release() }
+            // The microphone failed: the next request may start the detector again.
+            if (worker === Thread.currentThread()) running = false
             L.i(TAG, "WakeWord mic released (triggered=$triggered)")
         }
         if (triggered && !released) {
@@ -495,6 +523,33 @@ class WakeWord(private val context: Context, private val prefs: Prefs, private v
     companion object {
         private const val TAG = "PhoneDive"
         private const val THRESHOLD = 0.35f
+        // Echo cancellation removes the video but also weakens the voice: spoken phrases score 0.1-0.9 and a video less than 0.05.
+        private const val ECHO_THRESHOLD = 0.10f
+        private fun threshold(echo: Boolean) = if (echo) ECHO_THRESHOLD else THRESHOLD
         private const val COOLDOWN_MS = 2200L
     }
+}
+
+/**
+ * Some phones give only zeros from the call microphone when there is no call. Other phones (vivo) remove a loud
+ * video so well that the sound is exactly zero until the user speaks. So a long silence alone is not a fault:
+ * the microphone is dead only if it never gave one sound. [onHeard] stores the first sound for the next start,
+ * because a video that plays from the first moment can also be removed completely.
+ */
+class EchoMicCheck(frameMs: Int, private var heard: Boolean = false, private val onHeard: () -> Unit = {}) {
+    private val limit = DEAD_MS / frameMs
+    private var silentFrames = 0
+    @Volatile var dead = false
+        private set
+
+    fun opened() { silentFrames = 0 }
+    fun failed() { dead = true }
+
+    fun frame(silent: Boolean) {
+        if (heard) return
+        if (!silent) { heard = true; onHeard(); return }
+        if (++silentFrames > limit) dead = true
+    }
+
+    private companion object { const val DEAD_MS = 6_000 }
 }

@@ -115,6 +115,10 @@ class Prefs(context: Context) {
     var onDeviceSpeech: Boolean get() = bool("on_device_speech", true); set(v) = put("on_device_speech", v)
     /** Android 13+ hardware AEC pipe for SpeechRecognizer so voice works while videos/TTS play out loud. */
     var nativeAecEnabled: Boolean get() = bool("native_aec_enabled", true); set(v) = put("native_aec_enabled", v)
+    /** Other apps' sound stays out of the microphone. See [MediaGuard]. */
+    var ignoreMedia: Boolean get() = bool("ignore_media", true); set(v) = put("ignore_media", v)
+    /** PhoneDive holds the media volume at zero now. A new process gives the sound back. */
+    var mediaMuted: Boolean get() = bool("media_muted", false); set(v) = put("media_muted", v)
     /** Speech-to-text: "gemini" (Arabic + English; falls back to Android with no key or no network) | "android". */
     var sttEngine: String get() = str("stt_engine", "gemini"); set(v) = put("stt_engine", v)
     var sttModel: String get() = str("stt_model", "gemini-transcribe-live-1"); set(v) = put("stt_model", v)
@@ -154,6 +158,12 @@ class Prefs(context: Context) {
     var setOfMarks: Boolean get() = bool("set_of_marks", true); set(v) = put("set_of_marks", v)
     var phoneBrainEnabled: Boolean get() = bool("phone_brain", true); set(v) = put("phone_brain", v)
     var teleportEnabled: Boolean get() = bool("teleport", true); set(v) = put("teleport", v)
+    /** Lets Gemini Flash make the first move while a slower model plans. Off by default: it sends the request to Google too. */
+    var quickHand: Boolean get() = bool("quick_hand", false); set(v) = put("quick_hand", v)
+    /** Asks OpenAI for the `priority` service tier with a ChatGPT sign-in. Off by default: it can use up the plan faster. */
+    var chatGptPriority: Boolean get() = bool("chatgpt_priority", false); set(v) = put("chatgpt_priority", v)
+    /** Remembers on this phone which control opens which page of an app. */
+    var appMapEnabled: Boolean get() = bool("app_map", true); set(v) = put("app_map", v)
     var macroReplayEnabled: Boolean get() = bool("macro_replay", true); set(v) = put("macro_replay", v)
     var fastScreenCapture: Boolean get() = bool("fast_screen_capture", false); set(v) = put("fast_screen_capture", v)
     /** Ends a Skydive session after 2 minutes with no use. */
@@ -166,6 +176,13 @@ class Prefs(context: Context) {
     var verifiedTapMs: Long get() = sp.getLong("verified_tap_ms", -1L); set(v) = put("verified_tap_ms", v)
     /** The step of the restricted-settings guide: 0 tap the grey switch, 1 allow in App info, 2 turn on the switch. */
     var restrictedStage: Int get() = sp.getInt("restricted_stage", 0); set(v) { sp.edit().putInt("restricted_stage", v).apply() }
+    /** The Accessibility service worked and the setup did not appear since then. */
+    var controlsWorked: Boolean get() = bool("controls_worked", false); set(v) = put("controls_worked", v)
+    /** This phone removes the sound of other apps from the microphone. See [EchoEar]. */
+    var echoClean: Boolean get() = bool("echo_clean", false); set(v) = put("echo_clean", v)
+    var echoLeakedAt: Long get() = long("echo_leaked_at", 0L); set(v) = put("echo_leaked_at", v)
+    /** The microphone with echo cancellation gave sound on this phone at least once. */
+    var echoMicWorks: Boolean get() = bool("echo_mic_works", false); set(v) = put("echo_mic_works", v)
     var tapChecked: Boolean get() = bool("tap_checked", false); set(v) = put("tap_checked", v)
     var finishedPractice: Boolean get() = bool("finished_practice", false); set(v) = put("finished_practice", v)
     var screenshotConsent: Boolean get() = bool("screenshot_consent", false); set(v) = put("screenshot_consent", v)

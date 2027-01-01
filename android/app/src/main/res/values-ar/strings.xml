@@ -10,6 +10,8 @@
     <string name="status_ready">جاهز</string>
     <string name="status_setup">إعداد</string>
     <string name="hero_headline_ready">جاهز متى ما أردت</string>
+    <string name="hero_headline_returning">جارٍ إعادة الاتصال…</string>
+    <string name="toast_controls_return">أوقف هاتفك PhoneDive مؤقتًا. سيعود خلال ثوانٍ.</string>
     <string name="hero_headline_active">PhoneDive يعمل الآن</string>
     <string name="action_done">تم</string>
 
@@ -132,6 +134,11 @@
     <string name="backup_off">إيقاف</string>
     <string name="dialog_backup_provider_title">المزوّد الاحتياطي</string>
     <string name="hint_backup_provider">إذا تعثّر النموذج الرئيسي قبل التنفيذ، يحوّل PhoneDive تلقائياً للاحتياطي.</string>
+    <string name="switch_ignore_media">تجاهل الفيديو والموسيقى</string>
+    <string name="hint_ignore_media">لا يتفاعل PhoneDive مع صوت التطبيقات الأخرى. تكلم مباشرة: يتوقف الفيديو ثم يكمل. إذا لم يستطع هاتفك إزالة هذا الصوت من الميكروفون، اضغط الفقاعة أو اضغط مطولًا على خفض الصوت أو قل كلمة التنبيه.</string>
+    <string name="media_hint_open">يوجد صوت قيد التشغيل. تكلم معي مباشرة.</string>
+    <string name="media_hint_tap">يوجد صوت قيد التشغيل. اضغط عليّ لتتكلم.</string>
+    <string name="media_hint_wake_fmt">يوجد صوت قيد التشغيل. اضغط عليّ أو قل «%1$s» لتتكلم.</string>
     <string name="switch_native_aec">إلغاء الصدى العتادي (AEC)</string>
     <string name="hint_native_aec">أندرويد 13+: تحدث أثناء تشغيل الفيديو أو الردود الصوتية بدون سماعات.</string>
     <string name="err_add_openrouter_key">أضف مفتاح OpenRouter في الإعدادات.</string>
@@ -231,6 +238,14 @@
     <string name="cap_som">رؤية 960px + ترقيم العناصر</string>
     <string name="cap_macro">إعادة تشغيل الروتينات</string>
     <string name="cap_brain">الإشعارات والحافظة</string>
+    <string name="cap_app_map">تعلّم صفحات التطبيقات</string>
+    <string name="hint_app_map">يتذكر على هذا الجهاز أي زر يفتح أي صفحة، فتحتاج المهام القادمة إلى خطوات أقل. يستلم الذكاء الاصطناعي الذي اخترته أسماء صفحات التطبيق المفتوح. لا تُحفظ تطبيقات المحادثة والبريد وجهات الاتصال أبداً.</string>
+    <string name="btn_clear_app_map">نسيان الصفحات المحفوظة</string>
+    <string name="toast_app_map_cleared">تم حذف الصفحات المحفوظة</string>
+    <string name="cap_quick_hand">خطوة أولى سريعة</string>
+    <string name="hint_quick_hand">يفتح Gemini Flash التطبيق المناسب بينما يفكر النموذج الأبطأ. يحتاج إلى مفتاح Gemini ويرسل طلبك إلى Google أيضاً.</string>
+    <string name="switch_chatgpt_priority">سرعة ذات أولوية</string>
+    <string name="hint_chatgpt_priority">يطلب من OpenAI إجابات أسرع. قد يستهلك هذا اشتراكك بسرعة أكبر.</string>
     <string name="cap_fast_capture">التقاط شاشة سريع 30 إطار/ث (MediaProjection)</string>
     <string name="hint_fast_capture">مشاركة شاشة اختيارية عبر المعالج الرسومي لكل المزوّدين (~5 مللي ثانية بدون وميض). يستخدمها Skydive تلقائياً.</string>
     <string name="hint_speech_languages">لغات النطق (en-US,ar-JO)</string>

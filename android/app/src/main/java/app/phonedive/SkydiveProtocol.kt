@@ -650,20 +650,32 @@ data class SkydiveConfirmRequest(val id: String, val text: String) {
 object SkydiveQuiet {
     private const val LIMIT_SEC = 120.0
     private const val VOICE_SEC = 10.0
-    private const val LOUD_RMS = 700.0
+    const val LOUD_RMS = 700.0
 
     fun isOver(unusedSec: Double, silentSec: Double): Boolean = unusedSec >= LIMIT_SEC && silentSec >= VOICE_SEC
 
     /** [pcm] is 16-bit little-endian sound from the microphone. */
-    fun isLoud(pcm: ByteArray): Boolean {
+    fun isLoud(pcm: ByteArray): Boolean = rms(pcm) > LOUD_RMS
+
+    fun rms(pcm: ByteArray): Double {
         val count = pcm.size / 2
-        if (count == 0) return false
+        if (count == 0) return 0.0
         var sum = 0.0
         for (i in 0 until count) {
             val s = ((pcm[2 * i + 1].toInt() shl 8) or (pcm[2 * i].toInt() and 0xFF)).toDouble()
             sum += s * s
         }
-        return sum / count > LOUD_RMS * LOUD_RMS
+        return kotlin.math.sqrt(sum / count)
+    }
+
+    /** The same check for the received voice. The buffer keeps its position. */
+    fun isLoud(pcm: java.nio.ByteBuffer, rms: Double): Boolean {
+        val s = pcm.duplicate().order(java.nio.ByteOrder.LITTLE_ENDIAN).asShortBuffer()
+        val count = s.remaining()
+        if (count == 0) return false
+        var sum = 0.0
+        while (s.hasRemaining()) { val v = s.get().toDouble(); sum += v * v }
+        return sum / count > rms * rms
     }
 }
 

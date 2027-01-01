@@ -253,6 +253,25 @@ enum class AccessGuide {
 }
 
 /**
+ * A vivo phone removes the Accessibility permission of each app while its Settings app is open, and gives it back
+ * about 9 seconds later. Other phones start the service again after the app was closed. The setup must not appear then.
+ */
+object ControlsPause {
+    const val WAIT_MS = 15_000L
+
+    /** [waitedMs]: how long the app is open without the service. [switchOn]: the switch in the Accessibility settings. */
+    fun comesBack(worked: Boolean, switchOn: Boolean, vivo: Boolean, waitedMs: Long): Boolean =
+        worked && (switchOn || vivo) && waitedMs < WAIT_MS
+
+    fun switchOn(context: Context): Boolean = runCatching {
+        android.provider.Settings.Secure.getString(context.contentResolver, android.provider.Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES)
+            .orEmpty().split(':').any { android.content.ComponentName.unflattenFromString(it)?.packageName == context.packageName }
+    }.getOrDefault(false)
+
+    val isVivo get() = Build.MANUFACTURER.equals("vivo", ignoreCase = true)
+}
+
+/**
  * Android blocks the Accessibility switch of an app that came from a browser or a file manager.
  * The app cannot read if the user has allowed it already (Android keeps that state private).
  */

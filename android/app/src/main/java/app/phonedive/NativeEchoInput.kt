@@ -25,6 +25,7 @@ internal class NativeEchoInput private constructor(
     private val effect: AcousticEchoCanceler,
     private val onFailure: (String) -> Unit,
     private val onRead: () -> Unit,
+    private val onLevel: (rms: Double, ms: Int) -> Unit,
 ) : Closeable {
 
     companion object {
@@ -32,9 +33,11 @@ internal class NativeEchoInput private constructor(
         private const val FORMAT = AudioFormat.ENCODING_PCM_16BIT
         private const val CHANNEL = AudioFormat.CHANNEL_IN_MONO
         private const val TAG = "PhoneDive"
+        /** The sound before the recognizer started: 1.2 s. It fits in the 64 KB of a pipe. */
+        private const val EARLIER_BYTES = 38_400
 
         @SuppressLint("MissingPermission")
-        fun open(onFailure: (String) -> Unit, onRead: () -> Unit): NativeEchoInput {
+        fun open(onFailure: (String) -> Unit, onRead: () -> Unit, onLevel: (rms: Double, ms: Int) -> Unit): NativeEchoInput {
             check(AcousticEchoCanceler.isAvailable()) { "no device echo canceler" }
             val minimum = AudioRecord.getMinBufferSize(RATE, CHANNEL, FORMAT)
             check(minimum > 0) { "unsupported microphone format" }
@@ -57,7 +60,7 @@ internal class NativeEchoInput private constructor(
                 mic.startRecording()
                 check(mic.recordingState == AudioRecord.RECORDSTATE_RECORDING) { "microphone unavailable" }
                 L.i(TAG, "Native AEC enabled (session=${mic.audioSessionId})")
-                return NativeEchoInput(mic, aec, onFailure, onRead).also { it.start() }
+                return NativeEchoInput(mic, aec, onFailure, onRead, onLevel).also { it.start() }
             } catch (e: Exception) {
                 runCatching { aec?.release() }
                 runCatching { mic.release() }
@@ -73,8 +76,13 @@ internal class NativeEchoInput private constructor(
     @Volatile var consumed = false
         private set
 
+    /** The last sound that no recognizer has read. */
+    private val earlier = ArrayDeque<ByteArray>()
+    private var earlierBytes = 0
+
+    /** [withEarlier]: the recognizer first gets the sound that made PhoneDive start it, so no word is lost. */
     @Synchronized
-    fun attach(intent: Intent) {
+    fun attach(intent: Intent, withEarlier: Boolean = false) {
         detach()
         consumed = false
         confirmed = false
@@ -85,6 +93,9 @@ internal class NativeEchoInput private constructor(
             val flags = Os.fcntlInt(writer!!.fileDescriptor, OsConstants.F_GETFL, 0)
             Os.fcntlInt(writer!!.fileDescriptor, OsConstants.F_SETFL, flags or OsConstants.O_NONBLOCK)
         }
+        if (withEarlier) runCatching { for (part in earlier) Os.write(writer!!.fileDescriptor, part, 0, part.size) }
+        earlier.clear()
+        earlierBytes = 0
         intent.putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE, reader)
         intent.putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_CHANNEL_COUNT, 1)
         intent.putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_ENCODING, FORMAT)
@@ -110,7 +121,14 @@ internal class NativeEchoInput private constructor(
                     break
                 }
                 if (n == 0) continue
-                val fd = synchronized(this) { writer?.fileDescriptor } ?: continue
+                onLevel(SkydiveQuiet.rms(if (n == buf.size) buf else buf.copyOf(n)), n / 2 * 1000 / RATE)
+                val fd = synchronized(this) {
+                    writer?.fileDescriptor ?: run {
+                        earlier.addLast(buf.copyOf(n)); earlierBytes += n
+                        while (earlierBytes > EARLIER_BYTES) earlierBytes -= earlier.removeFirst().size
+                        null
+                    }
+                } ?: continue
                 try {
                     val wrote = Os.write(fd, buf, 0, n)
                     if (wrote > 0) {

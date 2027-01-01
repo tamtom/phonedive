@@ -62,7 +62,12 @@ class Executor(private val svc: AgentService) {
     fun isPasswordInput(type: Int, vararg fieldCues: CharSequence?): Boolean =
         EditorSecurity.isSensitiveInputType(type, *fieldCues)
 
-    suspend fun run(cmd: Cmd, obs: Observation, allowSensitive: Boolean = false): Outcome = when (cmd.verb) {
+    suspend fun run(cmd: Cmd, obs: Observation, allowSensitive: Boolean = false): Outcome {
+        svc.mediaGuard.beforeAction()
+        return perform(cmd, obs, allowSensitive)
+    }
+
+    private suspend fun perform(cmd: Cmd, obs: Observation, allowSensitive: Boolean): Outcome = when (cmd.verb) {
         "tap", "long", "double" -> pointer(cmd, obs)
         "drag" -> drag(cmd, obs)
         "swipe" -> {
@@ -75,6 +80,15 @@ class Executor(private val svc: AgentService) {
         "scroll" -> scroll(cmd, obs)
         "scroll_until" -> scrollUntil(cmd.text ?: "", cmd.word ?: "down", obs)
         "wait_for" -> waitFor(cmd.text ?: "", (cmd.nums.firstOrNull() ?: 6000).toLong().coerceIn(500, 10_000))
+        "read" -> readList(cmd, obs)
+        "switch" -> setSwitch(cmd, obs)
+        "wait" -> { delay((cmd.nums.firstOrNull() ?: 500).toLong().coerceIn(0, 3000)); Outcome(true, "waited") }
+        "media" -> DeviceActions.media(svc, cmd.text ?: "")
+        "torch" -> DeviceActions.torch(svc, cmd.text == "on")
+        "lock" -> global(AccessibilityService.GLOBAL_ACTION_LOCK_SCREEN, "locked the screen")
+        "answer_call" -> DeviceActions.call(svc, answer = true)
+        "hang_up" -> DeviceActions.call(svc, answer = false)
+        "clear_notifs" -> clearNotifications()
         "type", "replace", "type_enter" -> type(cmd, obs, allowSensitive = allowSensitive)
         "search" -> inAppSearch(cmd.text ?: "", obs)
         "appsearch" -> appSearch(cmd.text ?: "", cmd.word ?: "")
@@ -89,7 +103,12 @@ class Executor(private val svc: AgentService) {
         "screenshot" -> takeSystemScreenshot()
         "open" -> open(cmd.text ?: "", cmd.word)
         "settings" -> Teleport.openSettings(svc, cmd.text ?: cmd.word ?: "")
-        "default" -> Teleport.openDefaultApp(svc, cmd.text ?: cmd.word ?: "")
+        "default" -> {
+            val role = cmd.text ?: cmd.word ?: ""
+            val out = Teleport.openDefaultApp(svc, role)
+            // Some phones have no default app for a role, for example vivo for the calculator. Then open it by its name.
+            if (out.ok) out else open(role).takeIf { it.ok } ?: out
+        }
         "maps" -> Teleport.mapsSearch(svc, cmd.text ?: "", navigate = false)
         "navigate" -> Teleport.mapsSearch(svc, cmd.text ?: "", navigate = true)
         "yt" -> Teleport.youtubeSearch(svc, cmd.text ?: "")
@@ -134,8 +153,9 @@ class Executor(private val svc: AgentService) {
             if (cmd.nums.any { it !in 0..1000 }) return null
             return obs.pxX(cmd.nums[0]) to obs.pxY(cmd.nums[1])
         }
-        val el = (if (cmd.ref != null) obs.element(cmd.ref) else obs.findByLabel(cmd.text.orEmpty())) ?: return null
-        if (cmd.text != null && !el.label.trim().equals(cmd.text.trim(), true)) return null
+        val key = if (cmd.ref == null) obs.calculatorKey(cmd) else null
+        val el = key ?: (if (cmd.ref != null) obs.element(cmd.ref) else obs.findByLabel(cmd.text.orEmpty())) ?: return null
+        if (key == null && cmd.text != null && !el.label.trim().equals(cmd.text.trim(), true)) return null
         if (!el.node.refresh() || !el.node.isEnabled || !el.node.isVisibleToUser) return null
         val bounds = Rect().also(el.node::getBoundsInScreen)
         if (bounds.isEmpty || !bounds.intersect(0, 0, obs.width, obs.height) || bounds != el.bounds) return null
@@ -146,7 +166,57 @@ class Executor(private val svc: AgentService) {
     private suspend fun pointer(cmd: Cmd, obs: Observation): Outcome {
         if (obs.sensitiveSystemDialog) return Outcome(false, "blocked over system permission/install dialog")
         if (!svc.isDeviceInteractiveAndUnlocked()) return Outcome(false, "screen is locked or off")
-        val (x, y) = refreshPoint(cmd, obs) ?: return Outcome(false, "target missing, ambiguous, disabled or changed. Inspect the latest screen.")
+        val (x, y) = refreshPoint(cmd, obs) ?: run {
+            // The page still slides in, or the list moved after the last look. The command names its target,
+            // so look for the same control again until it rests.
+            val old = cmd.ref?.let { obs.element(it) }
+            if (old != null && cmd.text == old.label && old.label.isNotBlank()) {
+                val until = SystemClock.uptimeMillis() + MOVING_MS
+                while (SystemClock.uptimeMillis() < until) {
+                    val readAt = SystemClock.uptimeMillis()
+                    svc.settle.awaitEvent(readAt, 40)
+                    val fresh = svc.screen.tree(forceFresh = true)
+                    if (fresh.pkg != obs.pkg || fresh.sensitiveSystemDialog) break
+                    val again = fresh.elements.singleOrNull { it.label == old.label && it.role == old.role && it.viewId == old.viewId } ?: continue
+                    val moved = cmd.copy(ref = again.id)
+                    refreshPoint(moved, fresh)?.let { return touch(moved, fresh, it) }
+                }
+            }
+            L.i("PhoneDive", "target lost: ${whyLost(cmd, obs)}")
+            return Outcome(false, "target missing, ambiguous, disabled or changed. Inspect the latest screen.")
+        }
+        return touch(cmd, obs, x to y)
+    }
+
+    /**
+     * Presses the keys of a calculator. Text that goes straight into the display is only shown and never calculated.
+     * Returns null when the screen is not a calculator or has no key for a part of [text].
+     */
+    private suspend fun pressKeys(cmd: Cmd, text: String, obs: Observation): Outcome? {
+        if (obs.keypad.isEmpty() || cmd.ref?.let { obs.element(it)?.editable == false } == true) return null
+        val signs = Keypad.signs(if (cmd.verb == "type_enter" && '=' !in text) "$text=" else text, obs.keypad.keys) ?: return null
+        val clear = if (cmd.verb == "replace") Keypad.clearKey(obs.elements, { it.label }) ?: return null else null
+        val pressed = StringBuilder()
+        for (key in listOfNotNull(clear) + signs.map { obs.keypad.getValue(it) }) {
+            val tap = Cmd("tap", ref = key.id, text = key.label, raw = "tap #${key.id}")
+            val at = refreshPoint(tap, obs)
+            if (at == null || !touch(tap, obs, at).ok) {
+                return Outcome(false, "pressed only \"$pressed\" on the calculator, then the keys changed. Inspect the latest screen.")
+            }
+            pressed.append(key.label)
+        }
+        return Outcome(true, "pressed the calculator keys $pressed")
+    }
+
+    private fun whyLost(cmd: Cmd, obs: Observation): String {
+        val el = cmd.ref?.let { obs.element(it) } ?: return "no element"
+        val now = Rect().also { el.node.refresh(); el.node.getBoundsInScreen(it) }
+        return "serial ${obs.windowSerial}/${svc.windowSerial}, window ${obs.windowId}/${svc.screen.activeWindowId()}, " +
+            "visible ${el.node.isVisibleToUser}, bounds ${el.bounds.toShortString()}/${now.toShortString()}, same ${svc.screen.stillMatches(el)}"
+    }
+
+    private suspend fun touch(cmd: Cmd, obs: Observation, at: Pair<Float, Float>): Outcome {
+        val (x, y) = at
         // Zero-delay tap dispatch (Joyride pattern): cursor animates in parallel instead of stalling 60ms before every tap.
         svc.overlay.cursorTo(x, y, press = true)
         val gap = MIN_TAP_GAP_MS - (SystemClock.uptimeMillis() - lastGestureEnd)
@@ -161,6 +231,29 @@ class Executor(private val svc: AgentService) {
         }
         if (ok) svc.overlay.ripple(x, y)
         return Outcome(ok, if (ok) "${cmd.verb} done" else "${cmd.verb} failed")
+    }
+
+    /** Taps a switch only when its state differs from the wanted one, and checks the new state. */
+    private suspend fun setSwitch(cmd: Cmd, obs: Observation): Outcome {
+        val el = cmd.ref?.let { obs.element(it) } ?: return Outcome(false, "no switch with this name")
+        val want = cmd.word == "on"
+        el.node.refresh()
+        if (!el.node.isCheckable) return Outcome(false, "#${el.id} is not a switch")
+        if (el.node.isChecked == want) return Outcome(true, "it was already ${cmd.word}")
+        val at = SystemClock.uptimeMillis()
+        val out = pointer(Cmd("tap", ref = el.id, text = el.label, raw = cmd.raw), obs)
+        if (!out.ok) return out
+        val until = at + 2500
+        while (true) {
+            val now = SystemClock.uptimeMillis()
+            // An app can rebuild its page after the change; then the switch is read again on the new page.
+            val node = if (el.node.refresh()) el.node else svc.screen.tree(forceFresh = true).elements
+                .filter { it.role == el.role && it.viewId == el.viewId && Route.title(it.label) == Route.title(el.label) }.singleOrNull()?.node
+            if (node?.isChecked == want) return Outcome(true, "turned ${cmd.word}")
+            if (now >= until) return Outcome(false, "tapped the switch, but it does not show ${cmd.word}. Inspect the latest screen.")
+            svc.settle.awaitEvent(now, 150)
+            delay(20)
+        }
     }
 
     /** Opens the default launcher's App Drawer directly via `Intent.ACTION_ALL_APPS` (Joyride spotlight pattern). */
@@ -204,6 +297,7 @@ class Executor(private val svc: AgentService) {
 
     /** Region-aware safe scroll (subtracts keyboard, higher system layers, and SeekBars like Freedive's AgentGesture). */
     private suspend fun scroll(cmd: Cmd, obs: Observation): Outcome {
+        if (cmd.word == "top" || cmd.word == "bottom") return scrollToEnd(cmd, obs)
         val baseArea: Rect = cmd.ref?.let { obs.element(it)?.bounds }
             ?: obs.elements.filter { it.scrollable }.maxByOrNull { it.bounds.width().toLong() * it.bounds.height() }?.bounds
             ?: Rect(0, obs.height / 5, obs.width, obs.height * 4 / 5)
@@ -241,6 +335,7 @@ class Executor(private val svc: AgentService) {
      */
     private suspend fun type(cmd: Cmd, obs: Observation, allowSensitive: Boolean = false): Outcome {
         val text = cmd.text ?: return Outcome(false, "nothing to type")
+        pressKeys(cmd, text, obs)?.let { return it }
         val targetEl: Element? = when {
             cmd.ref != null -> obs.element(cmd.ref)
                 ?: return Outcome(false, "target field #${cmd.ref} not found on current screen; nothing was typed. Tap the field first.")
@@ -596,9 +691,8 @@ class Executor(private val svc: AgentService) {
             return Outcome(true, "searched \"$query\" in ${comp.packageName}")
         }
         if (!svc.apps.launch(comp)) return Outcome(false, "could not open \"$appName\"")
-        val until = SystemClock.uptimeMillis() + 2600
-        while (svc.rootInActiveWindow?.packageName?.toString() != comp.packageName && SystemClock.uptimeMillis() < until) delay(50)
-        svc.awaitIdle(quietMs = 200, maxMs = 1200)
+        svc.awaitForeground(comp.packageName, 2600)
+        svc.awaitIdle(quietMs = 150, maxMs = 1200)
         val fresh = svc.screen.tree()
         val res = inAppSearch(query, fresh)
         return Outcome(res.ok, "opened ${comp.packageName} -> ${res.note}")
@@ -651,11 +745,81 @@ class Executor(private val svc: AgentService) {
         return Outcome(false, "\"$target\" not visible after 6 scrolls $direction")
     }
 
+    /**
+     * Moves the main list by one page and returns the new screen, or null when the list is at its end.
+     * The list's own scroll action never flings, so no row is skipped; a swipe replaces it in apps that do not have the action.
+     */
+    suspend fun page(obs: Observation, down: Boolean): Observation? {
+        if (obs.sensitiveSystemDialog) return null
+        suspend fun moved(at: Long): Observation? {
+            svc.settle.afterAction(at, firstMs = 200, quietMs = 70, maxMs = 600)
+            return svc.screen.tree(forceFresh = true).takeIf { it.fingerprint != obs.fingerprint }
+        }
+        val action = if (down) AccessibilityNodeInfo.ACTION_SCROLL_FORWARD else AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
+        // The inner list first: an outer container can accept the action and still not move.
+        val lists = obs.elements.filter { it.scrollable && it.bounds.height() > obs.height / 3 && it.bounds.width() > obs.width / 2 }
+            .sortedBy { it.bounds.width().toLong() * it.bounds.height() }
+        for (list in lists.take(3)) {
+            val at = SystemClock.uptimeMillis()
+            if (list.node.performAction(action)) moved(at)?.let { return it }
+        }
+        val at = SystemClock.uptimeMillis()
+        return if (scroll(Cmd("scroll", word = if (down) "down" else "up", raw = "scroll"), obs).ok) moved(at) else null
+    }
+
+    private suspend fun scrollToEnd(cmd: Cmd, start: Observation): Outcome {
+        val step = Cmd("scroll", ref = cmd.ref, word = if (cmd.word == "top") "up" else "down", raw = cmd.raw)
+        var obs = start
+        for (n in 1..30) {
+            val at = SystemClock.uptimeMillis()
+            val out = scroll(step, obs)
+            if (!out.ok) return out
+            svc.settle.afterAction(at, firstMs = 250, quietMs = 50, maxMs = 300)
+            val next = svc.screen.tree(forceFresh = true)
+            if (next.pkg != obs.pkg) return Outcome(false, "another app came in front")
+            if (next.fingerprint == obs.fingerprint) return Outcome(true, "reached the ${cmd.word}")
+            obs = next
+        }
+        return Outcome(true, "scrolled 30 screens and the ${cmd.word} is not reached")
+    }
+
+    /** Scrolls through the list in front and returns its text without repeats. */
+    private suspend fun readList(cmd: Cmd, start: Observation): Outcome {
+        if (start.sensitiveSystemDialog) return Outcome(false, "blocked over system permission/install dialog")
+        val reader = ListReader()
+        reader.add(svc.screen.readableLines())
+        var obs = start
+        var pages = 1
+        var end = !obs.elements.any { it.scrollable }
+        while (!end && !reader.full && pages < (cmd.nums.firstOrNull() ?: 5).coerceIn(1, 20)) {
+            val next = page(obs, down = cmd.word != "up")
+            if (next == null) { end = true; break }
+            if (next.pkg != obs.pkg) break
+            obs = next
+            pages++
+            reader.add(svc.screen.readableLines())
+        }
+        if (reader.size == 0) return Outcome(false, "no readable text here; look at the screenshot")
+        return Outcome(true, "read $pages screen(s)${if (end) ", the list ends here" else ", more follows"}:\n${reader.text()}")
+    }
+
+    private suspend fun clearNotifications(): Outcome {
+        if (!svc.performGlobalAction(AccessibilityService.GLOBAL_ACTION_NOTIFICATIONS)) return Outcome(false, "could not open notifications")
+        svc.settle.afterAction(SystemClock.uptimeMillis(), quietMs = 150, maxMs = 900)
+        val obs = svc.screen.tree(forceFresh = true)
+        val names = "Clear all|Clear all notifications|Clear|مسح الكل|محو الكل|مسح"
+        val hit = Route.match(names, obs.elements.filter { it.role != "text" }, { it.label }, { "disabled" !in it.flags }, { true })
+        val done = (hit as? Route.Match.One)?.item?.node?.performAction(AccessibilityNodeInfo.ACTION_CLICK) == true
+        if (!done) svc.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
+        return Outcome(done, if (done) "cleared notifications" else "no Clear all button in the notifications")
+    }
+
     /** Waits deterministically up to [timeoutMs] for [target] text/element to appear on screen. */
     private suspend fun waitFor(target: String, timeoutMs: Long): Outcome {
         if (target.isBlank()) return Outcome(false, "wait_for requires target text")
         val until = SystemClock.uptimeMillis() + timeoutMs
         while (SystemClock.uptimeMillis() < until) {
+            val readAt = SystemClock.uptimeMillis()
             val obs = svc.screen.tree(forceFresh = true)
             when (val hit = TargetResolver.resolve(
                 query = target,
@@ -675,7 +839,9 @@ class Executor(private val svc: AgentService) {
                 }
                 TargetResolution.NotFound -> {}
             }
-            delay(250)
+            // Wakes on the next change of the screen. The limit is for pages that report no changes.
+            svc.settle.awaitEvent(readAt, 250)
+            delay(20)
         }
         return Outcome(false, "timed out waiting ${timeoutMs}ms for \"$target\"")
     }
@@ -736,10 +902,7 @@ class Executor(private val svc: AgentService) {
         }
         if (!svc.apps.launch(component)) return Outcome(false, "could not open \"$name\"")
         // Wait briefly for the launched app window to actually move to the foreground so the model sees it immediately.
-        val until = SystemClock.uptimeMillis() + if (thenTapLabel.isNullOrBlank()) 1600 else 2600
-        while (svc.rootInActiveWindow?.packageName?.toString() != component.packageName && SystemClock.uptimeMillis() < until) {
-            delay(50)
-        }
+        svc.awaitForeground(component.packageName, if (thenTapLabel.isNullOrBlank()) 1600 else 2600)
         if (thenTapLabel.isNullOrBlank()) return Outcome(true, "opened ${component.packageName}")
 
         // Wait for the target package to settle, then tap the requested tab/control.
@@ -930,7 +1093,17 @@ class Executor(private val svc: AgentService) {
     private suspend fun dispatch(gesture: GestureDescription, ms: Long, x: Float, y: Float): Boolean {
         svc.ownTouchUntil = SystemClock.uptimeMillis() + ms + 400
         svc.overlay.passThrough(true, x, y)
-        try { return send(gesture) } finally {
+        try {
+            val caught = svc.overlay.caughtOwnTouches
+            val ok = send(gesture)
+            if (!ok || svc.overlay.caughtOwnTouches == caught) return ok
+            // PhoneDive's own pill got this touch and the app got nothing. The pill has moved by now, so touch again.
+            L.i("PhoneDive", "the pill caught a touch at ${x.toInt()},${y.toInt()}; touching again")
+            delay(120)
+            svc.ownTouchUntil = SystemClock.uptimeMillis() + ms + 400
+            val before = svc.overlay.caughtOwnTouches
+            return send(gesture) && svc.overlay.caughtOwnTouches == before
+        } finally {
             lastGestureEnd = SystemClock.uptimeMillis()
             withContext(NonCancellable) { svc.overlay.passThrough(false) }
         }
@@ -962,6 +1135,8 @@ class Executor(private val svc: AgentService) {
 
     private companion object {
         const val MIN_TAP_GAP_MS = 45L
+        /** How long a named target may still move before the touch is given up. */
+        const val MOVING_MS = 1200L
         const val MIN_DRAW_GAP_MS = 35L
     }
 }

@@ -128,6 +128,8 @@ class SkydiveClient(
     private var quietJob: Job? = null
     @Volatile private var usedAtSec = 0.0
     @Volatile private var heardAtSec = 0.0
+    /** The last time when Skydive's own voice had sound. */
+    @Volatile private var spokeAtSec = 0.0
     private val frameSignal = Channel<Unit>(Channel.CONFLATED)
 
     private var rejoins = 0
@@ -181,8 +183,12 @@ class SkydiveClient(
         startCall(earlier = null)
     }
 
+    override val replying get() = nowSec() - spokeAtSec < 1.0
+    override val conversing get() = confirmBox != null || nowSec() - maxOf(usedAtSec, heardAtSec) < 1.5
+
     override fun setMicActive(active: Boolean, hold: Boolean) {
         if (active && svc.prefs.micMode == "type") return
+        if (active && !hold && !micStreaming && svc.mediaGuard.blocks) { svc.mediaGuard.rest(); return }
         micStreaming = active
         sessionMic.setMuted(!active)
         if (this.active && !sessionMic.connected) {
@@ -345,7 +351,13 @@ class SkydiveClient(
         val adm = JavaAudioDeviceModule.builder(svc.applicationContext)
             .setUseHardwareAcousticEchoCanceler(true)
             .setUseHardwareNoiseSuppressor(true)
-            .setSamplesReadyCallback { if (SkydiveQuiet.isLoud(it.data)) heardAtSec = nowSec() }
+            // The WebRTC default is the sound of a phone call. Android plays that through the earpiece and makes a video very quiet.
+            .setAudioAttributes(MediaGuard.VOICE)
+            .setSamplesReadyCallback {
+                val rms = SkydiveQuiet.rms(it.data)
+                if (rms > SkydiveQuiet.LOUD_RMS) heardAtSec = nowSec()
+                svc.mediaGuard.heard(rms, it.data.size / 2 / it.channelCount.coerceAtLeast(1) * 1000 / it.sampleRate.coerceAtLeast(1))
+            }
             .createAudioDeviceModule()
         adm.setSpeakerMute(svc.prefs.muteAiVoice)
         audioDeviceModule = adm
@@ -399,9 +411,9 @@ class SkydiveClient(
                 override fun onDataChannel(dc: DataChannel) {}
                 override fun onRenegotiationNeeded() {}
                 override fun onAddTrack(r: RtpReceiver, s: Array<out MediaStream>) {
-                    if (svc.prefs.muteAiVoice) {
-                        (r.track() as? AudioTrack)?.setEnabled(false)
-                    }
+                    val voice = r.track() as? AudioTrack ?: return
+                    if (svc.prefs.muteAiVoice) voice.setEnabled(false)
+                    else voice.addSink { data, bits, _, _, _, _ -> if (bits == 16 && SkydiveQuiet.isLoud(data, SPOKEN_RMS)) spokeAtSec = nowSec() }
                 }
             },
         ) ?: throw SkydiveAuthException("WebRTC couldn't start.")
@@ -526,7 +538,7 @@ class SkydiveClient(
         changeView(viewRevision, afterSec = nowSec())
         active = true
 
-        val wantMic = svc.prefs.micMode != "type" && !sessionMic.muted
+        val wantMic = svc.prefs.micMode != "type" && !sessionMic.muted && !svc.mediaGuard.blocks
         micStreaming = wantMic
         sessionMic.setMuted(!wantMic)
         sessionMic.connect()
@@ -1214,6 +1226,7 @@ class SkydiveClient(
 
     companion object {
         private const val TAG = "Skydive"
+        private const val SPOKEN_RMS = 150.0
         private val webrtcInitialized = AtomicBoolean(false)
     }
 }

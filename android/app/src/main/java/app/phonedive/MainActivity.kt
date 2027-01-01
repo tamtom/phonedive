@@ -378,7 +378,7 @@ class MainActivity : Activity() {
                 val t = quickInput.text.toString().trim()
                 if (t.isEmpty()) return@setOnClickListener
                 val svc = AgentService.instance ?: run {
-                    Toast.makeText(this@MainActivity, getString(R.string.toast_enable_controls_first), Toast.LENGTH_SHORT).show()
+                    toastNoControls()
                     return@setOnClickListener
                 }
                 quickInput.setText("")
@@ -547,6 +547,8 @@ class MainActivity : Activity() {
         voiceCard.addView(switchRow(getString(R.string.switch_volume_ptt), prefs.volumePtt) { prefs.volumePtt = it })
         voiceCard.addView(switchRow(getString(R.string.switch_quiet_after_actions), prefs.quietAfterActions) { prefs.quietAfterActions = it })
         voiceCard.addView(mutedText(getString(R.string.hint_quiet_after_actions)), lp(bottom = 8))
+        voiceCard.addView(switchRow(getString(R.string.switch_ignore_media), prefs.ignoreMedia) { prefs.ignoreMedia = it })
+        voiceCard.addView(mutedText(getString(R.string.hint_ignore_media)), lp(bottom = 8))
         if (Build.VERSION.SDK_INT >= 33) {
             voiceCard.addView(switchRow(getString(R.string.switch_native_aec), prefs.nativeAecEnabled) {
                 prefs.nativeAecEnabled = it
@@ -601,6 +603,14 @@ class MainActivity : Activity() {
         capCard.addView(switchRow(getString(R.string.cap_teleport), prefs.teleportEnabled) { prefs.teleportEnabled = it })
         capCard.addView(switchRow(getString(R.string.cap_som), prefs.setOfMarks) { prefs.setOfMarks = it })
         capCard.addView(switchRow(getString(R.string.cap_macro), prefs.macroReplayEnabled) { prefs.macroReplayEnabled = it })
+        capCard.addView(switchRow(getString(R.string.cap_app_map), prefs.appMapEnabled) { prefs.appMapEnabled = it })
+        capCard.addView(mutedText(getString(R.string.hint_app_map)), lp(bottom = 2))
+        capCard.addView(setupLink(getString(R.string.btn_clear_app_map)) {
+            AgentService.instance?.appMap?.clear() ?: java.io.File(noBackupFilesDir, AppMapStore.FILE).delete()
+            Toast.makeText(this, getString(R.string.toast_app_map_cleared), Toast.LENGTH_SHORT).show()
+        }, lp(bottom = 8))
+        capCard.addView(switchRow(getString(R.string.cap_quick_hand), prefs.quickHand) { prefs.quickHand = it })
+        capCard.addView(mutedText(getString(R.string.hint_quick_hand)), lp(bottom = 8))
         capCard.addView(switchRow(getString(R.string.cap_brain), prefs.phoneBrainEnabled) { prefs.phoneBrainEnabled = it })
         capCard.addView(switchRow(getString(R.string.cap_fast_capture), prefs.fastScreenCapture) { prefs.fastScreenCapture = it })
         capCard.addView(mutedText(getString(R.string.hint_fast_capture)), lp(bottom = 8))
@@ -632,7 +642,7 @@ class MainActivity : Activity() {
             background = rounded(accentRed, 12f)
             setOnClickListener {
                 val svc = AgentService.instance ?: run {
-                    Toast.makeText(this@MainActivity, getString(R.string.toast_enable_controls_first), Toast.LENGTH_SHORT).show()
+                    toastNoControls()
                     return@setOnClickListener
                 }
                 val name = macroName.text.toString().trim().ifEmpty { getString(R.string.routine_default_name, memory.allMacros().size + 1) }
@@ -954,7 +964,8 @@ class MainActivity : Activity() {
 
     private fun handleStartOrStopTap() {
         val svc = AgentService.instance ?: run {
-            openAccessibilitySettings()
+            // Opening the Settings app now would remove the permission again.
+            if (prefs.controlsWorked) toastNoControls() else openAccessibilitySettings()
             return
         }
         if (svc.sessionOn) {
@@ -1091,8 +1102,31 @@ class MainActivity : Activity() {
         }
     }
 
+    /** When this screen first saw that the service is gone. 0 = the service works. */
+    private var controlsGoneAt = 0L
+    private val controlsCheck = Runnable { refresh() }
+
+    /** The phone paused the service for a moment. The setup waits. */
+    private fun controlsComeBack(): Boolean {
+        window.decorView.removeCallbacks(controlsCheck)
+        if (AgentService.instance != null) { controlsGoneAt = 0L; return false }
+        val now = android.os.SystemClock.uptimeMillis()
+        if (controlsGoneAt == 0L) controlsGoneAt = now
+        val wait = ControlsPause.comesBack(prefs.controlsWorked, ControlsPause.switchOn(this), ControlsPause.isVivo, now - controlsGoneAt)
+        if (wait) window.decorView.postDelayed(controlsCheck, ControlsPause.WAIT_MS - (now - controlsGoneAt) + 50)
+        else prefs.controlsWorked = false
+        return wait
+    }
+
+    /** Explains why a request cannot start now. */
+    private fun toastNoControls() {
+        val text = if (prefs.controlsWorked) R.string.toast_controls_return else R.string.toast_enable_controls_first
+        Toast.makeText(this, getString(text), Toast.LENGTH_SHORT).show()
+    }
+
     override fun onResume() {
         super.onResume()
+        controlsGoneAt = 0L
         AgentService.onStateChanged = { runOnUiThread { refresh() } }
         memory.load()
         continueRestriction()
@@ -1102,6 +1136,7 @@ class MainActivity : Activity() {
 
     override fun onPause() {
         AgentService.onStateChanged = null
+        window.decorView.removeCallbacks(controlsCheck)
         super.onPause()
     }
 
@@ -1115,7 +1150,8 @@ class MainActivity : Activity() {
     }
 
     private fun refresh() {
-        val access = AgentService.instance != null
+        val waiting = controlsComeBack()
+        val access = waiting || AgentService.instance != null
         val mic = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
         val on = AgentService.instance?.sessionOn == true
 
@@ -1135,6 +1171,7 @@ class MainActivity : Activity() {
         heroCloud.live = on
         heroCloud.alert = AgentService.lastFault != null
         heroHeadline.text = getString(when {
+            waiting -> R.string.hero_headline_returning
             !access -> R.string.btn_enable_controls
             on -> R.string.hero_headline_active
             else -> R.string.hero_headline_ready
@@ -1142,17 +1179,18 @@ class MainActivity : Activity() {
         renderHeroChips()
 
         startButton.text = getString(when {
+            waiting -> R.string.hero_headline_returning
             !access -> R.string.btn_enable_controls
             on -> R.string.btn_stop_session
             else -> R.string.btn_start_diving
         })
         startButton.background = when {
-            !access -> diveGradientPill(d, 0xFF47607F.toInt(), 0xFF2E425B.toInt())
+            !access || waiting -> diveGradientPill(d, 0xFF47607F.toInt(), 0xFF2E425B.toInt())
             on -> diveGradientPill(d, DivePalette.CORAL, DivePalette.CORAL_DEEP)
             else -> diveGradientPill(d, DivePalette.SKY_START, DivePalette.SKY_DEEP)
         }
         startButton.applySkyElevation(6f, when {
-            !access -> 0x260C1E38
+            !access || waiting -> 0x260C1E38
             on -> 0x48D93F41
             else -> 0x52218DFA
         })
@@ -2319,7 +2357,7 @@ class MainActivity : Activity() {
     private fun renderPermissions() {
         permList.removeAllViews()
         optionalPermList.removeAllViews()
-        val access = AgentService.instance != null
+        val access = AgentService.instance != null || prefs.controlsWorked
         val mic = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
         val battery = isBatteryUnrestricted()
         val assist = getSystemService(RoleManager::class.java)?.isRoleHeld(RoleManager.ROLE_ASSISTANT) == true
@@ -2778,6 +2816,11 @@ class MainActivity : Activity() {
         if (hint.isNotBlank()) providerConfig.addView(mutedText(hint), lp(bottom = 10))
 
         providerConfig.addView(rowLabel(getString(R.string.label_reasoning)), lp(bottom = 6))
+        providerConfig.addView(switchRow(getString(R.string.switch_chatgpt_priority), prefs.chatGptPriority) {
+            prefs.chatGptPriority = it
+            AgentService.instance?.applySettings()
+        })
+        providerConfig.addView(mutedText(getString(R.string.hint_chatgpt_priority)), lp(bottom = 6))
         providerConfig.addView(pickerField(effortLabel(effort)) {
             AlertDialog.Builder(this, dialogTheme)
                 .setTitle(getString(R.string.dialog_reasoning_title))

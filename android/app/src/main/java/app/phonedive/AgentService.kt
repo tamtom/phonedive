@@ -26,6 +26,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.graphics.Rect
+import android.os.Looper
 import android.os.Build
 import android.os.SystemClock
 import android.service.quicksettings.TileService
@@ -54,16 +55,19 @@ class AgentService : AccessibilityService(), Voice.Listener {
     lateinit var memory: Memory
     lateinit var screen: Screen
     lateinit var executor: Executor
+    lateinit var route: RouteWalker
+    lateinit var appMap: AppMapStore
     lateinit var overlay: Overlay
     lateinit var voice: Voice
     lateinit var wake: WakeWord
     lateinit var agent: Agent
     lateinit var apps: Apps
+    lateinit var mediaGuard: MediaGuard
     lateinit var projectionStream: MediaProjectionStream
     private val uncaught = CoroutineExceptionHandler { _, e -> L.w(TAG, "uncaught service coroutine error: ${e.message ?: e.javaClass.simpleName}") }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate + uncaught)
 
-    @Volatile var lastEventAt = 0L
+    val settle = SettleTracker()
     @Volatile var windowSerial = 0
     @Volatile var contentSerial = 0
     @Volatile var ownTouchUntil = 0L
@@ -136,9 +140,12 @@ class AgentService : AccessibilityService(), Voice.Listener {
         memory = Memory(this)
         screen = Screen(this)
         executor = Executor(this)
+        route = RouteWalker(this)
+        appMap = AppMapStore(this)
         overlay = Overlay(this)
         apps = Apps(this)
         projectionStream = MediaProjectionStream(this)
+        mediaGuard = MediaGuard(this)
         voice = Voice(this, prefs, this)
         wake = WakeWord(this, prefs) { onWakeWordDetected() }
         agent = Agent(this)
@@ -152,6 +159,7 @@ class AgentService : AccessibilityService(), Voice.Listener {
         // The setup sent the user to the Accessibility settings. Bring PhoneDive back for the next step.
         // The switch works, so a later visit to the setup needs only the last step of the guide.
         prefs.restrictedStage = 2
+        prefs.controlsWorked = true
         val sentAt = prefs.accessSetupAt
         if (sentAt != 0L) {
             prefs.accessSetupAt = 0L
@@ -175,7 +183,7 @@ class AgentService : AccessibilityService(), Voice.Listener {
     override fun onCreateInputMethod(): InputMethod = object : InputMethod(this) {
         override fun onStartInput(attribute: EditorInfo, restarting: Boolean) {
             super.onStartInput(attribute, restarting)
-            lastEventAt = SystemClock.uptimeMillis()
+            settle.note()
             val win = runCatching { windows.firstOrNull { it.isFocused && it.isActive } }.getOrNull()
             val pkg = attribute.packageName
             editorBinding = if (win != null && !pkg.isNullOrBlank()) {
@@ -236,7 +244,9 @@ class AgentService : AccessibilityService(), Voice.Listener {
     override fun onAccessibilityEvent(event: AccessibilityEvent) {
         val pkg = event.packageName?.toString().orEmpty()
         if (pkg == packageName) return
-        lastEventAt = SystemClock.uptimeMillis()
+        // A click event only repeats PhoneDive's own touch. It does not show that the screen reacted.
+        val reaction = event.eventType != AccessibilityEvent.TYPE_TOUCH_INTERACTION_START &&
+            event.eventType != AccessibilityEvent.TYPE_VIEW_CLICKED
         when (event.eventType) {
             AccessibilityEvent.TYPE_TOUCH_INTERACTION_START -> agent.userTouched()
             AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED -> {
@@ -297,6 +307,8 @@ class AgentService : AccessibilityService(), Voice.Listener {
                 }
             }
         }
+        // Last, so that a waiting route sees the new serials and an empty cache.
+        if (reaction) settle.note()
     }
 
     override fun onInterrupt() {}
@@ -355,6 +367,7 @@ class AgentService : AccessibilityService(), Voice.Listener {
                 .putExtra(VoiceService.EXTRA_WITH_PROJECTION, withProjection)
             runCatching { startForegroundService(vsIntent) }
                 .onFailure { L.w(TAG, "foreground service failed: ${it.message}") }
+            mediaGuard.start()
             agent.warm()
             apps.preload()
             TileService.requestListeningState(this, ComponentName(this, StartTile::class.java))
@@ -388,7 +401,7 @@ class AgentService : AccessibilityService(), Voice.Listener {
             (prefs.provider == "gemini_live" && !prefs.geminiKey.isNullOrBlank()) ||
             (prefs.provider == "openai_realtime" && !prefs.openaiKey.isNullOrBlank())) {
             if (agent.startLiveIfSelected()) {
-                if (listenNow) agent.liveClient?.setMicActive(true)
+                if (listenNow) { mediaGuard.talk(); agent.liveClient?.setMicActive(true) }
                 else if (prefs.micMode == "wake") armWakeIfEnabled()
                 return
             }
@@ -407,6 +420,7 @@ class AgentService : AccessibilityService(), Voice.Listener {
             }
             listenNow -> {
                 wake.stop()
+                mediaGuard.talk()
                 voice.start(oneShot = true)
                 overlay.state(AgentState.LISTENING)
             }
@@ -445,14 +459,19 @@ class AgentService : AccessibilityService(), Voice.Listener {
 
     /** Arms the offline "Hey Jarvis" detector when micMode == "wake" and the mic is otherwise idle. */
     fun armWakeIfEnabled() {
-        if (!sessionOn || prefs.micMode != "wake" || agent.busy || agent.waiting || memory.isRecording || voice.listening) return
+        // While a video plays, the wake word also stands in for a microphone that is always open.
+        val wanted = prefs.micMode == "wake" || (prefs.micMode == "live" && mediaGuard.inStandby)
+        if (!sessionOn || !wanted || agent.busy || agent.waiting || memory.isRecording || voice.listening) return
         if (agent.liveClient?.micStreaming == true) return
+        if (Looper.myLooper() != Looper.getMainLooper()) { mainExecutor.execute { armWakeIfEnabled() }; return }
+        if (mediaGuard.openEar()) { wake.stop(); overlay.state(AgentState.LISTENING); return }
         wake.start()
         overlay.state(AgentState.WAKE)
     }
 
     private fun onWakeWordDetected() {
         if (!sessionOn || agent.busy || agent.waiting) return
+        mediaGuard.talk()
         if (agent.liveClient != null) {
             agent.liveClient?.setMicActive(true)
             overlay.state(AgentState.LISTENING)
@@ -488,6 +507,7 @@ class AgentService : AccessibilityService(), Voice.Listener {
         pendingProjectionIntent = null
         projectionStream.stop()
         memory.stopRecording(save = false)
+        mediaGuard.stop()
         agent.stopLive()
         agent.stopTask(spoken = false)
         wake.stop()
@@ -502,17 +522,23 @@ class AgentService : AccessibilityService(), Voice.Listener {
         }
         stopService(Intent(this, VoiceService::class.java))
         TileService.requestListeningState(this, ComponentName(this, StartTile::class.java))
+        appMap.save()
         L.i(TAG, "session ended ($reason)")
     }
 
     suspend fun awaitIdle(quietMs: Long = 220, maxMs: Long = 1500) {
-        val start = SystemClock.uptimeMillis()
-        delay(60)
-        while (SystemClock.uptimeMillis() - start < maxMs) {
-            // Count the quiet time from the action, not from an old event: an old event made this
-            // return after 60 ms, before the new screen showed.
-            if (SystemClock.uptimeMillis() - maxOf(lastEventAt, start) >= quietMs) return
-            delay(35)
+        settle.awaitQuiet(SystemClock.uptimeMillis(), quietMs, maxMs)
+    }
+
+    /** Waits until [pkg] is in front, and wakes on its window event. */
+    suspend fun awaitForeground(pkg: String, maxMs: Long): Boolean {
+        val end = SystemClock.uptimeMillis() + maxMs
+        while (true) {
+            val readAt = SystemClock.uptimeMillis()
+            if (rootInActiveWindow?.packageName?.toString() == pkg) return true
+            if (readAt >= end) return false
+            settle.awaitEvent(readAt, minOf(50L, end - readAt))
+            delay(8)
         }
     }
 

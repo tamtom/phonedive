@@ -119,20 +119,29 @@ class Observation(
             a.flags == b.flags && "disabled" !in b.flags
     }
 
+    /** The digit and sign keys when a calculator is in front. */
+    val keypad: Map<Char, Element> by lazy {
+        if (keyboard) emptyMap()
+        else Keypad.keys(elements.filter { !it.editable && "disabled" !in it.flags }, { it.label }, { it.bounds.top })
+    }
+
     fun calculatorKey(cmd: Cmd): Element? {
-        if (keyboard || cmd.verb != "tap" || cmd.nums.isNotEmpty() ||
-            pkg !in setOf("com.google.android.calculator", "com.android.calculator2", "com.sec.android.app.popupcalculator")) return null
-        val key = if (cmd.ref != null) element(cmd.ref) else findByLabel(cmd.text.orEmpty())
-        return key?.takeIf { it.role != "text" && "disabled" !in it.flags &&
-            it.label.lowercase() in setOf("0","1","2","3","4","5","6","7","8","9","+","−","-","×","÷","=",".","plus","minus","equals","multiply","divide") }
+        if (cmd.verb != "tap" || keypad.isEmpty()) return null
+        val key = when {
+            cmd.ref != null -> element(cmd.ref)
+            cmd.nums.size == 2 -> at(pxX(cmd.nums[0]), pxY(cmd.nums[1]))
+            else -> Keypad.symbol(cmd.text.orEmpty())?.let { keypad[it] }
+        } ?: return null
+        return key.takeIf { k -> keypad.values.any { it.id == k.id } }
     }
 
     fun allowsKeyPair(first: Cmd, next: Cmd, fresh: Observation): Boolean {
-        val keys = elements.filter { it.role != "text" }
-        return calculatorKey(first) != null && calculatorKey(next) != null &&
-            fresh.calculatorKey(next)?.id == calculatorKey(next)?.id &&
-            keys.size >= 10 && keys.size == fresh.elements.count { it.role != "text" } &&
-            keys.all { fresh.sameTarget(it.id, this) }
+        if (calculatorKey(first) == null) return false
+        val a = calculatorKey(next) ?: return false
+        val b = fresh.calculatorKey(next) ?: return false
+        // The display can get a new line, which gives every key a new number. The keys themselves must not move.
+        return sameWindow(fresh) && a.label == b.label && keypad.keys == fresh.keypad.keys &&
+            keypad.all { (sign, key) -> fresh.keypad[sign]?.bounds == key.bounds }
     }
 
     fun describe(limit: Int = Screen.PROMPT_ELEMENT_BUDGET): String = buildString {
@@ -208,6 +217,12 @@ class Screen(private val svc: AgentService) {
         svc.windows.firstOrNull { it.isActive && it.type == AccessibilityWindowInfo.TYPE_APPLICATION }?.id
             ?: svc.rootInActiveWindow?.windowId ?: -1
     }.getOrDefault(-1)
+
+    /**
+     * [tree] away from the main thread. The other app answers each question about its screen, and it is slow while it
+     * opens a page. On the main thread the cursor stands still for that time.
+     */
+    suspend fun treeAsync(forceFresh: Boolean = true): Observation = withContext(Dispatchers.Default) { tree(forceFresh) }
 
     /** Reads the semantic element table fast (~20-60 ms), reusing a hot cache when unchanged (Actions #21/#22). */
     fun tree(forceFresh: Boolean = false): Observation {
@@ -495,6 +510,33 @@ class Screen(private val svc: AgentService) {
 
     private fun clean(text: CharSequence?): String =
         (text?.toString() ?: "").replace(Regex("\\s+"), " ").trim().take(80)
+
+    /** All text of the front app in reading order, one line for each row. Unlike the element table, it keeps long texts. */
+    fun readableLines(): List<String> {
+        val root = svc.windows.firstOrNull { it.isActive && it.type == AccessibilityWindowInfo.TYPE_APPLICATION }?.root
+            ?: svc.rootInActiveWindow ?: return emptyList()
+        if (root.packageName?.toString() == svc.packageName) return emptyList()
+        val (w, h) = size()
+        val screen = Rect(0, 0, w, h)
+        val out = ArrayList<String>()
+        var visited = 0
+        fun walk(node: AccessibilityNodeInfo, row: ArrayList<String>?, depth: Int) {
+            if (++visited > 3000 || depth > 60 || !node.isVisibleToUser) return
+            val r = Rect().also(node::getBoundsInScreen)
+            if (!r.intersect(screen)) return
+            val opens = row == null && (node.isClickable || node.isLongClickable) && !node.isScrollable && r.height() < h / 2
+            val into = if (opens) ArrayList() else row
+            if (!node.isPassword) {
+                val text = (node.text?.takeIf { it.isNotBlank() } ?: node.contentDescription?.takeIf { it.isNotBlank() })
+                    ?.toString()?.replace(Regex("\\s+"), " ")?.trim()?.take(600)
+                if (text != null) { if (into != null) { if (into.none { text in it }) into += text } else out += text }
+            }
+            for (i in 0 until node.childCount) node.getChild(i)?.let { walk(it, into, depth + 1) }
+            if (opens && !into.isNullOrEmpty()) out += into.joinToString(" · ")
+        }
+        walk(root, null, 0)
+        return out
+    }
 
     fun stillMatches(element: Element): Boolean {
         val node = element.node

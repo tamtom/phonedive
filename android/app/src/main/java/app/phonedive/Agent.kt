@@ -36,6 +36,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.UUID
@@ -104,7 +105,7 @@ class Agent(private val svc: AgentService) {
         val autoSleep = prefs.micMode != "live"
         val sleepAfterMs = prefs.followUpSeconds.coerceAtLeast(4) * 1000L
         val onStateCb: (AgentState, String?) -> Unit = { st, det ->
-            svc.overlay.state(st)
+            svc.overlay.state(if (st == AgentState.IDLE && svc.wake.active) AgentState.WAKE else st)
             if (det != null) svc.overlay.detail(det)
         }
         val onUserCb: (String) -> Unit = { txt ->
@@ -422,7 +423,7 @@ class Agent(private val svc: AgentService) {
         }
         if (liveClient != null) {
             val next = !(liveClient!!.micStreaming)
-            if (next) svc.wake.stop()
+            if (next) { svc.wake.stop(); svc.mediaGuard.talk() }
             liveClient!!.setMicActive(next)
             if (!next && prefs.micMode == "wake") svc.armWakeIfEnabled()
             return
@@ -432,6 +433,7 @@ class Agent(private val svc: AgentService) {
             if (prefs.micMode == "wake") svc.armWakeIfEnabled() else svc.overlay.state(AgentState.IDLE)
         } else {
             svc.wake.stop()
+            svc.mediaGuard.talk()
             svc.voice.start(oneShot = prefs.micMode == "smart" || prefs.micMode == "wake")
             svc.overlay.state(AgentState.LISTENING)
         }
@@ -439,6 +441,7 @@ class Agent(private val svc: AgentService) {
 
     fun pttDown() {
         svc.wake.stop()
+        svc.mediaGuard.talk()
         if (liveClient != null) {
             liveClient?.setMicActive(true, hold = true)
             return
@@ -660,7 +663,7 @@ class Agent(private val svc: AgentService) {
 
     private fun makeSinglePlanner(providerId: String): Planner? = when (providerId) {
         "openrouter" -> prefs.openrouterKey?.let { OpenRouterPlanner(it, prefs.openrouterModel) }
-        "chatgpt" -> if (prefs.chatGptSignedIn) ChatGptPlanner(chatGptAuth, prefs.chatGptModel, prefs.chatGptEffectiveEffort(prefs.chatGptModel)) else null
+        "chatgpt" -> if (prefs.chatGptSignedIn) ChatGptPlanner(chatGptAuth, prefs.chatGptModel, prefs.chatGptEffectiveEffort(prefs.chatGptModel), prefs.chatGptPriority) else null
         "deepseek" -> prefs.deepseekKey?.let { DeepSeekPlanner(it, prefs.deepseekModel) }
         "gemini_flash", "gemini_live" -> prefs.geminiKey?.let { GeminiFlashPlanner(it, prefs.geminiFlashModel) }
         "claude" -> prefs.bridgeUrl.takeIf { it.isNotBlank() }?.let { BridgePlanner(it, prefs.claudeModel, prefs.claudeEffort) }
@@ -713,6 +716,15 @@ class Agent(private val svc: AgentService) {
                 svc.overlay.state(AgentState.ACTING)
                 for (line in lines) {
                     val cmd = Grammar.parse(line) ?: continue
+                    if (Route.query(cmd) != null) {
+                        val step = svc.route.prepare(null, cmd, obs, t0)
+                        val found = step.cmd
+                        if (found == null) { svc.overlay.agentText(step.note, 2500); continue }
+                        val done = svc.executor.run(found, step.obs)
+                        log("instant ${found.raw} -> ${done.note} in ${SystemClock.uptimeMillis() - t0} ms")
+                        if (!done.ok) svc.overlay.agentText(done.note, 2500)
+                        continue
+                    }
                     if (cmd.verb == "scroll") lastScroll = cmd.raw
                     if (cmd.verb == "clear") { svc.overlay.clearMarks(); continue }
                     val out = svc.executor.run(cmd, obs)
@@ -840,9 +852,8 @@ class Agent(private val svc: AgentService) {
                     if (out.ok) task.trace += MacroStep(pkg = "", verb = "open", text = openFirst)
                     prefetch?.cancel(); prefetch = null
                     val pkg = out.note.removePrefix("opened ").takeIf { out.ok }
-                    val until = SystemClock.uptimeMillis() + 2400
-                    while (pkg != null && svc.rootInActiveWindow?.packageName != pkg && SystemClock.uptimeMillis() < until) delay(50)
-                    svc.awaitIdle(quietMs = 200, maxMs = 1300)
+                    if (pkg != null) svc.awaitForeground(pkg, 2400)
+                    svc.awaitIdle(quietMs = 150, maxMs = 1200)
                 }
                 while (isActive && turn < MAX_TURNS) {
                     turn++
@@ -873,7 +884,6 @@ class Agent(private val svc: AgentService) {
                         noProgressTurns = 0
                     }
                     if (SystemClock.uptimeMillis() - started > MAX_TASK_MS) break
-                    svc.awaitIdle(quietMs = 200, maxMs = 1300)
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -919,7 +929,7 @@ class Agent(private val svc: AgentService) {
                         agentMessage = task.lastAgentMessage,
                     ))
                 }
-                scope.launch(Dispatchers.IO) { p.end(task.id) }
+                scope.launch(Dispatchers.IO) { p.end(task.id); svc.appMap.save() }
                 // A stopped or paused task is cancelled. It does not start the queue.
                 if (isActive) startNextInQueue(ok = finished || ignored, showsAnswer = !task.lastAgentMessage.isNullOrBlank())
                 log("task ${task.id.take(8)} ended (finished=$finished, ignored=$ignored) after $turn turns in ${SystemClock.uptimeMillis() - started} ms")
@@ -986,12 +996,14 @@ class Agent(private val svc: AgentService) {
         val tLook = SystemClock.uptimeMillis()
         log("turn $n: looked in ${tLook - t0} ms (${obs.elements.size} elems, img=${obs.image != null}, som=${obs.somAnnotated}, thinking=$useThinking)")
 
+        val quick = if (prefs.quickHand && task.log.isEmpty() && !obs.sensitiveSystemDialog && QuickHand.wanted(task.text, prefs.provider, n) && !prefs.geminiKey.isNullOrBlank())
+            async(Dispatchers.IO) { quickMove(task, obs.app) } else null
         val lines = Channel<String>(Channel.UNLIMITED)
         var tFirstText = 0L
         val producer = launch(Dispatchers.IO) {
             val splitter = LineSplitter()
             try {
-                p.stream(Turn(task.id, Prompt.systemPrompt(prefs.provider, prefs.languageMode, prefs.yoloMode), Prompt.turn(task, obs, n, appNote, conversation.promptBlock()), obs.image, thinking = useThinking)) { chunk ->
+                p.stream(Turn(task.id, Prompt.systemPrompt(prefs.provider, prefs.languageMode, prefs.yoloMode), Prompt.turn(task, obs, n, appNote, conversation.promptBlock(), svc.appMap.describe(obs)), obs.image, thinking = useThinking)) { chunk ->
                     if (tFirstText == 0L) tFirstText = SystemClock.uptimeMillis()
                     splitter.feed(chunk).forEach { lines.trySend(it) }
                 }
@@ -1013,10 +1025,41 @@ class Agent(private val svc: AgentService) {
         var previousBatchCmd: Cmd? = null
         var current: Observation = obs
         val voiceRequired = prefs.micMode == "live" && svc.voice.listening
+        var actedAt = t0
+        var head: String? = null
+        var quickDone: Cmd? = null
         try {
-            for (line in lines) {
-                val cmd = Grammar.parse(line)
-                if (cmd == null) { log("skip: $line"); continue }
+            if (quick != null) {
+                // Whichever comes first: the quick move, or the first line of the main model.
+                val move = select<Cmd?> {
+                    lines.onReceiveCatching { head = it.getOrNull(); null }
+                    quick.onAwait { it }
+                }
+                quick.cancel()
+                if (move != null && svc.windowSerial == serial && svc.checkExecutionHealth(voiceRequired).isReady) {
+                    tFirstAct = SystemClock.uptimeMillis()
+                    actedAt = tFirstAct
+                    val out = svc.executor.run(move, obs)
+                    log("quick hand: ${move.raw} -> ${out.note}")
+                    if (out.ok) {
+                        task.log += "${move.raw} -> ${out.note}"
+                        task.trace += MacroStep(pkg = obs.pkg, verb = move.verb, text = move.text.orEmpty())
+                        acted++
+                        quickDone = move
+                        previousBatchCmd = move
+                    }
+                }
+            }
+            while (true) {
+                val line = head?.also { head = null } ?: lines.receiveCatching().let { r ->
+                    r.exceptionOrNull()?.let { throw it }
+                    r.getOrNull()
+                } ?: break
+                val parsed = Grammar.parse(line)
+                if (parsed == null) { log("skip: $line"); continue }
+                var cmd: Cmd = parsed
+                if (quickDone?.let { QuickHand.same(it, cmd) } == true) { quickDone = null; continue }
+                quickDone = null
                 if (cmd.mutating) {
                     val health = svc.checkExecutionHealth(voiceRequired = voiceRequired)
                     if (health is ExecutionHealthVerdict.Paused) {
@@ -1025,10 +1068,48 @@ class Agent(private val svc: AgentService) {
                         break
                     }
                 }
-                if (previousBatchCmd != null) {
-                    val fresh = if (previousBatchCmd.verb in Cmd.DRAWING && cmd.verb in Cmd.DRAWING) current else svc.screen.tree(forceFresh = true)
-                    if (!BatchPolicy.canContinue(previousBatchCmd, cmd, current, fresh)) break
-                    current = fresh
+                var routed = false
+                val prev = previousBatchCmd
+                if (prev != null) {
+                    val fresh = if (prev.verb in Cmd.DRAWING && cmd.verb in Cmd.DRAWING) current else svc.screen.tree(forceFresh = true)
+                    if (BatchPolicy.canContinue(prev, cmd, current, fresh)) {
+                        current = fresh
+                    } else {
+                        // The screen changed. Go on only with a line that names its target.
+                        if (!Route.portable(cmd)) {
+                            if (cmd.verb == "look") task.lookNext = true
+                            log("route ends before ${cmd.raw}: it needs a look at the new screen")
+                            break
+                        }
+                        routed = true
+                    }
+                } else if (Route.query(cmd) != null || cmd.word == Route.RESULT) {
+                    routed = true
+                }
+                if (routed) {
+                    val touchedAt = lastUserTouch
+                    val step = svc.route.prepare(prev, cmd, current, actedAt) { lastUserTouch != touchedAt }
+                    if (prev != null) svc.appMap.learn(prev, current, step.obs)
+                    val next = step.cmd
+                    if (next == null) {
+                        log(step.note)
+                        task.log += step.note
+                        task.lookNext = true
+                        // The route moved the phone or the time on, so this turn counts as work.
+                        acted++
+                        break
+                    }
+                    // A choice that was already selected stays as it is, and that is a good end.
+                    val chosen = prev?.ref?.let { current.element(it) }?.let { "selected" in it.flags || it.role == "radio" && "on" in it.flags || it.role == "item" && "on" in it.flags } == true
+                    if (next.verb == "done" && !chosen && prev != null && prev.verb in setOf("tap", "long", "double", "enter", "type_enter") &&
+                        step.obs.fingerprint == current.fingerprint) {
+                        log("done not accepted: nothing changed after ${prev.raw}")
+                        task.log += "nothing on the screen changed after ${prev.raw}"
+                        task.lookNext = true
+                        break
+                    }
+                    cmd = next
+                    current = step.obs
                 }
                 if (cmd.verb == "ignore") { end = End.IGNORED; break }
                 if (cmd.verb == "answer" || cmd.verb == "point" || cmd.verb == "arrow" || cmd.verb == "box" || cmd.verb == "draw") {
@@ -1037,7 +1118,7 @@ class Agent(private val svc: AgentService) {
                 val isDraw = cmd.verb in Cmd.DRAWING
                 // Live window-mutation guard: if window shifted mid-batch before a UI tap, stop and re-observe!
                 // For continuous canvas drawing (`stroke`/`circle`), only abort if the foreground app package actually changed.
-                if (acted > 0 && cmd.mutating && svc.windowSerial != serial) {
+                if (acted > 0 && cmd.mutating && !routed && svc.windowSerial != current.windowSerial) {
                     val sameCanvasApp = isDraw && svc.rootInActiveWindow?.packageName?.toString() == obs.pkg
                     if (!sameCanvasApp) {
                         log("window mutated mid-batch -> re-observing before ${cmd.raw}")
@@ -1052,20 +1133,22 @@ class Agent(private val svc: AgentService) {
                     break
                 }
                 if (tFirstAct == 0L) tFirstAct = SystemClock.uptimeMillis()
+                // A confirmation can take a long time, so the first reaction counts from the end of the last action.
+                actedAt = SystemClock.uptimeMillis()
                 val result = execute(cmd, current, task)
+                // The touch never happened, so the same command may run again on this screen.
+                if (result != null && cmd.mutating && task.log.lastOrNull()?.contains("-> target missing") == true) {
+                    task.attempted.remove(current.fingerprint to cmd.raw)
+                }
                 if (result != null) { end = result; break }
+                if (!cmd.mutating && prev != null) previousBatchCmd = RouteWalker.SEEN
                 if (cmd.mutating) {
                     acted++
                     if (isDraw) drewInTurn = true
-                    if (cmd.verb in Cmd.SCREEN_CHANGING) {
-                        val tappedField = cmd.verb == "tap" && (cmd.ref?.let { current.element(it)?.editable } == true || cmd.text?.let { current.findByLabel(it)?.editable } == true)
-                        val canLeadBatch = current.calculatorKey(cmd) != null || tappedField
-                        if (!canLeadBatch || svc.windowSerial != serial) break
-                        previousBatchCmd = cmd
-                    } else if (cmd.verb in setOf("type", "replace") || isDraw) {
+                    if (cmd.verb in Cmd.SCREEN_CHANGING || cmd.verb in setOf("type", "replace") || isDraw) {
                         previousBatchCmd = cmd
                     }
-                    val maxBatch = if (drewInTurn) 36 else 8
+                    val maxBatch = if (drewInTurn) 36 else 14
                     if (acted >= maxBatch) break
                 }
             }
@@ -1075,15 +1158,32 @@ class Agent(private val svc: AgentService) {
 
         if (end == End.CONTINUE && informed && acted == 0) end = End.DONE
         if (end == End.CONTINUE && acted > 0) {
-            svc.awaitIdle(quietMs = 190, maxMs = 1100)
+            svc.awaitIdle(quietMs = 150, maxMs = 1000)
             val after = svc.screen.tree()
+            previousBatchCmd?.let { svc.appMap.learn(it, current, after) }
             val diff = Observation.diff(obs, after)
             task.log += "screen -> $diff"
             task.stuck = if (!drewInTurn && svc.windowSerial == serial && after.fingerprint == obs.fingerprint) task.stuck + 1 else 0
         }
+        // A command failed before it did anything. The screen is probably still moving.
+        if (end == End.CONTINUE && acted == 0) svc.awaitIdle(quietMs = 100, maxMs = 500)
         log("turn $n: look ${tLook - t0} ms, first text ${if (tFirstText > 0) tFirstText - tLook else -1} ms, " +
             "first act ${if (tFirstAct > 0) tFirstAct - t0 else -1} ms, total ${SystemClock.uptimeMillis() - t0} ms")
         end
+    }
+
+    /** Asks the fast model for the first move. It gives up quietly: the main model works on the same request. */
+    private suspend fun quickMove(task: Task, app: String): Cmd? {
+        val key = prefs.geminiKey ?: return null
+        val reply = StringBuilder()
+        return withTimeoutOrNull(QuickHand.GIVE_UP_MS) {
+            runCatching {
+                GeminiFlashPlanner(key, prefs.geminiFlashModel).stream(
+                    Turn(task.id + "-quick", QuickHand.PROMPT, QuickHand.request(task.text, app), null, thinking = false)
+                ) { reply.append(it) }
+            }.onFailure { if (it is CancellationException) throw it else log("quick hand: ${it.message?.take(120)}") }
+            QuickHand.accept(reply.toString())
+        }
     }
 
     private suspend fun execute(cmd: Cmd, obs: Observation, task: Task): End? {
@@ -1231,6 +1331,13 @@ class Agent(private val svc: AgentService) {
         svc.overlay.detail(step(cmd, obs))
         if (cmd.verb == "scroll") lastScroll = cmd.raw
         val out = svc.executor.run(cmd, obs, allowSensitive = allowSensitive)
+        if (cmd.verb == "read" && out.ok) {
+            // The model needs the whole text once, and the history only the fact.
+            task.extraContext = "Text of ${obs.app}, ${out.note}"
+            task.log += "${cmd.raw} -> ${out.note.lineSequence().first()}"
+            lastTaskSummary = task.log.last()
+            return End.CONTINUE
+        }
         task.log += "${cmd.raw} -> ${out.note}"
         lastTaskSummary = "${cmd.raw} -> ${out.note}"
         if (out.ok) {
@@ -1251,13 +1358,13 @@ class Agent(private val svc: AgentService) {
         val res = uiRes
         val what = cmd.ref?.let { obs.element(it)?.label }?.takeIf { it.isNotBlank() } ?: cmd.text
         val verb = when (cmd.verb) {
-            "tap", "double" -> res.getString(R.string.step_tap)
+            "tap", "double", "switch", "catch" -> res.getString(R.string.step_tap)
             "long" -> res.getString(R.string.step_hold)
             "drag" -> res.getString(R.string.step_drag)
             "type", "type_enter" -> res.getString(R.string.step_type)
             "replace" -> res.getString(R.string.step_replace)
             "search", "appsearch" -> res.getString(R.string.step_search)
-            "scroll", "scroll_until" -> res.getString(R.string.step_scroll)
+            "scroll", "scroll_until", "read" -> res.getString(R.string.step_scroll)
             "wait_for" -> res.getString(R.string.step_wait)
             "swipe" -> res.getString(R.string.step_swipe)
             "stroke", "circle" -> res.getString(R.string.step_draw)
@@ -1295,6 +1402,7 @@ class Agent(private val svc: AgentService) {
         if (confirm) svc.overlay.showConfirm(question, Prompt.yes(svc, userArabic), Prompt.no(svc, userArabic), autoProceedSec = 0)
         else svc.overlay.agentText(question, 30000)
         svc.wake.stop()
+        if (prefs.micMode != "type") svc.mediaGuard.talk() // A "yes" in a video must never approve an action.
         try {
             svc.voice.say(question) {
                 if (reply === box && prefs.micMode != "type") svc.voice.start(oneShot = false)
@@ -1356,7 +1464,7 @@ object Safety {
         val n = Words.norm(text)
         return manualOnly.containsMatchIn(n) || manualOnly.containsMatchIn(text)
     }
-    private val messaging = setOf(
+    internal val messaging = setOf(
         "com.whatsapp", "com.whatsapp.w4b", "org.telegram.messenger", "com.google.android.apps.messaging",
         "com.google.android.gm", "com.instagram.android", "com.facebook.orca", "com.twitter.android",
         "com.snapchat.android", "com.linkedin.android", "com.microsoft.teams", "com.slack"
@@ -1366,7 +1474,7 @@ object Safety {
         val res = Strings.of(svc, svc.agent.userArabic)
         if (obs.sensitiveSystemDialog) return "!" + res.getString(R.string.risk_system_permission)
         when (cmd.verb) {
-            "tap", "long", "double" -> {
+            "tap", "long", "double", "switch" -> {
                 val element = cmd.ref?.let { obs.element(it) }
                     ?: svc.executor.target(cmd, obs)?.let { (x, y) -> obs.at(x, y) }
                 val name = element?.let { it.label.ifEmpty { it.node.viewIdResourceName ?: "" } }

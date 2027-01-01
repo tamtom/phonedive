@@ -52,6 +52,7 @@ class ChatGptPlanner(
     private val auth: ChatGptAuth,
     private val model: String,
     private val effort: String,
+    private val priority: Boolean = false,
 ) : Planner {
     override val name = "chatgpt:$model:$effort"
 
@@ -81,8 +82,24 @@ class ChatGptPlanner(
                     put("reasoning", JSONObject().put("effort", turnEffort))
                 }
             }
-            .toString()
+        // Requests with the same key go to the server that already holds the long instructions in its cache.
+        if (!plainOnly) {
+            body.put("prompt_cache_key", "phonedive-android")
+            if (priority) body.put("service_tier", "priority")
+        }
+        try {
+            send(token, body.toString(), onText)
+        } catch (e: OptionRefused) {
+            plainOnly = true
+            body.remove("prompt_cache_key")
+            body.remove("service_tier")
+            send(token, body.toString(), onText)
+        }
+    }
 
+    private class OptionRefused : Exception()
+
+    private suspend fun send(token: String, body: String, onText: (String) -> Unit) {
         val req = Request.Builder()
             .url("https://api.openai.com/v1/responses")
             .header("Authorization", "Bearer $token")
@@ -93,6 +110,7 @@ class ChatGptPlanner(
         executeCancellable(Http.cloud.newCall(req)) { res ->
             if (!res.isSuccessful) {
                 val err = res.body?.string()?.take(300).orEmpty()
+                if (!plainOnly && res.code in 400..403 && ("service_tier" in err || "prompt_cache_key" in err)) throw OptionRefused()
                 throw PlannerError("ChatGPT HTTP ${res.code} $err".trim())
             }
             val reader = res.body?.charStream()?.buffered() ?: return@executeCancellable
@@ -117,6 +135,11 @@ class ChatGptPlanner(
                 }
             }
         }
+    }
+
+    private companion object {
+        /** The account refused the optional fields once, so do not send them again before the next start. */
+        @Volatile var plainOnly = false
     }
 }
 

@@ -26,6 +26,10 @@ package app.phonedive
  *   swipe X1 Y1 X2 Y2 [MS]             scroll down|up|left|right [#N]
  *   stroke X1 Y1 X2 Y2 [X3 Y3 ...]     circle CX CY R [RY]
  *   scroll_until "target" [dir]        wait_for "target" [ms]
+ *   tap "Name|Other name"              tap result N          catch "Label" [ms]
+ *   scroll top|bottom                  read [SCREENS|all] [up]
+ *   switch "Label" on|off
+ *   media play|pause|next|previous     torch on|off          lock
  *   type "text" [#N | -> "Field"]      replace "text" [#N | -> "Field"]
  *   type_enter "text" [#N | -> "Field"]
  *   search "query"                     appsearch "App" -> "query"
@@ -59,6 +63,7 @@ data class Cmd(
     companion object {
         val MUTATING = setOf(
             "tap", "long", "double", "drag", "swipe", "stroke", "circle", "scroll", "scroll_until", "wait_for",
+            "switch", "catch", "read", "media", "torch", "lock", "answer_call", "hang_up", "clear_notifs",
             "type", "replace", "type_enter", "search", "appsearch", "key", "enter", "hide_keyboard",
             "back", "home", "recents", "notifications", "quicksettings", "screenshot",
             "open", "settings", "default", "maps", "navigate", "yt", "playstore", "websearch",
@@ -66,7 +71,8 @@ data class Cmd(
         )
         val DRAWING = setOf("stroke", "circle")
         val SCREEN_CHANGING = setOf(
-            "tap", "long", "double", "drag", "swipe", "scroll", "scroll_until", "type_enter", "search", "appsearch",
+            "tap", "long", "double", "switch", "catch", "drag", "swipe", "scroll", "scroll_until", "read", "wait_for",
+            "lock", "answer_call", "hang_up", "clear_notifs", "type_enter", "search", "appsearch",
             "enter", "hide_keyboard", "back", "home", "recents", "notifications", "quicksettings", "screenshot",
             "open", "settings", "default", "maps", "navigate", "yt", "playstore", "websearch",
             "whatsapp", "sms", "mail", "call", "timer", "alarm", "url"
@@ -106,7 +112,8 @@ object Grammar {
         "clear_type" to "replace", "rewrite" to "replace", "replace_text" to "replace",
         "type_submit" to "type_enter", "submit_text" to "type_enter",
         "scrolluntil" to "scroll_until", "find" to "scroll_until",
-        "waitfor" to "wait_for",
+        "waitfor" to "wait_for", "tap_when" to "catch", "toggle" to "switch", "flashlight" to "torch", "lock_screen" to "lock",
+        "read_list" to "read",
         "hidekeyboard" to "hide_keyboard", "dismiss_keyboard" to "hide_keyboard",
         "app_search" to "appsearch", "in_app_search" to "search",
         "copy_text" to "set_clip", "set_clipboard" to "set_clip",
@@ -123,7 +130,8 @@ object Grammar {
     )
     private val bare = setOf(
         "enter", "hide_keyboard", "back", "home", "recents", "notifications", "quicksettings", "screenshot",
-        "clear", "look", "ignore", "read_notifs", "read_clip", "device_info"
+        "clear", "look", "ignore", "read_notifs", "read_clip", "device_info",
+        "lock", "answer_call", "hang_up", "clear_notifs"
     )
     private val stringVerbs = setOf(
         "url", "settings", "default", "maps", "navigate", "yt", "playstore", "websearch",
@@ -192,6 +200,8 @@ object Grammar {
             nums.take(if (verb == "drag" || verb == "swipe") 4 else 2).any { it !in 0..1000 }) return null
         return when (verb) {
             "tap", "long", "double" -> when {
+                ref == null && quotes.isEmpty() && nums.size == 1 && words.size == 1 && words[0].text.equals(Route.RESULT, true) ->
+                    if (nums[0] in 1..20) Cmd(verb, nums = nums, word = Route.RESULT, raw = s) else null
                 ref != null -> if (words.isEmpty() && nums.isEmpty() && (verb != "double" || quotes.isEmpty())) Cmd(verb, ref = ref, text = if (verb == "double") null else quoted, raw = s) else null
                 nums.size >= 2 -> if (words.isEmpty() && nums.size == 2 && (verb != "double" || quotes.isEmpty())) Cmd(verb, nums = nums.take(2), text = if (verb == "double") null else quoted, raw = s) else null
                 quoted != null -> if (words.isEmpty() && nums.isEmpty() && quoted.isNotEmpty()) Cmd(verb, text = quoted, raw = s) else null
@@ -241,7 +251,7 @@ object Grammar {
                 if (quotes.isNotEmpty() || nums.isNotEmpty() || words.size > 1) null
                 else {
                     val dir = words.firstOrNull()?.text?.lowercase() ?: "down"
-                    if (dir in setOf("down", "up", "left", "right")) Cmd(verb, ref = ref, word = dir, raw = s) else null
+                    if (dir in setOf("down", "up", "left", "right", "top", "bottom")) Cmd(verb, ref = ref, word = dir, raw = s) else null
                 }
             }
             "scroll_until" -> {
@@ -266,6 +276,17 @@ object Grammar {
                     cleanUnquotedPhrase(words, maxWords = 3)?.let { Cmd(verb, nums = listOf(nums.firstOrNull() ?: 6000), text = it, raw = s) }
                 }
             }
+            "catch" -> if (quoted != null && quotes.size == 1 && words.isEmpty() && ref == null && nums.size <= 1 && quoted.isNotEmpty())
+                Cmd(verb, nums = nums, text = quoted, raw = s) else null
+            "switch" -> if (quotes.size == 1 && nums.isEmpty() && quotes[0].isNotBlank() && words.size == 1 && words[0].text.lowercase() in setOf("on", "off"))
+                Cmd(verb, ref = ref, text = quotes[0], word = words[0].text.lowercase(), raw = s) else null
+            "read" -> {
+                val opts = words.map { it.text.lowercase() }
+                if (quotes.isNotEmpty() || ref != null || nums.size > 1 || opts.any { it !in setOf("all", "up", "down") }) null
+                else Cmd(verb, nums = listOf(if ("all" in opts) 20 else nums.firstOrNull() ?: 5), word = if ("up" in opts) "up" else "down", raw = s)
+            }
+            "media" -> rest.singleOrNull()?.text?.lowercase()?.takeIf { it in setOf("play", "pause", "next", "previous", "stop") }?.let { Cmd(verb, text = it, raw = s) }
+            "torch" -> rest.singleOrNull()?.text?.lowercase()?.takeIf { it == "on" || it == "off" }?.let { Cmd(verb, text = it, raw = s) }
             "type", "replace", "type_enter" -> {
                 if (quoted != null) {
                     val extraWords = words.filter { it.text != "->" }

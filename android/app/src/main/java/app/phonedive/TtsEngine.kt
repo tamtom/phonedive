@@ -1,7 +1,6 @@
 package app.phonedive
 
 import android.content.Context
-import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
 import android.os.Handler
@@ -52,7 +51,7 @@ class TtsEngine(private val context: Context, private val prefs: Prefs) {
         activeEnginePkg = pkg
         val listener = TextToSpeech.OnInitListener { status ->
             sysReady = status == TextToSpeech.SUCCESS
-            if (sysReady) sysTts?.setSpeechRate(1.08f)
+            if (sysReady) sysTts?.run { setSpeechRate(1.08f); setAudioAttributes(MediaGuard.VOICE) }
         }
         sysTts = if (pkg.isNotEmpty()) TextToSpeech(context, listener, pkg) else TextToSpeech(context, listener)
         sysTts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
@@ -179,10 +178,7 @@ class TtsEngine(private val context: Context, private val prefs: Prefs) {
         val rate = 24000
         val minBuf = AudioTrack.getMinBufferSize(rate, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT)
         val track = AudioTrack.Builder()
-            .setAudioAttributes(AudioAttributes.Builder()
-                .setUsage(AudioAttributes.USAGE_MEDIA)
-                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                .build())
+            .setAudioAttributes(MediaGuard.VOICE)
             .setAudioFormat(AudioFormat.Builder()
                 .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
                 .setSampleRate(rate)

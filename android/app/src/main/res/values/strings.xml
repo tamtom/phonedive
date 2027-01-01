@@ -10,6 +10,8 @@
     <string name="status_ready">Ready</string>
     <string name="status_setup">Setup</string>
     <string name="hero_headline_ready">Ready when you are</string>
+    <string name="hero_headline_returning">Reconnecting…</string>
+    <string name="toast_controls_return">Your phone paused PhoneDive. It comes back in a few seconds.</string>
     <string name="hero_headline_active">PhoneDive is live</string>
     <string name="action_done">Done</string>
 
@@ -132,6 +134,11 @@
     <string name="backup_off">Off</string>
     <string name="dialog_backup_provider_title">Backup Failover</string>
     <string name="hint_backup_provider">If the main model fails before acting, PhoneDive retries seamlessly on the backup.</string>
+    <string name="switch_ignore_media">Ignore videos and music</string>
+    <string name="hint_ignore_media">PhoneDive does not react to the sound of other apps. Just talk: the video pauses, then continues. If your phone cannot remove that sound from the microphone, tap the bubble, hold Volume Down, or say the wake word.</string>
+    <string name="media_hint_open">Sound is playing. Just talk to me.</string>
+    <string name="media_hint_tap">Sound is playing. Tap me to talk.</string>
+    <string name="media_hint_wake_fmt">Sound is playing. Tap me or say “%1$s” to talk.</string>
     <string name="switch_native_aec">Hardware echo cancellation (AEC)</string>
     <string name="hint_native_aec">Android 13+: talk over videos or TTS replies without headphones.</string>
     <string name="err_add_openrouter_key">Add an OpenRouter API key in Settings.</string>
@@ -231,6 +238,14 @@
     <string name="cap_som">960px Vision + Set-of-Marks</string>
     <string name="cap_macro">Routine Replay</string>
     <string name="cap_brain">Notifications &amp; Clipboard</string>
+    <string name="cap_app_map">Learn app pages</string>
+    <string name="hint_app_map">Remembers on this phone which button opens which page, so later tasks take fewer steps. The AI you chose gets the page names of the open app. Chat, mail and contact apps are never saved.</string>
+    <string name="btn_clear_app_map">Forget learned pages</string>
+    <string name="toast_app_map_cleared">Learned pages deleted</string>
+    <string name="cap_quick_hand">Quick first move</string>
+    <string name="hint_quick_hand">Gemini Flash opens the right app while a slower AI still thinks. It needs a Gemini key and also sends your request to Google.</string>
+    <string name="switch_chatgpt_priority">Priority speed</string>
+    <string name="hint_chatgpt_priority">Asks OpenAI for faster answers. This can use up your plan faster.</string>
     <string name="cap_fast_capture">30 FPS Fast Screen Capture (MediaProjection)</string>
     <string name="hint_fast_capture">Optional GPU screen sharing for Gemini Live, Realtime, and turn-based models (~5 ms capture, zero overlay blink). Skydive uses it automatically.</string>
     <string name="hint_speech_languages">Speech languages (en-US,ar-JO)</string>

@@ -34,12 +34,14 @@ object Prompt {
         n: Int,
         appNote: String? = null,
         conversation: String = "",
+        map: String = "",
     ): String = buildString {
         // The conversation stays the same during a task, so it comes first: the provider can cache it.
         if (conversation.isNotEmpty()) append(conversation).append('\n')
         if (!appNote.isNullOrBlank()) {
             append("User notes for ${obs.app}:\n").append(appNote).append("\n\n")
         }
+        if (map.isNotEmpty()) append("Known pages of ${obs.app} (page: control that opens the next page):\n").append(map).append("\n\n")
         append("App: ").append(obs.app)
         if (obs.pkg.isNotEmpty() && obs.pkg != obs.app) append(" (").append(obs.pkg).append(')')
         append(" | Keyboard: ").append(if (obs.keyboard) "open" else "closed")
